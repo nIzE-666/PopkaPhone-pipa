@@ -58,8 +58,9 @@ private:
     void sendToDesktop(QEvent *event);
     void sendTouch(int id, int state, QPointF pos);
     static bool acceptsText(QObject *focus);   // поле ввода (принимает метод ввода)
-    // клавиша окну Android (docs/ANDROID.md): модификаторы — нажатиями их клавиш
-    void keyToAndroid(QWaylandQuickItem *app, bool down, int qtKey, int modifiers, const QString &text);
+    // клавиша окну Android (docs/ANDROID.md) или внешнему Linux Wayland-приложению (linuxWayland=true)
+    void keyToAndroid(QWaylandQuickItem *app, bool down, int qtKey, int modifiers, const QString &text,
+                      bool linuxWayland = false);
     // клавиша окну игры (docs/GAMES.md): по месту клавиши, без модификаторов
     void keyToGame(QWaylandQuickItem *app, bool down, int qtKey, const QString &text);
 
@@ -74,7 +75,10 @@ private:
     void releaseModifiers();
     QList<uint> m_held;           // Ctrl, Shift, зажатые окну программы стола на время щелчка
     QPointer<QWaylandSeat> m_heldSeat;
-    Qt::KeyboardModifiers m_androidMods;   // какие модификаторы окну Android посланы нажатыми
+    Qt::KeyboardModifiers m_androidMods;   // какие модификаторы окну Android/Wayland посланы нажатыми
+    QPointer<QWaylandSeat> m_androidSeat;
+    bool m_androidCommit = false;
+    QHash<qint64, std::pair<bool, ulong>> m_naomiImCache; // кэш проверки org.naomi.Input.p<pid> (чтобы не блокировать D-Bus на каждом нажатии)
     QPointF m_pointerAt;          // где мышь стола, точки
     QElapsedTimer m_click;        // прошлое нажатие мыши стола: двойной щелчок
     void sendMouse(QMouseEvent &e);

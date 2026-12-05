@@ -160,19 +160,34 @@ void Audio::save()
     }
 }
 
-void Audio::pactl(const QStringList &args, std::function<void(const QByteArray &)> done)
+void Audio::pactl(const QStringList &args, std::function<void(const QByteArray &)> done,
+                  std::function<void()> fail)
 {
     auto *p = new QProcess(this);
     p->setProcessEnvironment(pulseEnv());
-    connect(p, &QProcess::finished, this, [p, done = std::move(done)](int code) {
+    auto failed = std::make_shared<bool>(false);
+    connect(p, &QProcess::finished, this, [p, done = std::move(done), fail, failed](int code, QProcess::ExitStatus st) {
         p->deleteLater();
-        if (code != 0) {
+        if (st != QProcess::NormalExit || code != 0) {
             qCDebug(lcAudio, "pactl %s: код %d %s", qPrintable(p->arguments().join(' ')), code,
                     p->readAllStandardError().trimmed().constData());
+            if (fail && !*failed) {
+                *failed = true;
+                fail();
+            }
             return;
         }
         if (done)
             done(p->readAllStandardOutput());
+    });
+    connect(p, &QProcess::errorOccurred, this, [p, fail, failed](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            p->deleteLater();
+            if (fail && !*failed) {
+                *failed = true;
+                fail();
+            }
+        }
     });
     p->start("pactl", args);
 }
@@ -369,29 +384,33 @@ void Audio::goDesk(bool audible)
     }
     m_deskGoing = true;
     m_deskAudible = audible;
-    auto toDesk = [this] {
+    auto abortDesk = [this] {
+        m_deskGoing = false;
+        m_deskAudible = false;
+    };
+    auto toDesk = [this, abortDesk] {
         if (wantedSink() != QLatin1String(DESK_SINK)) {   // пока переключались, порядок сменился
             m_deskGoing = false;
             route(std::exchange(m_deskAudible, false));
             return;
         }
-        auto go = [this] {
+        auto go = [this, abortDesk] {
             pactl({"set-default-sink", DESK_SINK}, [this](const QByteArray &) {
                 m_deskGoing = false;
                 qCInfo(lcAudio, "звук — на «Монитор»");
-            });
+            }, abortDesk);
         };
         if (std::exchange(m_deskAudible, false))   // переключил человек
             makeAudible(DESK_SINK, go);
         else
             go();
     };
-    pactl({"-f", "json", "list", "sinks"}, [this, toDesk](const QByteArray &list) {
+    pactl({"-f", "json", "list", "sinks"}, [this, toDesk, abortDesk](const QByteArray &list) {
         // громкость нового «Монитора» — запомненная naomid, иначе та, что помнит оболочка, иначе 50 %
         const QJsonObject saved = m_saved.value(DESK_SINK).toObject();
         int start = !saved.isEmpty() ? saved.value("volume").toInt()
                                      : m_deskVolume >= 0 ? qBound(0, qRound(m_deskVolume), 100) : 50;
-        auto create = [this, toDesk](int start) {
+        auto create = [this, toDesk, abortDesk](int start) {
             // float: мешает и ставит громкость без потери разрядов (в s16 громкость 40 % оставляла от звука ~11 бит).
             // «Колонки» (device.form_factor=speaker, приоритет PulseAudio 9500 против 9000 у динамика телефона):
             // наушники пропали — PulseAudio сам, до службы, берёт «Монитор» (было — 170 мс звука из динамика телефона,
@@ -399,11 +418,11 @@ void Audio::goDesk(bool audible)
             pactl({"load-module", "module-null-sink", QStringLiteral("sink_name=%1").arg(DESK_SINK), "rate=48000",
                    "channels=2", "format=float32le",
                    "sink_properties=\"device.description=Монитор device.class=sound device.form_factor=speaker\""},
-                  [this, toDesk, start](const QByteArray &) {
+                  [this, toDesk, abortDesk, start](const QByteArray &) {
                       qCInfo(lcAudio, "выход «Монитор» создан (float), громкость %d%%", start);
                       pactl({"set-sink-volume", DESK_SINK, QString::number(start) + "%"},
-                            [toDesk](const QByteArray &) { toDesk(); });
-                  });
+                            [toDesk](const QByteArray &) { toDesk(); }, abortDesk);
+                  }, abortDesk);
         };
         for (const QJsonValue &v : QJsonDocument::fromJson(list).array()) {
             const QJsonObject o = v.toObject();
@@ -414,7 +433,7 @@ void Audio::goDesk(bool audible)
                 // прежний (s16 или не «колонки») — заново с той же громкостью
                 start = m_state.value(DESK_SINK).volume;
                 pactl({"unload-module", QString::number(o.value("owner_module").toInt())},
-                      [create, start](const QByteArray &) { create(start); });
+                      [create, start](const QByteArray &) { create(start); }, abortDesk);
                 return;
             }
             toDesk();
@@ -423,7 +442,7 @@ void Audio::goDesk(bool audible)
         // выхода нет (включили, PulseAudio перезапускался): громкость — раньше, чем выход станет основным: иначе на
         // миг читается 100 %
         create(start);
-    });
+    }, abortDesk);
 }
 
 // Переключил человек — выход не должен молчать: громкость 0 — его прошлая ненулевая (или 50 %), «без звука» — снять

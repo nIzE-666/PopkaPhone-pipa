@@ -153,7 +153,7 @@ DeskWindow {
         if (on) {
             normalBox = Qt.rect(x, y, width, height)
             full = true
-            x = 0; y = -DeskStyle.panelH; width = desk.width; height = desk.height
+            x = 0; y = -(area ? area.y : DeskStyle.panelH); width = desk.width; height = desk.height
         } else {
             full = false
             x = normalBox.x; y = normalBox.y; width = normalBox.width; height = normalBox.height

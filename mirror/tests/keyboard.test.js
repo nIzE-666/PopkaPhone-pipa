@@ -40,4 +40,9 @@ test('AltGr, Unicode text and the system modifier stay distinct from window shor
   assert.deepEqual(remoteKey(altGr), [0, 0, '€']);
   assert.deepEqual(remoteKey({ key: 'Я', code: 'KeyZ', shiftKey: true }), [0, 0, 'Я']);
   assert.equal(remoteKey({ key: 'z', code: 'KeyZ', metaKey: true }), null);
+  // Punctuation / Space combos preserve Ctrl/Alt modifiers
+  assert.deepEqual(remoteKey({ key: '=', code: 'Equal', ctrlKey: true }), [0x3d, CTRL, '']);
+  assert.deepEqual(remoteKey({ key: '-', code: 'Minus', ctrlKey: true }), [0x2d, CTRL, '']);
+  assert.deepEqual(remoteKey({ key: ' ', code: 'Space', ctrlKey: true }), [0x20, CTRL, '']);
+  assert.deepEqual(remoteKey({ key: '/', code: 'Slash', ctrlKey: true }), [0x2f, CTRL, '']);
 });

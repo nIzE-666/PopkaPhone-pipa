@@ -167,6 +167,8 @@ def apply_firewall(effective_mode: str, home_subnets: list):
         for subnet in home_subnets:
             rules_v4.append(["-A", "PIPA_IN", "-s", subnet, "-p", "tcp", "--dport", "22", "-j", "ACCEPT"])
             rules_v4.append(["-A", "PIPA_IN", "-s", subnet, "-p", "tcp", "--dport", "18766", "-j", "ACCEPT"])
+            rules_v4.append(["-A", "PIPA_IN", "-s", subnet, "-p", "udp", "--dport", "8480", "-j", "ACCEPT"])
+            rules_v4.append(["-A", "PIPA_IN", "-s", subnet, "-p", "udp", "--dport", "47200", "-j", "ACCEPT"])
             rules_v4.append(["-A", "PIPA_IN", "-s", subnet, "-p", "icmp", "--icmp-type", "echo-request", "-j", "ACCEPT"])
     rules_v4.append(["-A", "PIPA_IN", "-j", "DROP"])
 

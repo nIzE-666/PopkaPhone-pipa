@@ -137,13 +137,14 @@ void Sensors::openChannel(Channel &c)
             return fail("loadPlugin", r);
         callAsync(SVC, MANAGER, MANAGER_IFACE, "requestSensor", {ch->id, myPid()}, [=, this](const QDBusMessage &r) {
             Channel *ch = alive();
-            const int session = r.arguments().value(0).toInt();
+            const bool ok = (r.type() != QDBusMessage::ErrorMessage && !r.arguments().isEmpty());
+            const int session = ok ? r.arguments().value(0).toInt() : -1;
             if (!ch) {   // пока ждали, стал не нужен — вернуть сеанс
-                if (session >= 0)
+                if (ok && session >= 0)
                     callAsync(SVC, MANAGER, MANAGER_IFACE, "releaseSensor", {channel(name)->id, session, myPid()});
                 return;
             }
-            if (r.type() == QDBusMessage::ErrorMessage || session < 0)
+            if (!ok || session < 0)
                 return fail("requestSensor", r);
             ch->session = session;
 

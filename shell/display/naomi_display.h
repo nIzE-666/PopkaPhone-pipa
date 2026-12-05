@@ -25,6 +25,9 @@ using NaomiRefreshRatesFn = int (*)(int *out, int capacity);   // nullptr — у
 enum NaomiDisplayMode : int { NaomiDisplayOff = 0, NaomiDisplayOn = 1, NaomiDisplayDoze = 2 };
 using NaomiSetDisplayModeFn = bool (*)(int mode);
 using NaomiSetColorWarmthFn = bool (*)(double warmth);
+using NaomiSetIdleHoldFn = void (*)(bool hold);
+using NaomiBoostFromTouchFn = void (*)();
+using NaomiLastVsyncNsFn = void (*)(int64_t *lastVsyncNs, int64_t *periodNs);
 
 // Размеры в пикселях: кадр, который рисует Qt, и панель. Кадр меньше панели — его растягивает дисплей
 // (NAOMI_RENDER, docs/DISPLAY.md, «Кадр меньше панели»).
@@ -41,3 +44,6 @@ inline constexpr const char kNaomiSetRefresh[] = "naomi_set_refresh";
 inline constexpr const char kNaomiRefreshRates[] = "naomi_refresh_rates";
 inline constexpr const char kNaomiSetDisplayMode[] = "naomi_set_display_mode";
 inline constexpr const char kNaomiSetColorWarmth[] = "naomi_set_color_warmth";
+inline constexpr const char kNaomiSetIdleHold[] = "naomi_set_idle_hold";
+inline constexpr const char kNaomiBoostFromTouch[] = "naomi_boost_from_touch";
+inline constexpr const char kNaomiLastVsyncNs[] = "naomi_last_vsync_ns";

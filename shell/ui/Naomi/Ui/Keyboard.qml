@@ -1,29 +1,7 @@
-// Клавиатура НаомиФона: русская ЙЦУКЕН, английская QWERTY, две страницы цифр и знаков. Одна и та же в оболочке
-// (поверх, для её полей) и в каждой программе (в её окне — KeyboardPanel, docs/KEYBOARD.md). Печатает в поле в
-// фокусе через naomiKeyboard (модуль ввода «naomi», shell/input/keyboard_context). Нажатия ловит одна область мультитача: можно печатать двумя пальцами внахлёст. Буква
-// вводится при отпускании — та, что под пальцем в этот момент; «123» и «#+=» — сразу по касанию, а все страницы
-// (русская, английская, две страницы знаков) созданы заранее — смена только показывает другую. Долгое нажатие: е → ё, ь → ъ, верхний ряд —
-// цифры; «стереть» повторяется. Заглавная — сама в начале предложения; ⇧ дважды — капс. Поле просит иначе
-// (подсказки ввода Qt): пароль, адрес — без заглавной сами по себе; «только латиница» — открыться на
-// английской (свой выбор языка возвращается в обычном поле).
-//
-// Вид и места клавиш — 1:1 с клавиатурой iOS (снимок пользователя, 1125 пикселей в ширину = экран iPhone
-// @3x): все размеры — пиксели снимка × s, s = ширина / 1125. Нижний ряд — «123», «Пробел», «Ввод»; под
-// клавишами — глобус (язык) слева и «спрятать» справа (на месте микрофона). Цвета — свои (просьба
-// пользователя): буквы и пробел — серые, служебные — темнее.
-//
-// Тачпад (как в iOS): пробел подержать 0,45 с или повести по нему пальцем вбок — клавиши гаснут, и палец водит
-// курсор поля (naomiKeyboard.trackStart/trackMove/trackEnd), пробел при этом не печатается; отпустил — снова
-// клавиатура.
-//
-// Опечатки исправляет naomiSpell (spell.h) — по точкам касаний, а не по буквам: пробел, знак препинания
-// или ввод заменяют слово, если движок уверен; «стереть» сразу после исправления возвращает набранное и
-// запоминает слово. Слово с заглавной посреди фразы (имя) не трогается. Полоски вариантов над клавишами
-// нет — убрана по просьбе пользователя, исправление работает и без неё.
-//
-// Языки (функция Keyboard студии NaomiPhone): langs — "ru-en" (глобус переключает), "ru" или "en" (один, глобуса нет).
-// Лежит в ~/.config/naomi/keyboard.ini — один файл на оболочку и программы (ставит оболочка: ShellView, функции
-// проекта студии); программа читает его при запуске. Поле «только латиница» (пароль, адрес) — английская всегда.
+// Клавиатура НаомиФона: русская ЙЦУКЕН, английская QWERTY, две страницы цифр и знаков,
+// офлайн голосовой ввод RU+EN (Parakeet TDT 0.6B v3 через naomi-voice-stt) и сменные тактильные темы
+// (Amber / Neon / Stealth, сохраняются в ~/.config/naomi/keyboard.ini).
+// Печатает в поле в фокусе через naomiKeyboard (модуль ввода «naomi», shell/input/keyboard_context).
 import QtQuick
 import QtCore
 import Naomi.Ui
@@ -32,15 +10,17 @@ Item {
     id: root
     property bool tablet: false
     property alias langs: conf.langs    // ru-en | ru | en
+    property alias style: conf.style    // priliv | amber | cyber | oled
     readonly property bool bothLangs: langs !== "ru" && langs !== "en"
     property string lang: "ru"          // ru | en
-    property string userLang: "ru"      // язык, выбранный глобусом в обычном поле
+    property string userLang: "ru"      // язык, выбранный переключателем в обычном поле
     property bool latinForced: false    // поле ImhLatinOnly временно переключило на en
     Settings {
         id: conf
         location: StandardPaths.writableLocation(StandardPaths.GenericConfigLocation) + "/naomi/keyboard.ini"
         category: "keyboard"
         property string langs: "ru-en"
+        property string style: (typeof naomiShellMode !== "undefined" && naomiShellMode === "tablet") ? "priliv" : "amber"
     }
     onLangsChanged: if (!bothLangs) {
         userLang = lang = langs   // один язык — сразу он
@@ -52,27 +32,176 @@ Item {
     property int shift: 0               // 0 — строчные, 1 — одна заглавная, 2 — капс
     signal hideRequested()
 
+    // тактильные темы клавиатуры (переключаются прямо с верхней полосы)
+    readonly property var styleOrder: ["priliv", "amber", "cyber", "oled"]
+    readonly property var palettes: ({
+        priliv: {
+            name: "Прилив",
+            dot: "#B7A7FF",
+            deckTop: "#182642",
+            deckBot: "#0C1426",
+            deckLine: "#536784",
+            keyTop: "#243554",
+            keyBot: "#182642",
+            keyLip: "#0A1120",
+            keyBevel: "#44536784",
+            fnTop: "#1E2E4E",
+            fnBot: "#131F3D",
+            fnLip: "#09101E",
+            downBg: "#31587A",
+            downBorder: "#9CDBFF",
+            enterBg: "#B7A7FF",
+            enterDown: "#C9BCFF",
+            enterFg: "#181334",
+            accent: "#B7A7FF",
+            accentSoft: "#28B7A7FF",
+            accentBorder: "#78B7A7FF",
+            pillBg: "#243554",
+            pillDown: "#31587A",
+            pillBorder: "#536784",
+            voiceActive: "#FF9CAB",
+            voiceSoft: "#2EFF9CAB",
+            voiceBorder: "#99FF9CAB",
+            voiceProc: "#7DE0B7",
+            voiceProcSoft: "#287DE0B7",
+            fg: "#F3F6FF",
+            fgSub: "#AFBDD8",
+            hint: "#9CDBFF"
+        },
+        amber: {
+            name: "Amber",
+            dot: "#d8b25a",
+            deckTop: "#131417",
+            deckBot: "#090a0c",
+            deckLine: "#58d8b25a",
+            keyTop: "#26282e",
+            keyBot: "#1c1e23",
+            keyLip: "#0a0b0d",
+            keyBevel: "#16ffffff",
+            fnTop: "#17191e",
+            fnBot: "#111317",
+            fnLip: "#07080a",
+            downBg: "#3a301e",
+            downBorder: "#d8b25a",
+            enterBg: "#d8b25a",
+            enterDown: "#eccb78",
+            enterFg: "#12100a",
+            accent: "#d8b25a",
+            accentSoft: "#22d8b25a",
+            accentBorder: "#58d8b25a",
+            pillBg: "#1a1c21",
+            pillDown: "#2a2d35",
+            pillBorder: "#18ffffff",
+            voiceActive: "#e06452",
+            voiceSoft: "#2ae06452",
+            voiceBorder: "#88e06452",
+            voiceProc: "#63b6b0",
+            voiceProcSoft: "#2663b6b0",
+            fg: "#f0ede6",
+            fgSub: "#9b968c",
+            hint: "#79756c"
+        },
+        cyber: {
+            name: "Neon",
+            dot: "#22d3ee",
+            deckTop: "#0b1121",
+            deckBot: "#050812",
+            deckLine: "#6622d3ee",
+            keyTop: "#17223b",
+            keyBot: "#10182b",
+            keyLip: "#040710",
+            keyBevel: "#2422d3ee",
+            fnTop: "#0e1526",
+            fnBot: "#0a0f1c",
+            fnLip: "#03050c",
+            downBg: "#154962",
+            downBorder: "#22d3ee",
+            enterBg: "#06b6d4",
+            enterDown: "#22d3ee",
+            enterFg: "#031219",
+            accent: "#22d3ee",
+            accentSoft: "#2022d3ee",
+            accentBorder: "#5822d3ee",
+            pillBg: "#111a2e",
+            pillDown: "#1a2946",
+            pillBorder: "#2622d3ee",
+            voiceActive: "#f43f5e",
+            voiceSoft: "#2cf43f5e",
+            voiceBorder: "#88f43f5e",
+            voiceProc: "#a78bfa",
+            voiceProcSoft: "#28a78bfa",
+            fg: "#e8f4fa",
+            fgSub: "#82a8c2",
+            hint: "#38bdf8"
+        },
+        oled: {
+            name: "Stealth",
+            dot: "#e4e4e7",
+            deckTop: "#08080a",
+            deckBot: "#000000",
+            deckLine: "#28ffffff",
+            keyTop: "#1a1a1f",
+            keyBot: "#121216",
+            keyLip: "#000000",
+            keyBevel: "#16ffffff",
+            fnTop: "#0f0f12",
+            fnBot: "#0a0a0c",
+            fnLip: "#000000",
+            downBg: "#2e2e36",
+            downBorder: "#a1a1aa",
+            enterBg: "#e4e4e7",
+            enterDown: "#ffffff",
+            enterFg: "#09090b",
+            accent: "#e4e4e7",
+            accentSoft: "#1affffff",
+            accentBorder: "#3affffff",
+            pillBg: "#141418",
+            pillDown: "#24242b",
+            pillBorder: "#1cffffff",
+            voiceActive: "#ef4444",
+            voiceSoft: "#28ef4444",
+            voiceBorder: "#88ef4444",
+            voiceProc: "#94a3b8",
+            voiceProcSoft: "#2694a3b8",
+            fg: "#f4f4f5",
+            fgSub: "#8e8e98",
+            hint: "#6a6a75"
+        }
+    })
+    readonly property var pal: palettes[style] ?? palettes.amber
+    function cycleStyle() {
+        const idx = styleOrder.indexOf(style)
+        style = styleOrder[(idx + 1) % styleOrder.length]
+        if (typeof naomiHaptics !== "undefined" && naomiHaptics)
+            naomiHaptics.tap(10)
+    }
+
+    // состояние голосового ввода от naomiKeyboard
+    readonly property string voiceState: naomiKeyboard ? naomiKeyboard.voiceState : "idle"
+    readonly property real voiceLevel: naomiKeyboard ? naomiKeyboard.voiceLevel : 0
+    readonly property string voiceStatus: naomiKeyboard ? naomiKeyboard.voiceStatus : ""
+    readonly property bool canUndoVoice: naomiKeyboard ? naomiKeyboard.canUndoVoice : false
+    readonly property bool voiceBusy: voiceState === "listening" || voiceState === "processing" || voiceState === "error"
+
     // выезд и уход (просьба пользователя: чуть медленнее, чем 240 / 200 мс) — по ним же едет и окно программы
     readonly property int openMs: 320
     readonly property int closeMs: 280
 
     readonly property real s: tablet ? Math.min(width / 1125, 0.42) : width / 1125
     readonly property real edge: tablet ? 12 : 0
-    readonly property color pressedColor: "#34332e"   // нажатая клавиша и буква над пальцем — светлее клавиш
-    readonly property real keyGap: 14 * s      // между клавишами в ряду: на снимке 18, уже — клавиши шире (просьба пользователя)
+    readonly property color pressedColor: pal.downBg
+    readonly property real keyGap: tablet ? 7 : 14 * s
     readonly property real unit: (width - 2 * edge + keyGap) / 11   // шаг клавиши: русский ряд — 11 букв
-    readonly property real keyH: tablet ? Math.max(44, 130 * s) : 130 * s
-    readonly property real keyRadius: 15 * s   // скругление клавиши (по нему же — облачко ввода чата)
+    readonly property real keyH: tablet ? Math.max(46, 130 * s) : 130 * s
+    readonly property real keyRadius: tablet ? 10 : 15 * s
     readonly property real gap: tablet ? 8 : 33 * s
-    readonly property real topPad: 22 * s
+    readonly property real barH: tablet ? 48 : 40
+    readonly property real topPad: barH + (tablet ? 8 : 14 * s)
     readonly property real keysBottom: topPad + 4 * keyH + 3 * gap
-    // Палец ложится ниже, чем человек целится. Замер пользователя (11 ноября 2026, фраза трижды, 72 буквы,
-    // tools/kbtaps): касания ниже центра клавиши на 64 пикселя экрана в верхнем ряду, 38 — в среднем, 11 — в
-    // нижнем; все 9 промахов — клавиша прямо под нужной. Точка касания поднимается на 30 пикселей экрана (31 —
-    // снимка): промахов 1 из 72 (docs/KEYBOARD.md, «Попадание»). Клавиши на экране — где были
     readonly property real touchLift: tablet ? 0 : 31 * s
+    readonly property real bottomPad: tablet ? 12 : 239 * s
     readonly property real iconsY: keysBottom + (tablet ? 26 : 119 * s)
-    implicitHeight: keysBottom + (tablet ? 52 : 239 * s)
+    implicitHeight: keysBottom + bottomPad
 
     readonly property var letters: ({
         ru: ["йцукенгшщзх", "фывапролджэ", "ячсмитьбю"],
@@ -84,9 +213,7 @@ Item {
     ]
     readonly property var alts: ({ "е": "ё", "ь": "ъ" })
 
-    // Раскладки всех страниц (русская, английская, две страницы знаков) — один раз, меняются только с шириной:
-    // смена страницы лишь показывает другую, клавиши заново не создаются. Замер (11 ноября 2026): пересоздание
-    // клавиш при «123» — 33–75 мс, вместе с отпусканием пальца — ≈ 180 мс от касания до кадра
+    // Раскладки всех страниц (русская, английская, две страницы знаков) создаются заранее.
     readonly property string page: symbols ? (more ? "sym1" : "sym0") : lang
     function layoutOf(page) {
         const chars = (str, w) => str.split("").map(c => ({ kind: "char", text: c, w: w }))
@@ -106,7 +233,17 @@ Item {
             rows.push([{ kind: "shift", w: 1.45 }, { kind: "gap", w: 0.2 }].concat(chars(src[2], 1.1),
                       [{ kind: "gap", w: 0.2 }, { kind: "bksp", w: 1.45 }]))
         }
-        rows.push([{ kind: "mode", w: 2.75 }, { kind: "space", w: 5.5 }, { kind: "enter", w: 2.75 }])
+        if (tablet) {
+            rows.push([
+                { kind: "mode", w: 1.75 },
+                { kind: "char", text: ",", w: 1.0 },
+                { kind: "space", w: 5.5 },
+                { kind: "char", text: ".", w: 1.0 },
+                { kind: "enter", w: 1.75 }
+            ])
+        } else {
+            rows.push([{ kind: "mode", w: 2.75 }, { kind: "space", w: 5.5 }, { kind: "enter", w: 2.75 }])
+        }
         const out = []
         rows.forEach((row, i) => {
             let x = (width - row.reduce((sum, k) => sum + k.w, 0) * unit) / 2
@@ -131,7 +268,7 @@ Item {
         return shift > 0 && (k.page === "ru" || k.page === "en") ? k.text.toUpperCase() : k.text
     }
     function altFor(k) {
-        if (k.kind !== "char" || k.page === "sym0" || k.page === "sym1")
+        if (k.kind !== "char" || k.page === "sym0" || k.page === "sym1" || k.row >= 3)
             return ""
         const a = alts[k.text] ?? (k.row === 0 && k.col < 10 ? "1234567890"[k.col] : "")
         return shift > 0 ? a.toUpperCase() : a
@@ -139,7 +276,7 @@ Item {
 
     // какая клавиша под точкой: промежутки делятся между соседями, края ряда — крайним клавишам
     function keyAt(x, y) {
-        if (y > keysBottom + gap / 2)
+        if (y < topPad - gap / 2 || y > keysBottom + gap / 2)
             return -1
         const row = Math.max(0, Math.min(3, Math.floor((y - topPad + gap / 2) / (keyH + gap))))
         let best = -1
@@ -260,11 +397,11 @@ Item {
             | Qt.ImhNoPredictiveText | Qt.ImhUrlCharactersOnly | Qt.ImhEmailCharactersOnly | Qt.ImhDigitsOnly
             | Qt.ImhDialableCharactersOnly)) === 0
     }
-    // центры букв и разброс касаний — движку (σ: 0,45 шага клавиш и 0,38 шага рядов — подобрано пробой)
+    // центры букв и разброс касаний — движку (только ряды букв 0..2, без запятой и точки)
     function spellKeys() {
         if (!symbols)
-            naomiSpell.setKeys(keys.filter(k => k.kind === "char").map(k => ({ ch: k.text, x: k.x + k.kw / 2,
-                                                                               y: k.y + keyH / 2 })),
+            naomiSpell.setKeys(keys.filter(k => k.kind === "char" && k.row < 3).map(k => ({ ch: k.text, x: k.x + k.kw / 2,
+                                                                                            y: k.y + keyH / 2 })),
                                0.45 * unit, 0.38 * (keyH + gap))
     }
     onKeysChanged: spellKeys()
@@ -380,7 +517,6 @@ Item {
         const i = keyAt(x, y)
         if (i < 0)
             return
-        // отклик вибромотором (haptics.h); его нет вне оболочки и на телефоне без мотора
         if (typeof naomiHaptics !== "undefined" && naomiHaptics)
             naomiHaptics.tap(12)
         const kind = keys[i].kind
@@ -542,17 +678,458 @@ Item {
             }
         }
     }
-    // после «стереть» текст до курсора у программы обновляется не сразу — заглавную решаем чуть позже
     Timer { id: reshift; interval: 120; onTriggered: root.autoShift() }
 
-    Rectangle {
-        anchors.fill: parent
-        color: Theme.canvas
-        Rectangle { width: parent.width; height: 1; color: Theme.surfaceHigh }
-        Rectangle { visible: root.tablet; width: 1; height: parent.height; color: Theme.surfaceHigh }
-        Rectangle { visible: root.tablet; x: parent.width - 1; width: 1; height: parent.height; color: Theme.surfaceHigh }
+    // плавное дыхание для индикатора записи голоса
+    property real voicePulse: 0.35
+    SequentialAnimation on voicePulse {
+        running: root.visible && (root.voiceState === "listening" || root.voiceState === "processing")
+        loops: Animation.Infinite
+        NumberAnimation { to: 1.0; duration: 550; easing.type: Easing.InOutSine }
+        NumberAnimation { to: 0.25; duration: 550; easing.type: Easing.InOutSine }
     }
 
+    // ---------- корпус клавиатуры ----------
+    Rectangle {
+        anchors.fill: parent
+        radius: root.tablet ? 18 : 0
+        border.width: root.tablet ? 1 : 0
+        border.color: root.pal.deckLine
+        gradient: Gradient {
+            GradientStop { position: 0.0; color: root.pal.deckTop }
+            GradientStop { position: 1.0; color: root.pal.deckBot }
+        }
+        // ровные нижние углы у края экрана
+        Rectangle {
+            visible: root.tablet
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            height: 18
+            color: root.pal.deckBot
+        }
+        // светящаяся акцентная нить по верхнему краю
+        Rectangle {
+            x: root.tablet ? 24 : 0
+            y: 0
+            width: root.tablet ? parent.width - 48 : parent.width
+            height: 1.5
+            color: root.voiceState === "listening" ? root.pal.voiceActive
+                 : root.voiceState === "processing" ? root.pal.voiceProc
+                 : root.pal.deckLine
+            Behavior on color { ColorAnimation { duration: 180 } }
+        }
+    }
+
+    // ---------- верхняя панель инструментов + живой голосовой диктофон ----------
+    Item {
+        id: topBar
+        x: root.edge + 2
+        y: 6
+        width: parent.width - 2 * (root.edge + 2)
+        height: root.barH - 6
+
+        // Обычный режим панели инструментов
+        Item {
+            anchors.fill: parent
+            visible: !root.voiceBusy
+
+            // Слева: переключение языка и сдвиг курсора
+            Row {
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 6
+
+                Rectangle {
+                    visible: root.bothLangs
+                    height: 32
+                    width: langRow.implicitWidth + 18
+                    radius: 9
+                    color: langTap.pressed ? root.pal.pillDown : root.pal.pillBg
+                    border.width: 1
+                    border.color: root.pal.pillBorder
+                    Row {
+                        id: langRow
+                        anchors.centerIn: parent
+                        spacing: 5
+                        Text {
+                            text: "language"
+                            font.family: "Material Symbols Rounded"
+                            font.pixelSize: 16
+                            font.variableAxes: ({ "wght": 350 })
+                            color: root.pal.accent
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            text: root.lang.toUpperCase()
+                            font.family: Theme.sans
+                            font.pixelSize: 13
+                            font.weight: Font.DemiBold
+                            color: root.pal.fg
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                    TapHandler {
+                        id: langTap
+                        margin: 4
+                        onTapped: {
+                            if (typeof naomiHaptics !== "undefined" && naomiHaptics)
+                                naomiHaptics.tap(10)
+                            root.switchLang()
+                        }
+                    }
+                }
+
+                Rectangle {
+                    visible: root.tablet
+                    height: 32
+                    width: 34
+                    radius: 9
+                    color: leftTap.pressed ? root.pal.pillDown : root.pal.pillBg
+                    border.width: 1
+                    border.color: root.pal.pillBorder
+                    Text {
+                        anchors.centerIn: parent
+                        text: "chevron_left"
+                        font.family: "Material Symbols Rounded"
+                        font.pixelSize: 20
+                        color: root.pal.fgSub
+                    }
+                    TapHandler {
+                        id: leftTap
+                        margin: 4
+                        onTapped: if (naomiKeyboard) naomiKeyboard.key(Qt.Key_Left)
+                    }
+                }
+
+                Rectangle {
+                    visible: root.tablet
+                    height: 32
+                    width: 34
+                    radius: 9
+                    color: rightTap.pressed ? root.pal.pillDown : root.pal.pillBg
+                    border.width: 1
+                    border.color: root.pal.pillBorder
+                    Text {
+                        anchors.centerIn: parent
+                        text: "chevron_right"
+                        font.family: "Material Symbols Rounded"
+                        font.pixelSize: 20
+                        color: root.pal.fgSub
+                    }
+                    TapHandler {
+                        id: rightTap
+                        margin: 4
+                        onTapped: if (naomiKeyboard) naomiKeyboard.key(Qt.Key_Right)
+                    }
+                }
+            }
+
+            // По центру: переключатель стиля клавиатуры (Amber / Neon / Stealth)
+            Rectangle {
+                anchors.centerIn: parent
+                height: 30
+                width: themeRow.implicitWidth + 18
+                radius: 15
+                color: themeTap.pressed ? root.pal.pillDown : root.pal.pillBg
+                border.width: 1
+                border.color: root.pal.pillBorder
+                Row {
+                    id: themeRow
+                    anchors.centerIn: parent
+                    spacing: 6
+                    Rectangle {
+                        width: 8
+                        height: 8
+                        radius: 4
+                        color: root.pal.dot
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    Text {
+                        text: root.pal.name
+                        font.family: Theme.sans
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                        color: root.pal.fgSub
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                }
+                TapHandler {
+                    id: themeTap
+                    margin: 4
+                    onTapped: root.cycleStyle()
+                }
+            }
+
+            // Справа: Отмена голоса, Вставить, Микрофон (офлайн RU+EN), Скрыть
+            Row {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 6
+
+                Rectangle {
+                    visible: root.canUndoVoice
+                    height: 32
+                    width: undoRow.implicitWidth + 16
+                    radius: 9
+                    color: undoTap.pressed ? root.pal.pillDown : root.pal.pillBg
+                    border.width: 1
+                    border.color: root.pal.accentBorder
+                    Row {
+                        id: undoRow
+                        anchors.centerIn: parent
+                        spacing: 4
+                        Text {
+                            text: "undo"
+                            font.family: "Material Symbols Rounded"
+                            font.pixelSize: 16
+                            color: root.pal.accent
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            visible: root.tablet
+                            text: "Отмена"
+                            font.family: Theme.sans
+                            font.pixelSize: 12
+                            font.weight: Font.Medium
+                            color: root.pal.fg
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                    TapHandler {
+                        id: undoTap
+                        margin: 4
+                        onTapped: if (naomiKeyboard) naomiKeyboard.undoVoice()
+                    }
+                }
+
+                Rectangle {
+                    visible: root.tablet
+                    height: 32
+                    width: 36
+                    radius: 9
+                    color: pasteTap.pressed ? root.pal.pillDown : root.pal.pillBg
+                    border.width: 1
+                    border.color: root.pal.pillBorder
+                    Text {
+                        anchors.centerIn: parent
+                        text: "content_paste"
+                        font.family: "Material Symbols Rounded"
+                        font.pixelSize: 17
+                        font.variableAxes: ({ "wght": 350 })
+                        color: root.pal.fgSub
+                    }
+                    TapHandler {
+                        id: pasteTap
+                        margin: 4
+                        onTapped: {
+                            if (typeof naomiHaptics !== "undefined" && naomiHaptics)
+                                naomiHaptics.tap(10)
+                            if (naomiKeyboard)
+                                naomiKeyboard.pasteClipboard()
+                        }
+                    }
+                }
+
+                // Кнопка офлайн голосового ввода RU+EN
+                Rectangle {
+                    height: 32
+                    width: micRow.implicitWidth + (root.tablet ? 20 : 14)
+                    radius: 10
+                    color: micTap.pressed ? root.pal.downBg : root.pal.accentSoft
+                    border.width: 1
+                    border.color: root.pal.accentBorder
+                    Row {
+                        id: micRow
+                        anchors.centerIn: parent
+                        spacing: 5
+                        Text {
+                            text: "mic"
+                            font.family: "Material Symbols Rounded"
+                            font.pixelSize: 18
+                            font.variableAxes: ({ "FILL": 1, "wght": 400 })
+                            renderType: Text.NativeRendering
+                            color: root.pal.accent
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            visible: root.tablet
+                            text: "Голос"
+                            font.family: Theme.sans
+                            font.pixelSize: 13
+                            font.weight: Font.DemiBold
+                            color: root.pal.fg
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                    TapHandler {
+                        id: micTap
+                        margin: 5
+                        onTapped: {
+                            if (typeof naomiHaptics !== "undefined" && naomiHaptics)
+                                naomiHaptics.tap(18)
+                            if (naomiKeyboard)
+                                naomiKeyboard.toggleVoice()
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 32
+                    width: 36
+                    radius: 9
+                    color: hideTap.pressed ? root.pal.pillDown : root.pal.pillBg
+                    border.width: 1
+                    border.color: root.pal.pillBorder
+                    Text {
+                        anchors.centerIn: parent
+                        text: "keyboard_hide"
+                        font.family: "Material Symbols Rounded"
+                        font.pixelSize: 19
+                        font.variableAxes: ({ "wght": 320 })
+                        color: root.pal.fgSub
+                    }
+                    TapHandler {
+                        id: hideTap
+                        margin: 4
+                        onTapped: root.hideRequested()
+                    }
+                }
+            }
+        }
+
+        // Активная капсула диктовки (запись / распознавание / ошибка)
+        Rectangle {
+            anchors.fill: parent
+            anchors.topMargin: 2
+            anchors.bottomMargin: 2
+            visible: root.voiceBusy
+            radius: 12
+            color: root.voiceState === "processing" ? root.pal.voiceProcSoft : root.pal.voiceSoft
+            border.width: 1
+            border.color: root.voiceState === "processing" ? root.pal.voiceProc : root.pal.voiceBorder
+
+            // Слева: пульсирующий индикатор и 9-полосный эквалайзер речи
+            Row {
+                anchors.left: parent.left
+                anchors.leftMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 10
+
+                Rectangle {
+                    width: 10
+                    height: 10
+                    radius: 5
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: root.voiceState === "processing" ? root.pal.voiceProc : root.pal.voiceActive
+                    opacity: root.voiceState === "error" ? 1.0 : root.voicePulse
+                }
+
+                Row {
+                    visible: root.voiceState === "listening"
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 3
+                    Repeater {
+                        model: [0.36, 0.58, 0.84, 0.96, 1.0, 0.92, 0.80, 0.56, 0.34]
+                        Rectangle {
+                            required property real modelData
+                            required property int index
+                            readonly property real wave: Math.max(0.16, Math.min(1.0,
+                                (root.voiceLevel * 1.15 + 0.14 * root.voicePulse) * modelData))
+                            width: 3
+                            height: Math.round(6 + 18 * wave)
+                            radius: 1.5
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: root.pal.voiceActive
+                            Behavior on height { NumberAnimation { duration: 65 } }
+                        }
+                    }
+                }
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.voiceStatus !== "" ? root.voiceStatus
+                        : (root.voiceState === "processing" ? "Распознаю RU+EN…" : "Слушаю…")
+                    font.family: Theme.sans
+                    font.pixelSize: 13
+                    font.weight: Font.Medium
+                    color: root.pal.fg
+                }
+            }
+
+            // Справа: Отмена и Готово (остановить и распознать сразу)
+            Row {
+                anchors.right: parent.right
+                anchors.rightMargin: 8
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 6
+
+                Rectangle {
+                    visible: root.voiceState === "listening" || root.voiceState === "processing"
+                    height: 28
+                    width: 32
+                    radius: 8
+                    color: cancelTap.pressed ? root.pal.pillDown : root.pal.pillBg
+                    border.width: 1
+                    border.color: root.pal.pillBorder
+                    Text {
+                        anchors.centerIn: parent
+                        text: "close"
+                        font.family: "Material Symbols Rounded"
+                        font.pixelSize: 18
+                        color: root.pal.fgSub
+                    }
+                    TapHandler {
+                        id: cancelTap
+                        margin: 4
+                        onTapped: if (naomiKeyboard) naomiKeyboard.cancelVoice()
+                    }
+                }
+
+                Rectangle {
+                    visible: root.voiceState === "listening"
+                    height: 28
+                    width: doneRow.implicitWidth + 16
+                    radius: 8
+                    color: stopTap.pressed ? root.pal.enterDown : root.pal.voiceActive
+                    Row {
+                        id: doneRow
+                        anchors.centerIn: parent
+                        spacing: 4
+                        Text {
+                            text: "check"
+                            font.family: "Material Symbols Rounded"
+                            font.pixelSize: 16
+                            font.variableAxes: ({ "wght": 500 })
+                            color: "#ffffff"
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            visible: root.tablet
+                            text: "Готово"
+                            font.family: Theme.sans
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            color: "#ffffff"
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                    TapHandler {
+                        id: stopTap
+                        margin: 4
+                        onTapped: {
+                            if (typeof naomiHaptics !== "undefined" && naomiHaptics)
+                                naomiHaptics.tap(14)
+                            if (naomiKeyboard)
+                                naomiKeyboard.stopVoice()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- клавиши ----------
     Repeater {   // все страницы созданы заранее, видна одна (page)
         model: root.pages
         Item {
@@ -569,101 +1146,160 @@ Item {
                     required property int index
                     readonly property string kind: modelData.kind
                     readonly property bool down: pageItem.active && root.downKeys.indexOf(index) >= 0
-                    readonly property bool fn: kind !== "char" && kind !== "space"
+                    readonly property bool fn: kind !== "char" && kind !== "space" && kind !== "enter"
+                    readonly property bool isEnter: kind === "enter"
+                    readonly property bool isShiftLit: kind === "shift" && root.shift > 0
+                    readonly property string hintText: root.altFor(modelData)
                     visible: kind !== "gap"
                     x: modelData.x + root.keyGap / 2
                     y: modelData.y
                     width: modelData.kw - root.keyGap
                     height: root.keyH
                     radius: root.keyRadius
-                    // без янтаря и рамок (просьба пользователя): нажатая — светлее, включённый ⇧ — залитая стрелка;
-                    // тачпад — все клавиши одного цвета и без надписей (как в iOS)
-                    color: root.padActive ? Theme.surface : down ? root.pressedColor : fn ? Theme.surface : Theme.surfaceHigh
-                    Behavior on color { enabled: root.padActive; ColorAnimation { duration: 150 } }
+                    color: root.padActive ? root.pal.fnBot : (fn ? root.pal.fnLip : root.pal.keyLip)
+
+                    // верхняя тактильная грань клавиши (3D-фаска)
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.bottomMargin: root.padActive ? 0 : (key.down ? 1 : 2.5)
+                        radius: root.keyRadius
+                        border.width: root.padActive ? 0 : 1
+                        border.color: key.isEnter ? "transparent"
+                                    : key.down ? root.pal.downBorder
+                                    : key.isShiftLit ? root.pal.accent
+                                    : root.pal.keyBevel
+                        gradient: Gradient {
+                            GradientStop {
+                                position: 0.0
+                                color: root.padActive ? root.pal.fnBot
+                                     : key.isEnter ? (key.down ? root.pal.enterDown : root.pal.enterBg)
+                                     : key.down ? root.pal.downBg
+                                     : key.fn ? root.pal.fnTop
+                                     : root.pal.keyTop
+                            }
+                            GradientStop {
+                                position: 1.0
+                                color: root.padActive ? root.pal.fnBot
+                                     : key.isEnter ? (key.down ? root.pal.enterDown : root.pal.enterBg)
+                                     : key.down ? root.pal.downBg
+                                     : key.fn ? root.pal.fnBot
+                                     : root.pal.keyBot
+                            }
+                        }
+                    }
+
+                    // подсказка долгого нажатия (1..0, ё, ъ)
+                    Text {
+                        opacity: root.padActive ? 0 : 0.72
+                        Behavior on opacity { NumberAnimation { duration: 150 } }
+                        visible: key.hintText !== ""
+                        anchors.top: parent.top
+                        anchors.topMargin: 3
+                        anchors.right: parent.right
+                        anchors.rightMargin: 6
+                        text: key.hintText
+                        font.family: Theme.sans
+                        font.pixelSize: 10
+                        font.weight: Font.Medium
+                        color: root.pal.hint
+                    }
 
                     Text {   // буквы и знаки
                         opacity: root.padActive ? 0 : 1
                         Behavior on opacity { NumberAnimation { duration: 150 } }
                         anchors.centerIn: parent
+                        anchors.verticalCenterOffset: -1
                         visible: key.kind === "char"
                         text: root.label(key.modelData)
                         font.family: Theme.sans
-                        font.pixelSize: 24
-                        color: Theme.text
+                        font.pixelSize: root.tablet ? 23 : 24
+                        font.weight: Font.Normal
+                        color: root.pal.fg
                     }
-                    Text {   // ⇧ и ⌫ — значки Material Symbols, как SF Symbols в iOS
+                    Text {   // ⇧ и ⌫ — значки Material Symbols
                         opacity: root.padActive ? 0 : 1
                         Behavior on opacity { NumberAnimation { duration: 150 } }
                         anchors.centerIn: parent
+                        anchors.verticalCenterOffset: -1
                         visible: key.kind === "shift" || key.kind === "bksp"
                         text: key.kind === "bksp" ? "backspace" : root.shift === 2 ? "shift_lock" : "shift"
                         font.family: "Material Symbols Rounded"
-                        font.pixelSize: 24
-                        font.variableAxes: ({ "FILL": key.kind === "shift" && root.shift > 0 ? 1 : 0, "wght": 300 })
-                        renderType: Text.NativeRendering   // у залитого значка контуры накладываются — по полю расстояний контур двоился
-                        color: Theme.text
+                        font.pixelSize: 23
+                        font.variableAxes: ({ "FILL": key.isShiftLit ? 1 : 0, "wght": 320 })
+                        renderType: Text.NativeRendering
+                        color: key.isShiftLit ? root.pal.accent : root.pal.fg
                     }
-                    Text {   // «123», «#+=», «Пробел», «Ввод»
+                    Text {   // «123», «#+=», «Пробел · RU», «Ввод»
                         opacity: root.padActive ? 0 : 1
                         Behavior on opacity { NumberAnimation { duration: 150 } }
                         anchors.centerIn: parent
+                        anchors.verticalCenterOffset: -1
                         visible: text !== ""
                         text: ({ mode: key.modelData.page.startsWith("sym") ? (root.lang === "ru" ? "АБВ" : "ABC") : "123",
                                  more: key.modelData.page === "sym1" ? "123" : "#+=",
-                                 space: root.lang === "ru" ? "Пробел" : "space",
-                                 enter: root.lang === "ru" ? "Ввод" : "return" })[key.kind] ?? ""
+                                 space: root.lang === "ru" ? "Пробел · RU" : "Space · EN",
+                                 enter: root.lang === "ru" ? "Ввод" : "Return" })[key.kind] ?? ""
                         font.family: Theme.sans
-                        font.pixelSize: key.kind === "more" ? 15 : 17
-                        color: Theme.text
+                        font.pixelSize: key.kind === "space" ? 13 : (key.kind === "more" ? 14 : 16)
+                        font.weight: key.isEnter ? Font.DemiBold : Font.Medium
+                        color: key.isEnter ? root.pal.enterFg
+                             : key.kind === "space" ? root.pal.fgSub
+                             : root.pal.fg
                     }
                 }
             }
         }
     }
 
-    // увеличенная буква над пальцем; над ней — что даст долгое нажатие
+    // увеличенная буква над пальцем; в углу — что даст долгое нажатие
     Rectangle {
         readonly property var k: root.previewKey >= 0 ? root.keys[root.previewKey] : null
         visible: k !== null
-        width: k ? Math.max(k.kw + 10, 46) : 0
-        height: 66
-        x: k ? Math.max(0, Math.min(root.width - width, k.x + k.kw / 2 - width / 2)) : 0
-        y: k ? k.y - height + 8 : 0
-        radius: 10
-        color: root.pressedColor
+        width: k ? Math.max(k.kw + 12, 48) : 0
+        height: 64
+        x: k ? Math.max(4, Math.min(root.width - width - 4, k.x + k.kw / 2 - width / 2)) : 0
+        y: k ? k.y - height + 6 : 0
+        radius: 12
+        color: root.pal.downBg
+        border.width: 1
+        border.color: root.pal.accent
         Text {
-            anchors.horizontalCenter: parent.horizontalCenter
-            y: 12
+            anchors.centerIn: parent
             text: parent.k ? root.label(parent.k) : ""
             font.family: Theme.sans
-            font.pixelSize: 30
-            color: Theme.text
+            font.pixelSize: 28
+            font.weight: Font.Medium
+            color: root.pal.fg
         }
         Caps {
             anchors.right: parent.right
-            anchors.rightMargin: 5
-            y: 4
+            anchors.rightMargin: 6
+            y: 5
             text: parent.k ? root.altFor(parent.k) : ""
             font.pixelSize: 10
+            color: root.pal.accent
         }
     }
 
+    // область мультитача — строго под верхней панелью, чтобы не перехватывать кнопки панели
     MultiPointTouchArea {
+        x: 0
+        y: root.barH
         width: parent.width
-        height: root.keysBottom + root.gap / 2
+        height: root.keysBottom - root.barH + root.gap / 2
         mouseEnabled: true
-        onPressed: (points) => { for (const p of points) root.press(p.pointId, p.x, p.y - root.touchLift) }
-        onUpdated: (points) => { for (const p of points) root.move(p.pointId, p.x, p.y - root.touchLift) }
+        onPressed: (points) => { for (const p of points) root.press(p.pointId, p.x, p.y + root.barH - root.touchLift) }
+        onUpdated: (points) => { for (const p of points) root.move(p.pointId, p.x, p.y + root.barH - root.touchLift) }
         onReleased: (points) => { for (const p of points) root.release(p.pointId, true) }
         onCanceled: (points) => { for (const p of points) root.release(p.pointId, false) }
     }
 
-    // под клавишами, как в iOS: глобус — язык (слева), «спрятать» — справа, на месте микрофона
+    // нижние значки телефона (на планшете они в верхней панели, без лишней пустой полосы)
     Repeater {
-        model: [{ icon: "language", cx: 125, act: "lang" }, { icon: "keyboard_hide", cx: 1000, act: "hide" }]
+        model: root.tablet ? [] : [{ icon: "language", cx: 125, act: "lang" }, { icon: "keyboard_hide", cx: 1000, act: "hide" }]
         Text {
             required property var modelData
-            visible: modelData.act !== "lang" || root.bothLangs   // один язык — глобуса нет
+            visible: modelData.act !== "lang" || root.bothLangs
             x: modelData.cx * root.width / 1125 - width / 2
             y: root.iconsY - height / 2
             font.family: "Material Symbols Rounded"

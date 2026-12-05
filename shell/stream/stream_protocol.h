@@ -13,13 +13,15 @@ namespace stream {
 
 constexpr int kPort = 8478;
 constexpr int kDirectPort = 8479;   // картинка напрямую: слушает только адрес кабеля (usb), только по пропуску
+constexpr uint16_t kUdpPort = 8480; // Wi-Fi UDP медиаканал + selective NACK: слушает адрес Wi-Fi, только по токену UdpOffer
 constexpr int kParkedPingS = 30;    // трансляция выключена (Switch 0): тихий путь зритель пингует так редко;
 constexpr int kParkedSilentS = 95;  // молчит дольше — мёртв (обе стороны закрывают)
 
 enum Type : uint8_t {
     // телефон → зритель
-    Hello = 1,      // JSON: width, height, fps, codec (строка для WebCodecs), name, mode (phone / desktop),
-                    // gen — номер (по всем путям; зритель берёт один раз)
+    Hello = 1,      // JSON: width, height, fps, codec (строка для WebCodecs), bitrate, name, mode (phone / desktop),
+                    // fullRange (bool), bitDepth (8 / 10), maxWidth (2880 на планшете, 1920 на телефоне),
+                    // hevc10 (bool — поддержка 10-bit HEVC Main 10 / QP10), gen — номер (по всем путям; зритель берёт один раз)
     Video = 2,      // u64 захват, мкс (часы телефона), u64 сжат, мкс, u8 флаги (1 — опорный), Annex B
     Pong = 3,       // u64 время зрителя (как прислал), u64 часы телефона, мкс
     Route = 4,      // u8: по чему пришёл этот путь (Route*) — ответ на Join, по тому же пути
@@ -62,9 +64,10 @@ enum Type : uint8_t {
                     // без них — ширина 1280, масштаб 1,5 (окно Mac): форма окна зрителя (docs/DESKTOP.md); смотрят
                     // стол — телефон отвечает новым Hello
     Want = 23,      // JSON: codec ("h264" / "hevc"), fps стола (30…120), encodeFps — какую частоту назвать кодеру (не
-                    // меньше fps: больше — сжатие быстрее, частоты кодера драйвер ставит по ней) — приставке на Pi —
-                    // HEVC под частоту монитора (docs/PI.md); до Mode; кодер уже идёт — новый Hello. Новый сеанс —
-                    // снова H.264 и 90 к/с (окно Mac Want не шлёт). audio: true — зритель играет звук стола (Audio)
+                    // меньше fps: больше — сжатие быстрее, частоты кодера драйвер ставит по ней), width (720…2880 на
+                    // планшете, 720…1920 на телефоне), lowLatency (bool), bitrate (бит/с), minQp (0…40), maxQp (6…51),
+                    // fullRange (bool, по умолчанию false), bitDepth (8 / 10, по умолчанию 8), audio: true — звук стола.
+                    // Новый сеанс — снова H.264 и 90 к/с (окно Mac Want не шлёт)
     Tick = 24,      // [u64 значение — вернётся в Echo с кадром] такт зрителя: кадр стола — сейчас, если есть что рисовать.
                     // Приставка на Pi шлёт его перед каждым
                     // обновлением своего монитора — кадры идут в его такт, без дрейфа частот (docs/PI.md, «Плавность»);
@@ -161,7 +164,19 @@ enum Type : uint8_t {
                     // палец — u8 x, u8 y (доли трекпада × 255), u8 1 — не считается (лежит, ладонь, печать).
                     // Не чаще 30 в секунду; пальцев не стало и «что распознано» сменилось — сразу
     PadAction = 45, // зритель → телефон (в Input): u8 действие стола по смахиванию: 1 — меню N (открыть или закрыть)
+    // Опциональный Wi-Fi UDP-медиаканал + выборочный NACK (план 2B: только Wi-Fi, кабель/adb forward остаётся на TCP).
+    // Клиент после Hello шлёт UdpAsk по аутентифицированному SSH-каналу; телефон открывает UDP на Wi-Fi-интерфейсе и
+    // отвечает UdpOffer: u8[4] IPv4 + u16 порт (LE) + u8[16] случайный токен сеанса. Дальше клиент шлёт UDP 'N','H'+token[16]
+    // (keepalive каждые 1,5 с), телефон шлёт видеофрагменты 'N','U' и пересылает пропущенные фрагменты по 'N','K' (NACK).
+    UdpAsk = 47,
+    UdpOffer = 48,
 };
+
+constexpr size_t kUdpVideoHeader = 31;  // 'N','U'(2) + tok4(4) + frameId(4) + fragIdx(2) + fragCnt(2) + flags(1) + capUs(8) + encUs(8)
+constexpr size_t kUdpMaxPayload = 1200; // итого <= 1231 байт (без IP-фрагментации в Wi-Fi / PPPoE)
+constexpr uint8_t kUdpFlagKey = 1;
+constexpr uint8_t kUdpFlagHevc = 2;
+constexpr uint8_t kUdpFlag10Bit = 4;
 
 enum CursorShape : uint8_t {
     CursorArrow = 0, CursorHand = 1, CursorText = 2,

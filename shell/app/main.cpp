@@ -40,6 +40,7 @@
 #include "project_file.h"
 #include "spell.h"
 #include "stream_service.h"
+#include "display_rx_service.h"
 #include "system_stats.h"
 #include "system_tools.h"
 #include "unix_signals.h"
@@ -48,11 +49,18 @@
 #include "term_view.h"
 #include "shell_compositor.h"
 #include "web_link.h"
+#include "rotation_animator.h"
+#include "spring_engine.h"
+#include "tablet_status_bridge.h"
+#include "tablet_window_manager.h"
+#include "touch_pipeline.h"
 
+#include <QClipboard>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusPendingCall>
 #include <QDBusServiceWatcher>
+#include <QElapsedTimer>
 #include <QFont>
 #include <QGuiApplication>
 #include <QPointer>
@@ -66,6 +74,7 @@
 #include <QWaylandViewporter>
 #include <QtPlugin>
 
+#include <cmath>
 #include <malloc.h>
 #include <memory>
 #include <wayland-server-core.h>
@@ -94,6 +103,11 @@ int main(int argc, char **argv)
 
     const QString waylandSocket = "wayland-naomi";
     const auto &profile = DeviceProfile::current();
+    // Режим оболочки на планшете: NAOMI_SHELL_MODE=tablet|legacy (по умолчанию tablet на pipa;
+    // legacy мгновенно возвращает прежний Desktop.qml без захвата evdev и без регрессий).
+    const QString envShellMode = qEnvironmentVariable("NAOMI_SHELL_MODE").trimmed().toLower();
+    const bool tabletShellMode = profile.tablet && envShellMode != QLatin1String("legacy");
+    const QString shellMode = tabletShellMode ? QStringLiteral("tablet") : QStringLiteral("legacy");
     // плотность — от драйвера экрана (2,75 на полной ширине, меньше — в той же доле): у программ та же
     const double density = app.primaryScreen()->devicePixelRatio();
 
@@ -103,14 +117,34 @@ int main(int argc, char **argv)
     SystemStats system;
     SystemTools systemTools(profile.tablet);
     Power power;
-    Haptics haptics;   // вибромотор: отклик клавиатуры (haptics.h)
+    Haptics haptics;   // вибромотор: отклик клавиатуры и жестов (haptics.h)
+    naomi::touch::TouchPipeline touchPipeline;
+    naomi::compositor::SpringEngine springEngine;
+    naomi::compositor::RotationAnimator rotationAnimator;
+    naomi::compositor::TabletWindowManager windowManager;
+    naomi::compositor::TabletStatusBridge tabletBridge;
+    rotationAnimator.snapToRotation(stats.sceneRotation());
     auto *keyboard = KeyboardContext::instance();
     if (profile.tablet && keyboard) {
-        keyboard->setManualOnly(true);
+        if (tabletShellMode) {
+            keyboard->initAutoShow(false);
+            keyboard->setSuppressAutoShow(systemTools.hardwareKeyboard());
+            QObject::connect(&systemTools, &SystemTools::hardwareChanged, keyboard, [&systemTools, keyboard] {
+                keyboard->setSuppressAutoShow(systemTools.hardwareKeyboard());
+            });
+        } else {
+            keyboard->setManualOnly(true);
+        }
         keyboard->setDismissOnFocusLoss(true);
         QObject::connect(&power, &Power::displayOnChanged, keyboard, [&power, keyboard] {
             if (!power.displayOn())
                 keyboard->hideInputPanel();
+        });
+        QObject::connect(keyboard, &KeyboardContext::insetHeightChanged, &windowManager, [keyboard, &windowManager] {
+            windowManager.setImeInsetHeight(keyboard->insetHeight());
+        });
+        QObject::connect(keyboard, &KeyboardContext::cursorRectChanged, &windowManager, [keyboard, &windowManager] {
+            windowManager.setCursorRect(keyboard->cursorRect());
         });
     }
     AppLauncher apps(waylandSocket, density);
@@ -119,9 +153,15 @@ int main(int argc, char **argv)
     PadKeys padKeys(&games);              // кнопки геймпада клавишами (docs/GAMES.md, «Кнопки геймпада»)
     ProjectFile project;
     StreamService streamService;   // трансляция экрана на Mac (docs/STREAM.md)
+    popkalink::DisplayRxService displayRx; // приёмник 2-го монитора Windows / PopkaLink (USB adb + Wi-Fi UDP)
     if (profile.tablet && keyboard) {
         QPointer<StreamService> stream(&streamService);
-        keyboard->setKeyFallback([stream](bool down, int qtKey, int modifiers, const QString &text) {
+        QPointer<popkalink::DisplayRxService> rx(&displayRx);
+        keyboard->setKeyFallback([stream, rx](bool down, int qtKey, int modifiers, const QString &text) {
+            if (rx && rx->viewOpen()) {
+                rx->sendKey(down, qtKey, modifiers, text);
+                return;
+            }
             if (stream)
                 stream->injectKey(down, qtKey, modifiers, text);
         });
@@ -147,8 +187,11 @@ int main(int argc, char **argv)
     qmlRegisterType<WebSurface>("Naomi.Desk", 1, 0, "WebSurface");           // страница браузера по контуру окна
     qmlRegisterType<TermView>("Naomi.Desk", 1, 0, "TermView");               // текст вкладки «Терминала»
     qmlRegisterType<ShellCompositor>("Naomi.Shell", 1, 0, "ShellCompositor");   // корень Main.qml: общий буфер обмена
+    qmlRegisterType<naomi::compositor::SpringValue>("Naomi.Tablet", 1, 0, "SpringValue");
     qmlRegisterType<VideoPlane>("Naomi.Preview", 1, 0, "VideoPlane");        // кадр видео «Просмотра» — текстурами
     qmlRegisterUncreatableType<PreviewVideo>("Naomi.Preview", 1, 0, "PreviewVideo", QStringLiteral("naomiPreview.video"));
+    qmlRegisterType<popkalink::DisplayVideoPlane>("Naomi.DisplayRx", 1, 0, "DisplayVideoPlane");
+    qmlRegisterType<popkalink::CursorOverlayItem>("Naomi.DisplayRx", 1, 0, "CursorOverlay");
     std::unique_ptr<DevTrace> trace(qEnvironmentVariableIsSet("NAOMI_TRACE") ? new DevTrace : nullptr);
     // данные службы — пока горит экран или смотрят трансляцию: стол у приставки живёт, пока телефон лежит в AOD, и
     // звук, Bluetooth, Wi-Fi нужны ему свежими (без этого окно звука считало шаг от громкости, устаревшей на минуты)
@@ -165,6 +208,9 @@ int main(int argc, char **argv)
         systemTools.setActive(power.displayOn());
         phone.setActive(power.displayOn() || streamService.connected(), power.dozing());
         power.setDesk(streamService.desktop());
+        touchPipeline.setDisplayOn(power.displayOn());
+        windowManager.setDisplayOn(power.displayOn());
+        tabletBridge.setActive(power.displayOn());
         notifyPerfDisplay();
     };
     QObject::connect(&power, &Power::displayOnChanged, &app, onScreen);
@@ -191,6 +237,7 @@ int main(int argc, char **argv)
     ctx->setContextProperty("naomiKeyboard", keyboard);
     ctx->setContextProperty("naomiSpell", &spell);
     ctx->setContextProperty("naomiStream", &streamService);
+    ctx->setContextProperty("naomiDisplayRx", &displayRx);
     ctx->setContextProperty("naomiFiles", &files);
     ctx->setContextProperty("naomiPreview", &preview);
     ctx->setContextProperty("naomiWeb", &web);
@@ -198,6 +245,13 @@ int main(int argc, char **argv)
     ctx->setContextProperty("naomiForce", &force);
     ctx->setContextProperty("naomiDensity", density);
     ctx->setContextProperty("naomiTablet", profile.tablet);
+    ctx->setContextProperty("naomiShellMode", shellMode);
+    ctx->setContextProperty("naomiTouch", &touchPipeline);
+    ctx->setContextProperty("naomiGesture", touchPipeline.gestureRecognizer());
+    ctx->setContextProperty("naomiSprings", &springEngine);
+    ctx->setContextProperty("naomiRotation", &rotationAnimator);
+    ctx->setContextProperty("naomiWM", &windowManager);
+    ctx->setContextProperty("naomiTabletBridge", &tabletBridge);
     ctx->setContextProperty("naomiWaylandSocket", waylandSocket);
     ctx->setContextProperty("naomiTrace", trace.get());
     QObject::connect(&engine, &QQmlEngine::quit, &app, &QGuiApplication::quit);
@@ -235,10 +289,14 @@ int main(int argc, char **argv)
     power.attach(window);
     // На планшете стол занимает панель; у телефона размер второго вывода задаёт зритель.
     SystemMonitor monitor;   // монитор системы — окно под индикатором подключения; живёт дольше сцены стола
-    DesktopScreen desktop(&engine, app.applicationDirPath() + "/qml/desktop/Desktop.qml",
+    const QString legacyDesktopQml = app.applicationDirPath() + "/qml/desktop/Desktop.qml";
+    const QString tabletShellQml = app.applicationDirPath() + "/qml/tablet/TabletShell.qml";
+    DesktopScreen desktop(&engine, tabletShellMode ? tabletShellQml : legacyDesktopQml,
                           profile.tablet ? window->screen()->size() : QSize(1280, 720), profile.tablet ? density : 1.5,
                           profile.tablet ? window : nullptr, stats.sceneRotation());
-    ctx->setContextProperty("naomiDesk", &desktop);   // масштаб стола — программам стола (Desktop.qml)
+    if (tabletShellMode)
+        desktop.setFallbackQml(legacyDesktopQml);
+    ctx->setContextProperty("naomiDesk", &desktop);   // масштаб стола — программам стола (Desktop.qml / TabletShell.qml)
     monitor.setDesk(&desktop);
     ctx->setContextProperty("naomiMonitor", &monitor);
     // скриншоты стола (Shift+Alt+3 и 4, docs/DESKTOP.md, «Скриншоты»): миниатюра — image://deskshot/N
@@ -251,9 +309,65 @@ int main(int argc, char **argv)
         desktop.setCompositor(compositor, output);
     if (profile.tablet) {
         desktop.setNativeRefreshRate(window->screen()->refreshRate());
-        QObject::connect(&stats, &DisplayStats::changed, &desktop, [&] { desktop.setNativeRefreshRate(stats.refreshHz()); });
+        QObject::connect(&stats, &DisplayStats::changed, &desktop, [&] {
+            desktop.setNativeRefreshRate(stats.refreshHz());
+            touchPipeline.setRefreshHz(stats.refreshHz());
+        });
         if (!desktop.showNative())
             return 1;
+        // Импульс производительности при касании/прокрутке/инерции (naomid Perf::BoostInteraction):
+        // поднимает GPU (525+ МГц, force_no_nap=1) и CPU Big/Prime на 750 мс, затем полностью возвращает в покой.
+        auto lastBoost = std::make_shared<QElapsedTimer>();
+        auto boostInteraction = [&power, lastBoost] {
+            if (!power.displayOn())
+                return;
+            if (lastBoost->isValid() && lastBoost->elapsed() < 220)
+                return;
+            lastBoost->restart();
+            QDBusMessage m = QDBusMessage::createMethodCall(QStringLiteral("org.naomi.Phone"),
+                                                            QStringLiteral("/org/naomi/Phone/Perf"),
+                                                            QStringLiteral("org.naomi.Phone.Perf"),
+                                                            QStringLiteral("BoostInteraction"));
+            m << 750;
+            QDBusConnection::systemBus().asyncCall(m);
+        };
+        QObject::connect(&touchPipeline, &naomi::touch::TouchPipeline::touchActivity, &app, boostInteraction);
+        QObject::connect(&touchPipeline, &naomi::touch::TouchPipeline::interactionActivity, &app, boostInteraction);
+        QObject::connect(&streamService, &StreamService::activity, &app, boostInteraction);
+        if (tabletShellMode && !desktop.usedFallback()) {
+            const QSize panelPx = stats.panelSize().isValid() && !stats.panelSize().isEmpty()
+                                      ? stats.panelSize()
+                                      : QSize(int(std::lround(window->screen()->size().width() * density)),
+                                              int(std::lround(window->screen()->size().height() * density)));
+            const bool allowEvdev = qEnvironmentVariable("NAOMI_EVDEV_TOUCH") != QLatin1String("0");
+            touchPipeline.attach(window, panelPx.width(), panelPx.height(), density,
+                                 stats.sceneRotation(), window->screen()->refreshRate(), allowEvdev);
+            QObject::connect(&touchPipeline, &naomi::touch::TouchPipeline::touchActivity, &power, &Power::activity);
+            QObject::connect(&touchPipeline, &naomi::touch::TouchPipeline::wakeRequested, &power, &Power::wake);
+            QObject::connect(&touchPipeline, &naomi::touch::TouchPipeline::hapticPulse, &haptics, &Haptics::tap);
+
+            // Связка per-app cgroup.freeze и защиты от OOM в TabletWindowManager <-> AppLauncher
+            naomi::compositor::TabletWindowManager::LifecycleHooks hooks;
+            hooks.freezePid = [&apps](qint64 pid, bool freeze) { return apps.freezeApp(pid, freeze); };
+            hooks.isPidFrozen = [&apps](qint64 pid) { return apps.isAppFrozen(pid); };
+            hooks.setOomScoreAdj = [&apps](qint64 pid, int score) { return apps.setOomScoreAdj(pid, score); };
+            hooks.hasActiveAudio = [&apps](qint64 pid) {
+                apps.refreshAudioStreamsAsync();
+                return apps.hasActiveAudioStream(pid);
+            };
+            windowManager.setLifecycleHooks(std::move(hooks));
+            QObject::connect(&apps, &AppLauncher::exited, &windowManager,
+                             [&apps, &windowManager](qint64 pid, const QString &, int) {
+                                 // Если подгруппа cgroup всё ещё жива (вышел только wrapper-скрипт, а GUI-клиент жив),
+                                 // задачу не удаляем — её корректно закроет закрытие Wayland-окна.
+                                 if (apps.groupOf(pid).isEmpty())
+                                     windowManager.onProcessExited(pid);
+                             });
+        } else if (desktop.usedFallback() && keyboard) {
+            // Откат на legacy Desktop.qml при ошибке загрузки TabletShell.qml
+            keyboard->setManualOnly(true);
+            ctx->setContextProperty("naomiShellMode", QStringLiteral("legacy"));
+        }
     }
     android.setDeskOutput(desktop.output());   // Android видит из выводов только стол (android_apps.h)
     android.setWinOutput(desktop.winOutput(), [&apps](qint64 pid) { return apps.deskApp(pid) == QLatin1String("win"); });
@@ -261,10 +375,41 @@ int main(int argc, char **argv)
         streamService.attachDesktop(&desktop);
     streamService.attach(window, profile.tablet ? &desktop : nullptr, stats.sceneRotation());
     if (profile.tablet) {
+        displayRx.start();
         QObject::connect(&stats, &DisplayStats::sceneRotationChanged, &desktop, [&] {
             desktop.setSceneRotation(stats.sceneRotation());
             streamService.setNativeRotation(stats.sceneRotation());
+            touchPipeline.setSceneRotation(stats.sceneRotation());
+            rotationAnimator.setTargetRotation(stats.sceneRotation());
+            const bool port = (stats.sceneRotation() % 180) == 0;
+            const int relRot = (stats.sceneRotation() - profile.landscapeRotation + 360) % 360;
+            displayRx.sendRotation(relRot, port ? 900 : 1440, port ? 1440 : 900);
         });
+        // Общая мышь/клавиатура с Windows -> PopkaPhone OS + яркость + буфер обмена
+        QObject::connect(&displayRx, &popkalink::DisplayRxService::sharedMouseEvent, &streamService,
+                         [&streamService, &power](int kind, int buttons, float x, float y, int wx, int wy) {
+                             power.activity();
+                             if (kind == 3)
+                                 streamService.injectScroll(x, y, double(wx) / 1200.0, -double(wy) / 1200.0);
+                             else
+                                 streamService.injectPointer(buttons, x, y);
+                         });
+        QObject::connect(&displayRx, &popkalink::DisplayRxService::sharedKeyEvent, &streamService,
+                         [&streamService, &power](bool down, int key, int mods, const QString &text) {
+                             power.activity();
+                             streamService.injectKey(down, key, mods, text);
+                         });
+        QObject::connect(&displayRx, &popkalink::DisplayRxService::brightnessRequested, &power,
+                         [&power](int pct, bool autoMode) {
+                             power.setAutoBrightness(autoMode);
+                             if (!autoMode)
+                                 power.setBrightness(std::clamp(pct, 1, 100) / 100.0);
+                         });
+        QObject::connect(&displayRx, &popkalink::DisplayRxService::clipboardReceived, &app,
+                         [](const QString &text) {
+                             if (QClipboard *cb = QGuiApplication::clipboard())
+                                 cb->setText(text);
+                         });
     }
     QObject::connect(&streamService, &StreamService::activity, &power, &Power::activity);
     // Стол без зрителя (docs/WEB.md, «Без зрителя»): зритель ушёл сам — ролики браузера на паузу, через 2 минуты
@@ -323,7 +468,8 @@ int main(int argc, char **argv)
     if (trace)
         trace->attach(window);
     auto *unixSignals = new UnixSignals(&app);
-    // SIGTERM: сначала программы (им для выхода нужен композитор), потом сама оболочка; Android гасит себя сам
+    // SIGTERM: сначала разморозить все задачи, затем программы (им для выхода нужен композитор), потом оболочка
+    QObject::connect(unixSignals, &UnixSignals::terminate, &windowManager, &naomi::compositor::TabletWindowManager::unfreezeAll);
     QObject::connect(unixSignals, &UnixSignals::terminate, &android, &AndroidApps::shutdown);
     QObject::connect(unixSignals, &UnixSignals::terminate, &apps, &AppLauncher::closeAll);
     QObject::connect(&apps, &AppLauncher::allClosed, &app, &QGuiApplication::quit);

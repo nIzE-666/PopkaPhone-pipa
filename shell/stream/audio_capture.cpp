@@ -156,16 +156,20 @@ void AudioCapture::start(const std::string &device, uint32_t rate, uint8_t chann
             }
             if (!why && !st->quit) {
                 s = pa_stream_new(ctx, name.c_str(), &spec, nullptr);
-                pa_stream_set_state_callback(s, [](pa_stream *, void *m) { wake(static_cast<pa_threaded_mainloop *>(m)); }, ml);
-                pa_stream_set_read_callback(s, [](pa_stream *, size_t, void *m) { wake(static_cast<pa_threaded_mainloop *>(m)); }, ml);
-                if (pa_stream_connect_record(s, device.c_str(), &attr, kRecordFlags) < 0)
+                if (!s) {
                     why = pa_strerror(pa_context_errno(ctx));
-                for (int ss; !why && (ss = pa_stream_get_state(s)) != kStreamReady && !st->quit;) {
-                    if (ss == kStreamFailed || ss == kStreamTerminated) {
+                } else {
+                    pa_stream_set_state_callback(s, [](pa_stream *, void *m) { wake(static_cast<pa_threaded_mainloop *>(m)); }, ml);
+                    pa_stream_set_read_callback(s, [](pa_stream *, size_t, void *m) { wake(static_cast<pa_threaded_mainloop *>(m)); }, ml);
+                    if (pa_stream_connect_record(s, device.c_str(), &attr, kRecordFlags) < 0)
                         why = pa_strerror(pa_context_errno(ctx));
-                        break;
+                    for (int ss; !why && (ss = pa_stream_get_state(s)) != kStreamReady && !st->quit;) {
+                        if (ss == kStreamFailed || ss == kStreamTerminated) {
+                            why = pa_strerror(pa_context_errno(ctx));
+                            break;
+                        }
+                        pa_threaded_mainloop_wait(ml);
                     }
-                    pa_threaded_mainloop_wait(ml);
                 }
             }
             if (why) {
@@ -219,7 +223,7 @@ void AudioCapture::start(const std::string &device, uint32_t rate, uint8_t chann
                         corked = false;
                         unref(pa_stream_cork(s, 0, nullptr, nullptr));
                         qCInfo(lcCapture, "звук: захват %s — дальше: появился поток", device.c_str());
-                        if (onIdle)
+                        if (!st->quit && onIdle)
                             onIdle(false);
                     }
                     if (gate.sinkKnown && gate.dirty && gate.counting == 0) {   // пересчитать, кто играет на выход
@@ -246,7 +250,7 @@ void AudioCapture::start(const std::string &device, uint32_t rate, uint8_t chann
                         }
                         qCInfo(lcCapture, "звук: захват %s — %s", device.c_str(),
                                corked ? "пауза: на выход никто не играет" : "дальше: на выход играют");
-                        if (onIdle)
+                        if (!st->quit && onIdle)
                             onIdle(corked);
                     }
                     bool got = false;
@@ -261,7 +265,7 @@ void AudioCapture::start(const std::string &device, uint32_t rate, uint8_t chann
                         pa_stream_drop(s);
                         got = true;
                     }
-                    while (acc.size() >= bytes) {
+                    while (!st->quit && acc.size() >= bytes) {
                         const int64_t now = monoUs();
                         uint64_t lat = 0;
                         int negative = 0;
@@ -275,11 +279,12 @@ void AudioCapture::start(const std::string &device, uint32_t rate, uint8_t chann
                         } else {
                             t0 += (est - t0) * 0.02;
                         }
-                        onChunk(int64_t(t0 + double(n) * chunkUs), acc.data(), frames);
+                        if (!st->quit)
+                            onChunk(int64_t(t0 + double(n) * chunkUs), acc.data(), frames);
                         acc.erase(acc.begin(), acc.begin() + long(bytes));
                         ++n;
                     }
-                    if (!got)
+                    if (!got && !st->quit)
                         pa_threaded_mainloop_wait(ml);
                 }
             }

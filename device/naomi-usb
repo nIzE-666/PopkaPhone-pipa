@@ -57,9 +57,23 @@ OFF=/run/naomi-usb/internet-off # интернет по кабелю выклю�
 
 log() { echo "naomi-usb: $*" >&2; }
 
+guard_not_pipa() {
+    case "$(cat /usr/local/lib/naomi/device.env 2>/dev/null || true)" in
+        *NAOMI_DEVICE=pipa*)
+            log "отказ: на pipa (Xiaomi Pad 6) CDC-NCM запрещён (BSOD usbncm.sys в Windows 11); используйте mtp_adb"
+            exit 1
+            ;;
+    esac
+    if command -v getprop >/dev/null 2>&1 && [ "$(getprop ro.product.device 2>/dev/null || true)" = "pipa" ]; then
+        log "отказ: на pipa (Xiaomi Pad 6) CDC-NCM запрещён (BSOD usbncm.sys в Windows 11); используйте mtp_adb"
+        exit 1
+    fi
+}
+
 serial() { tr ' ' '\n' < /proc/cmdline | sed -n 's/^androidboot.serialno=//p'; }
 
 up() {
+    guard_not_pipa
     mkdir -p $G
     [ -z "$(cat $G/UDC)" ] || echo "" > $G/UDC || true   # бывает «I/O error», но отключается
     echo 0x18d1 > $G/idVendor
@@ -231,6 +245,7 @@ rw() {
 
 install_() {
     [ "$(id -u)" = 0 ] || { log "нужен root"; exit 1; }
+    guard_not_pipa
     rw
     install -m 755 "$0" $SELF
     cat > $UNITS/naomi-usb.service <<'EOF'
@@ -300,6 +315,7 @@ EOF
 
 uninstall_() {
     [ "$(id -u)" = 0 ] || { log "нужен root"; exit 1; }
+    guard_not_pipa
     rw
     systemctl disable --now naomi-usb.service >/dev/null 2>&1 || true
     gateway_down

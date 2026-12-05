@@ -947,7 +947,7 @@ DeskWindow {
             height: parent.height
             topMargin: 14
             bottomMargin: 14
-            interactive: false
+            interactive: DeskStyle.tablet
             // выделение и курсор у окна свои (sel, cursor); текущего элемента Qt нет — и его невидимой подсветки,
             // которая едет за ним сама (у списка — 400 точек/с: ~2,4 с после открытия стол рисовал 75 к/с впустую)
             currentIndex: -1
@@ -1115,7 +1115,7 @@ DeskWindow {
                 topMargin: 6
                 bottomMargin: 14
                 clip: true
-                interactive: false
+                interactive: DeskStyle.tablet
                 currentIndex: -1                     // как у плитки: без текущего и его подсветки
                 highlightFollowsCurrentItem: false
                 reuseItems: true                     // как у плитки: строки переиспользуются

@@ -104,10 +104,11 @@ printf 'Исходники: %s\n' "$source"
         script += rf'''
 build="$base/build-pipa-{revision}"
 [ -f /userdata/naomi/devroot/etc/os-release ] || die 'Сначала подготовьте devroot по docs/PIPA.md'
+flags='-O3 -march=armv8.2-a+fp16+dotprod+rcpc+crypto -mtune=cortex-a77 -DNDEBUG'
 (
     flock 9
     sudo -n sh "$source/device/devroot.sh" user \
-        "cmake -S $source/shell -B $build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo && cmake --build $build --parallel {jobs}"
+        "cmake -S $source/shell -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE='$flags' -DCMAKE_C_FLAGS_RELEASE='$flags' && cmake --build $build --parallel {jobs}"
 ) 9>"$base/.pipa-build.lock"
 printf 'Сборка: %s\n' "$build"
 '''

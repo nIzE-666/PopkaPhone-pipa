@@ -349,7 +349,7 @@ void Power::setScreen(Screen screen)
     const Screen was = m_screen;
     const bool wasDozing = dozing();
     m_screen = screen;
-    if (tablet && !lit)
+    if (tablet && !lit && m_backlight)
         m_backlight->set(0);
     qCInfo(lcPower, "экран %s", screen == Screen::On ? "включён" : screen == Screen::Aod ? "в AOD" : "выключен");
     if (was == Screen::Off) {
@@ -474,7 +474,7 @@ void Power::setBrightness(qreal value)
         m_adjust = adjustFor(luxCurve(m_ambient), value);
         m_adjustKnown = true;
         m_settings.setValue("display/autoAdjust", m_adjust);
-    } else if (!m_auto) {
+    } else {
         m_manual = value;
         m_settings.setValue("display/brightness", value);
     }

@@ -18,8 +18,9 @@ class TabletOptimizationsTest(unittest.TestCase):
         self.assertIn("clkgate_enable\" 1", script)
         self.assertIn("kgsl-3d0/force_no_nap 0", script)
         self.assertIn("max_freq\" 14236", script)
-        self.assertIn("max_freq\" 6881", script)
-        self.assertIn("input_boost_freq \"0:1171200\"", script)
+        self.assertIn("max_freq\" 10437", script)
+        self.assertIn("input_boost_freq \"0:1324800 4:1478400\"", script)
+        self.assertIn("fq_codel", script)
         self.assertIn("/dev/zram0", script)
         self.assertIn("zstd", script)
         self.assertIn("read_ahead_kb", script)
@@ -39,8 +40,11 @@ class TabletOptimizationsTest(unittest.TestCase):
         bar_qml = (ROOT / "shell/app/qml/desktop/DeskBar.qml").read_text(encoding="utf-8")
         self.assertIn("running: naomiPower.displayOn", bar_qml)
         perf_cpp = (ROOT / "shell/naomid/perf.cpp").read_text(encoding="utf-8")
-        for sym in ("SetProfile", "SetStayAwake", "SetDeepSuspend", "SetDisplayOn", "pollThermal", "tryDeepSuspend"):
+        for sym in ("SetProfile", "SetStayAwake", "SetDeepSuspend", "SetDisplayOn", "BoostInteraction", "applyInteractionFloors", "pollThermal", "tryDeepSuspend"):
             self.assertIn(sym, perf_cpp)
+        desk_cpp = (ROOT / "shell/app/desktop_screen.cpp").read_text(encoding="utf-8")
+        self.assertIn("afterSynchronizing", desk_cpp)
+        self.assertIn("sendFrameCallbacks", desk_cpp)
         inst_sh = (ROOT / "device/install-shell.sh").read_text(encoding="utf-8")
         self.assertIn("nfcd.service ofono.service", inst_sh)
         self.assertIn("NAOMI_WEB_NO_SPARE=1", inst_sh)
@@ -53,12 +57,16 @@ class TabletOptimizationsTest(unittest.TestCase):
         self.assertIn("m_events.disconnect(this);", audio_cpp)
 
         charge_cpp = (ROOT / "shell/naomid/charge.cpp").read_text(encoding="utf-8")
-        self.assertIn("findWirelessDevice()", charge_cpp)
+        wifi_cpp = (ROOT / "shell/naomid/wifi.cpp").read_text(encoding="utf-8")
+        self.assertIn("pluggedChanged", charge_cpp)
+        self.assertIn("Wifi::setPlugged", wifi_cpp)
         self.assertNotIn('const QString dev = QStringLiteral("wlan0");', charge_cpp)
 
     def test_hwc_idle_hysteresis_and_present_timer_filter(self):
         hwc_cpp = (ROOT / "shell/display/naomi_hwc.cpp").read_text(encoding="utf-8")
-        self.assertIn("++m_busyStreak >= 2", hwc_cpp)
+        self.assertIn("void NaomiHwcIntegration::boostFromTouch()", hwc_cpp)
+        self.assertIn("++m_busyStreak >= 1", hwc_cpp)
+        self.assertIn("on_vsync_received", hwc_cpp)
         pt_cpp = (ROOT / "shell/display/present_timer.cpp").read_text(encoding="utf-8")
         self.assertIn("s.fps <= 2 && m_drops == m_loggedDrops", pt_cpp)
 

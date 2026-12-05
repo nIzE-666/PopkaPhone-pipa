@@ -155,6 +155,8 @@ class TabletKeyboardTest(unittest.TestCase):
     def test_tablet_keyboard_is_manual_only(self):
         main_cpp = (ROOT / "shell/app/main.cpp").read_text(encoding="utf-8")
         self.assertIn("keyboard->setManualOnly(true);", main_cpp)
+        self.assertIn("keyboard->initAutoShow(false);", main_cpp)
+        self.assertNotIn("keyboard->initAutoShow(true);", main_cpp)
 
         ctx_h = (ROOT / "shell/input/keyboard_context.h").read_text(encoding="utf-8")
         self.assertIn("void setManualOnly(bool enabled)", ctx_h)
@@ -179,6 +181,23 @@ class TabletKeyboardTest(unittest.TestCase):
         self.assertIn("function onFocusObjectChanged()", kb)
         self.assertIn("function canPredict()", kb)
         self.assertNotIn("readonly property bool predict:", kb)
+
+    def test_keyboard_voice_and_themes_wiring(self):
+        ctx_h = (ROOT / "shell/input/keyboard_context.h").read_text(encoding="utf-8")
+        ctx_cpp = (ROOT / "shell/input/keyboard_context.cpp").read_text(encoding="utf-8")
+        kb = (ROOT / "shell/ui/Naomi/Ui/Keyboard.qml").read_text(encoding="utf-8")
+
+        for sym in ("voiceState", "voiceLevel", "voiceStatus", "canUndoVoice",
+                    "toggleVoice()", "stopVoice()", "cancelVoice()", "undoVoice()", "pasteClipboard()"):
+            self.assertIn(sym, ctx_h)
+        self.assertIn("naomi-voice.sock", ctx_cpp)
+        self.assertIn("MSG_NOSIGNAL", ctx_cpp)
+        self.assertIn("naomiKeyboard.toggleVoice()", kb)
+        self.assertIn("naomiKeyboard.stopVoice()", kb)
+        self.assertIn("naomiKeyboard.cancelVoice()", kb)
+        self.assertIn("naomiKeyboard.undoVoice()", kb)
+        self.assertIn("naomiKeyboard.pasteClipboard()", kb)
+        self.assertIn("function cycleStyle()", kb)
 
     def test_cpp_keyboard_logic(self):
         compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")

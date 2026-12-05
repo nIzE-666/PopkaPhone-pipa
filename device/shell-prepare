@@ -56,13 +56,19 @@ pipa_disk_memory() {
         case "$(readlink -f "$dev" 2>/dev/null)" in *ufshc*) ;; *) continue ;; esac
         grep -qw noop "$dev/queue/scheduler" 2>/dev/null && echo noop > "$dev/queue/scheduler"
         [ -w "$dev/queue/read_ahead_kb" ] && echo 128 > "$dev/queue/read_ahead_kb" 2>/dev/null || true
+        [ -w "$dev/queue/iostats" ] && echo 0 > "$dev/queue/iostats" 2>/dev/null || true
+        [ -w "$dev/queue/rq_affinity" ] && echo 2 > "$dev/queue/rq_affinity" 2>/dev/null || true
+        [ -w "$dev/queue/add_random" ] && echo 0 > "$dev/queue/add_random" 2>/dev/null || true
     done
     for dm in /sys/block/dm-*; do
         [ -w "$dm/queue/read_ahead_kb" ] && echo 128 > "$dm/queue/read_ahead_kb" 2>/dev/null || true
     done
     [ -w /sys/block/sda/queue/wbt_lat_usec ] && echo 75000 > /sys/block/sda/queue/wbt_lat_usec 2>/dev/null || true
-    echo 200 > /proc/sys/vm/watermark_scale_factor
-    echo 32768 > /proc/sys/vm/min_free_kbytes
+    [ -w /proc/sys/vm/watermark_scale_factor ] && echo 150 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
+    [ -w /proc/sys/vm/min_free_kbytes ] && echo 32768 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
+    [ -w /proc/sys/vm/vfs_cache_pressure ] && echo 60 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
+    [ -w /proc/sys/vm/dirty_background_ratio ] && echo 5 > /proc/sys/vm/dirty_background_ratio 2>/dev/null || true
+    [ -w /proc/sys/vm/dirty_ratio ] && echo 15 > /proc/sys/vm/dirty_ratio 2>/dev/null || true
     [ -w /proc/sys/vm/kswapd_threads ] && echo 1 > /proc/sys/vm/kswapd_threads 2>/dev/null || true
     # Сжатая оперативка ZRAM (4 ГБ, zstd): при 5.5 GiB ОЗУ без swap браузер + Telegram + Stream Tube + Waydroid
     # упираются в память. /dev/zram0 и zstd уже собраны в ядре pipa.
@@ -75,7 +81,10 @@ pipa_disk_memory() {
     fi
     [ -w /sys/block/zram0/queue/read_ahead_kb ] && echo 0 > /sys/block/zram0/queue/read_ahead_kb 2>/dev/null || true
     [ -w /proc/sys/vm/page-cluster ] && echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
-    [ -w /proc/sys/vm/swappiness ] && echo 80 > /proc/sys/vm/swappiness 2>/dev/null || true
+    [ -w /proc/sys/vm/swappiness ] && echo 100 > /proc/sys/vm/swappiness 2>/dev/null || true
+    [ -w /proc/sys/net/core/default_qdisc ] && echo fq_codel > /proc/sys/net/core/default_qdisc 2>/dev/null || true
+    mkdir -p /userdata/naomi/cache/shaders /userdata/naomi/cache/qml 2>/dev/null || true
+    chown -R phablet:phablet /userdata/naomi/cache 2>/dev/null || true
 }
 
 # Пост-загрузочная настройка SM8250 (kona) на pipa: в Halium свойство vendor.post_boot.parsed=1 не срабатывает,
@@ -113,9 +122,9 @@ pipa_post_boot() {
         fi
     done
 
-    # Лёгкий отклик на касание и кнопку питания (без перегрева на 3.19 ГГц)
-    w /sys/devices/system/cpu/cpu_boost/input_boost_freq "0:1171200"
-    w /sys/devices/system/cpu/cpu_boost/input_boost_ms 60
+    # Двукластерный отклик на касание (Silver + Gold) и кнопку питания (без перегрева на 3.19 ГГц)
+    w /sys/devices/system/cpu/cpu_boost/input_boost_freq "0:1324800 4:1478400"
+    w /sys/devices/system/cpu/cpu_boost/input_boost_ms 80
     w /sys/devices/system/cpu/cpu_boost/powerkey_input_boost_freq "0:1516800 1:0 2:0 3:0 4:1862400 5:0 6:0 7:0"
     w /sys/devices/system/cpu/cpu_boost/powerkey_input_boost_ms 250
 
@@ -152,7 +161,7 @@ pipa_post_boot() {
         for llccbw in $soc/*cpu-llcc-ddr-bw/devfreq/*cpu-llcc-ddr-bw; do
             [ -d "$llccbw" ] || continue
             w "$llccbw/governor" bw_hwmon
-            w "$llccbw/max_freq" 6881
+            w "$llccbw/max_freq" 10437
             w "$llccbw/bw_hwmon/mbps_zones" "1720 2086 2929 3879 5931 6881 7980 10437"
             w "$llccbw/bw_hwmon/sample_ms" 4
             w "$llccbw/bw_hwmon/io_percent" 80
@@ -197,11 +206,12 @@ pipa_post_boot() {
             w /sys/devices/virtual/npu/msm_npu/pwr 0
         done
 
-        # MemLat / L3 / CDSP scaling (20 мс вместо 8 мс режет лишние пробуждения memlat_wq в покое)
+        # MemLat / L3 / CDSP scaling: 8 мс при активном экране (успевает внутри кадра 120/144 Гц);
+        # при выключении экрана naomid (Perf::SetDisplayOn) переводит polling_interval в 40 мс.
         for memlat in $soc/*qcom,devfreq-l3/*cpu*-lat/devfreq/*cpu*-lat $soc/*cpu*-lat/devfreq/*cpu*-lat; do
             [ -d "$memlat" ] || continue
             w "$memlat/governor" mem_latency
-            w "$memlat/polling_interval" 20
+            w "$memlat/polling_interval" 8
             w "$memlat/mem_latency/ratio_ceil" 400
         done
         for latfloor in $soc/*cpu-ddr-latfloor*/devfreq/*cpu-ddr-latfloor*; do
@@ -212,7 +222,7 @@ pipa_post_boot() {
         for qoslat in $soc/*qoslat/devfreq/*qoslat; do
             [ -d "$qoslat" ] || continue
             w "$qoslat/governor" mem_latency
-            w "$qoslat/polling_interval" 20
+            w "$qoslat/polling_interval" 8
             w "$qoslat/mem_latency/ratio_ceil" 50
         done
         for l3cdsp in $soc/*qcom,devfreq-l3/*cdsp-l3-lat/devfreq/*cdsp-l3-lat; do
@@ -229,19 +239,60 @@ pipa_post_boot() {
         done
     fi
 
-    # Подключаем schedtune для изоляции задач стола на планшете
+    # Иерархия schedtune для SM8250: desk, shell, top-app, background
     STUNE=/dev/stune
     if grep -q '^schedtune' /proc/cgroups 2>/dev/null; then
-        mkdir -p "$STUNE"
+        mkdir -p "$STUNE" 2>/dev/null || true
         mountpoint -q "$STUNE" || mount -t cgroup -o schedtune stune "$STUNE" 2>/dev/null || true
-        if mkdir -p "$STUNE/desk" 2>/dev/null; then
-            w "$STUNE/desk/schedtune.boost" 0
-            w "$STUNE/desk/schedtune.prefer_idle" 1
-            chown phablet:phablet "$STUNE/desk/cgroup.procs" "$STUNE/desk/tasks" "$STUNE/desk/schedtune.boost" 2>/dev/null || true
+        for spec in desk:0:1 shell:15:1 top-app:10:1 background:0:0; do
+            grp=${spec%%:*}
+            rest=${spec#*:}
+            boost=${rest%%:*}
+            idle=${rest#*:}
+            if mkdir -p "$STUNE/$grp" 2>/dev/null; then
+                w "$STUNE/$grp/schedtune.boost" "$boost"
+                w "$STUNE/$grp/schedtune.prefer_idle" "$idle"
+                for f in cgroup.procs tasks schedtune.boost schedtune.prefer_idle schedtune.prefer_high_cap; do
+                    [ -e "$STUNE/$grp/$f" ] && chown phablet:phablet "$STUNE/$grp/$f" 2>/dev/null || true
+                done
+            fi
+        done
+    fi
+
+    # Иерархия cpuset для SM8250 (только если доступна и не конфликтует с cgroup v2)
+    CPUSET=/dev/cpuset
+    if grep -q '^cpuset' /proc/cgroups 2>/dev/null; then
+        if ! mountpoint -q "$CPUSET" 2>/dev/null && ! grep -qw cpuset /sys/fs/cgroup/cgroup.controllers 2>/dev/null; then
+            mkdir -p "$CPUSET" 2>/dev/null || true
+            mount -t cgroup -o cpuset,noprefix cpuset "$CPUSET" 2>/dev/null \
+                || mount -t cgroup -o cpuset cpuset "$CPUSET" 2>/dev/null || true
+        fi
+        if mountpoint -q "$CPUSET" 2>/dev/null; then
+            cs_mems=0
+            if [ -r "$CPUSET/mems" ]; then
+                cs_mems=$(cat "$CPUSET/mems" 2>/dev/null || echo 0)
+            elif [ -r "$CPUSET/cpuset.mems" ]; then
+                cs_mems=$(cat "$CPUSET/cpuset.mems" 2>/dev/null || echo 0)
+            fi
+            [ -n "$cs_mems" ] || cs_mems=0
+            for pair in background:0-1 system-background:0-3 foreground:0-6 top-app:0-7; do
+                grp=${pair%:*}
+                cpus=${pair#*:}
+                if mkdir -p "$CPUSET/$grp" 2>/dev/null; then
+                    [ -w "$CPUSET/$grp/cpus" ] && w "$CPUSET/$grp/cpus" "$cpus"
+                    [ -w "$CPUSET/$grp/cpuset.cpus" ] && w "$CPUSET/$grp/cpuset.cpus" "$cpus"
+                    [ -w "$CPUSET/$grp/mems" ] && w "$CPUSET/$grp/mems" "$cs_mems"
+                    [ -w "$CPUSET/$grp/cpuset.mems" ] && w "$CPUSET/$grp/cpuset.mems" "$cs_mems"
+                    for f in cgroup.procs tasks; do
+                        [ -e "$CPUSET/$grp/$f" ] && chown phablet:phablet "$CPUSET/$grp/$f" 2>/dev/null || true
+                    done
+                fi
+            done
         fi
     fi
 
-    # Останавливаем неиспользуемые Android HAL-демоны в Halium-контейнере (экономит ~100+ с CPU, ОЗУ и такты NPU/WFD)
+    # Останавливаем неиспользуемые Android HAL-демоны в Halium-контейнере (экономит CPU, ОЗУ и такты NPU/WFD;
+    # критичные composer/allocator/camera/audio/sensors/bt/wifi/omx/media/limits-hal/hvdcp_opti/dsp/touch/color/qsee не трогаем)
     for svc in \
         feature_enabler_client \
         wfdhdcphalservice \
@@ -252,13 +303,26 @@ pipa_post_boot() {
         statsd \
         vendor.vppservice \
         neuralnetworks_hal_service \
-        vendor.ipacm
+        vendor.ipacm \
+        installd \
+        idmap2d \
+        incidentd \
+        credstore \
+        tombstoned \
+        mediametrics \
+        storaged \
+        vendor.lowi \
+        vendor.qcc-trd \
+        qccvndhalservice \
+        vendor.servicetracker-1-2 \
+        soter-1-0 \
+        tui_comm-1-0
     do
         [ "$(getprop "init.svc.$svc" 2>/dev/null)" = running ] && setprop ctl.stop "$svc" 2>/dev/null || true
     done
 
-    # Развести IRQ GPU (KGSL -> CPU1) и дисплея (MDSS/DRM -> CPU2) (из init.aospa.perf.sh)
-    for pair in kgsl_3d0_irq:1 kgsl-3d0:1 msm_drm:2 MDSS:2; do
+    # Развести IRQ GPU (KGSL -> CPU1), дисплея (MDSS/DRM -> CPU2) и тачскрина (NVT-ts -> CPU3)
+    for pair in kgsl_3d0_irq:1 kgsl-3d0:1 msm_drm:2 MDSS:2 NVT-ts:3; do
         name=${pair%:*}
         cpu=${pair#*:}
         for p in /proc/irq/*/"$name"; do
@@ -299,6 +363,10 @@ case "$(cat /usr/local/lib/naomi/device.env 2>/dev/null)" in
                 echo "$((max / 2))" > "$BL"
             fi
         fi
+        for vdev in /dev/video32 /dev/video33 /dev/video/venus_enc; do
+            ENC=$(readlink -f "$vdev" 2>/dev/null || true)
+            [ -c "$ENC" ] && chgrp video "$ENC" && chmod 660 "$ENC"
+        done
         pipa_disk_memory
         pipa_post_boot
         exit 0
@@ -340,4 +408,6 @@ if grep -q '^schedtune' /proc/cgroups; then
         chown phablet:phablet "$STUNE/desk/cgroup.procs" "$STUNE/desk/tasks" "$STUNE/desk/schedtune.boost"
     fi
 fi
+mkdir -p /userdata/naomi/cache/shaders /userdata/naomi/cache/qml 2>/dev/null || true
+chown -R phablet:phablet /userdata/naomi/cache 2>/dev/null || true
 exit 0

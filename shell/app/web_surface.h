@@ -6,9 +6,15 @@
 
 #include <QMetaObject>
 #include <QRectF>
+#include <QString>
 #include <QWaylandQuickShellSurfaceItem>
 
+#include <memory>
+
 class QWaylandSurface;
+namespace naomi::touch {
+class ClientTouchRouter;
+}
 
 // Вложенный слой окна (subsurface) с кадром без прозрачности — у окон Wine содержимое окна лежит в таком слое.
 // Qt Wayland сам завёл бы на слой обычный элемент (с прозрачностью); эти заводит WebSurface с opaque
@@ -59,11 +65,16 @@ class WebSurface : public QWaylandQuickShellSurfaceItem
     // сам его не шлёт: прокрутка копилась у Chromium и не доходила до страницы. Только окнам, которые этого просят:
     // клиент, у которого в разборе событий указателя нет frame, на чужом событии упал бы
     Q_PROPERTY(bool pointerFrames MEMBER m_pointerFrames)
-    // Translate touch taps to clicks and swipes to wheel events for Linux desktop apps.
+    // Translate touch taps to clicks and swipes to kinetic inertial scroll (ClientTouchRouter)
+    // for pointer-oriented Linux desktop apps.
     Q_PROPERTY(bool touchToPointer READ touchToPointer WRITE setTouchToPointer NOTIFY touchToPointerChanged)
-    Q_PROPERTY(int touchScrollSpeed MEMBER m_touchScrollSpeed)
+    // Explicit routing override: "auto" (detect wl_touch), "native" (10-finger wl_touch),
+    // "pointer" (KineticPointerShim with SplineScroller inertia, catch-to-stop, long-press drag & pinch).
+    Q_PROPERTY(QString touchMode READ touchMode WRITE setTouchMode NOTIFY touchModeChanged)
+    Q_PROPERTY(int touchScrollSpeed READ touchScrollSpeed WRITE setTouchScrollSpeed NOTIFY touchScrollSpeedChanged)
 public:
     explicit WebSurface(QQuickItem *parent = nullptr);
+    ~WebSurface() override;
     QRectF outline() const { return m_outline; }
     qreal corner() const { return m_corner; }
     void setOutline(const QRectF &outline);
@@ -74,22 +85,31 @@ public:
     void setOpaque(bool opaque);
     bool touchToPointer() const { return m_touchToPointer; }
     void setTouchToPointer(bool enabled);
+    QString touchMode() const { return m_touchMode; }
+    void setTouchMode(const QString &mode);
+    int touchScrollSpeed() const { return m_touchScrollSpeed; }
+    void setTouchScrollSpeed(int speed);
 
 signals:
     void outlineChanged();
     void touchToPointerChanged();
+    void touchModeChanged();
+    void touchScrollSpeedChanged();
     void pointerPressed();
+    void hapticRequested(int ms);
 
 protected:
     QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void hoverMoveEvent(QHoverEvent *event) override;
     void touchEvent(QTouchEvent *event) override;
     void touchUngrabEvent() override;
     void wheelEvent(QWheelEvent *event) override;
 
 private:
+    void syncRouterMode();
     void sendPointerFrame(QInputEvent *event);
     void sendPointerFrameForSeat(QWaylandSeat *seat);
     void resetTouch();
@@ -101,10 +121,7 @@ private:
     QMetaObject::Connection m_redrawConn;
     bool m_pointerFrames = false;
     bool m_touchToPointer = false;
+    QString m_touchMode = QStringLiteral("auto");
     int m_touchScrollSpeed = 100;
-    int m_touchId = -1;
-    QPointF m_touchStart;
-    QPointF m_touchLast;
-    QPointF m_touchScrollRemainder;
-    bool m_touchScrolling = false;
+    std::unique_ptr<naomi::touch::ClientTouchRouter> m_touchRouter;
 };

@@ -1,8 +1,11 @@
 #include "web_surface.h"
 
+#include "client_touch_router.h"
 #include "outline_cut.h"
 
+#include <QHoverEvent>
 #include <QImage>
+#include <QInputDevice>
 #include <QInputEvent>
 #include <QMouseEvent>
 #include <QQuickWindow>
@@ -21,16 +24,36 @@
 
 #include <algorithm>
 
-WebSurface::WebSurface(QQuickItem *parent) : QWaylandQuickShellSurfaceItem(parent)
+WebSurface::WebSurface(QQuickItem *parent)
+    : QWaylandQuickShellSurfaceItem(parent)
+    , m_touchRouter(std::make_unique<naomi::touch::ClientTouchRouter>(this))
 {
+    setAcceptTouchEvents(true);
+    connect(m_touchRouter.get(), &naomi::touch::ClientTouchRouter::pointerPressed,
+            this, &WebSurface::pointerPressed);
+    connect(m_touchRouter.get(), &naomi::touch::ClientTouchRouter::hapticRequested,
+            this, &WebSurface::hapticRequested);
+    syncRouterMode();
+
     // новый кадр поверхности — текстуру своего узла грузить заново (solidNode)
     connect(this, &QWaylandQuickItem::surfaceChanged, this, [this] {
         disconnect(m_redrawConn);
         m_fresh = true;
+        resetTouch();
         if (QWaylandSurface *s = surface())
             m_redrawConn = connect(s, &QWaylandSurface::redraw, this, [this] { m_fresh = true; });
     });
+    connect(this, &QQuickItem::visibleChanged, this, [this] {
+        if (!isVisible())
+            resetTouch();
+    });
+    connect(this, &QWaylandQuickItem::inputEventsEnabledChanged, this, [this] {
+        if (!inputEventsEnabled())
+            resetTouch();
+    });
 }
+
+WebSurface::~WebSurface() = default;
 
 void WebSurface::setOutline(const QRectF &outline)
 {
@@ -142,16 +165,58 @@ QSGNode *SolidSubsurface::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData 
     return QWaylandQuickItem::updatePaintNode(oldNode, data);
 }
 
+void WebSurface::syncRouterMode()
+{
+    if (!m_touchRouter)
+        return;
+    using Mode = naomi::touch::ClientTouchRouter::Mode;
+    if (m_touchMode == QLatin1String("native"))
+        m_touchRouter->setMode(Mode::NativeWaylandTouch);
+    else if (m_touchMode == QLatin1String("pointer"))
+        m_touchRouter->setMode(Mode::KineticPointerShim);
+    else if (m_touchMode == QLatin1String("auto"))
+        m_touchRouter->setMode(Mode::Auto);
+    else if (m_touchToPointer)
+        m_touchRouter->setMode(Mode::KineticPointerShim);
+    else
+        m_touchRouter->setMode(Mode::Auto);
+    m_touchRouter->setPointerFrames(m_pointerFrames || m_touchToPointer || m_touchMode == QLatin1String("pointer"));
+    m_touchRouter->setScrollSpeedPercent(m_touchScrollSpeed);
+}
+
 void WebSurface::setTouchToPointer(bool enabled)
 {
     if (m_touchToPointer == enabled)
         return;
     m_touchToPointer = enabled;
-    if (m_touchToPointer)
-        setAcceptTouchEvents(true);
-    else
+    setAcceptTouchEvents(true);
+    syncRouterMode();
+    if (!m_touchToPointer && m_touchMode != QLatin1String("pointer"))
         resetTouch();
     emit touchToPointerChanged();
+}
+
+void WebSurface::setTouchMode(const QString &mode)
+{
+    const QString norm = (mode == QLatin1String("native") || mode == QLatin1String("pointer"))
+                             ? mode
+                             : QStringLiteral("auto");
+    if (m_touchMode == norm)
+        return;
+    m_touchMode = norm;
+    syncRouterMode();
+    emit touchModeChanged();
+}
+
+void WebSurface::setTouchScrollSpeed(int speed)
+{
+    const int clamped = qBound(10, speed, 200);
+    if (m_touchScrollSpeed == clamped)
+        return;
+    m_touchScrollSpeed = clamped;
+    if (m_touchRouter)
+        m_touchRouter->setScrollSpeedPercent(clamped);
+    emit touchScrollSpeedChanged();
 }
 
 void WebSurface::sendPointerFrameForSeat(QWaylandSeat *seat)
@@ -175,6 +240,13 @@ void WebSurface::sendPointerFrame(QInputEvent *event)
 
 void WebSurface::mousePressEvent(QMouseEvent *event)
 {
+    if (event->source() != Qt::MouseEventNotSynthesized
+        && m_touchRouter && (m_touchRouter->isTouchActive() || m_touchToPointer || m_touchMode == QLatin1String("pointer"))) {
+        event->accept();
+        return;
+    }
+    if (m_touchRouter)
+        m_touchRouter->stopFling(true);
     emit pointerPressed();
     movePointerToPress(this, event);
     QWaylandQuickShellSurfaceItem::mousePressEvent(event);
@@ -183,129 +255,62 @@ void WebSurface::mousePressEvent(QMouseEvent *event)
 
 void WebSurface::mouseMoveEvent(QMouseEvent *event)
 {
+    if (event->source() != Qt::MouseEventNotSynthesized
+        && m_touchRouter && (m_touchRouter->isTouchActive() || m_touchToPointer || m_touchMode == QLatin1String("pointer"))) {
+        event->accept();
+        return;
+    }
     QWaylandQuickShellSurfaceItem::mouseMoveEvent(event);
     sendPointerFrame(event);
 }
 
 void WebSurface::mouseReleaseEvent(QMouseEvent *event)
 {
+    if (event->source() != Qt::MouseEventNotSynthesized
+        && m_touchRouter && (m_touchRouter->isTouchActive() || m_touchToPointer || m_touchMode == QLatin1String("pointer"))) {
+        event->accept();
+        return;
+    }
     QWaylandQuickShellSurfaceItem::mouseReleaseEvent(event);
     sendPointerFrame(event);
 }
 
+void WebSurface::hoverMoveEvent(QHoverEvent *event)
+{
+    // Suppress Qt's touch-synthesized hover moves so scrolling apps (Stream Tube, Telegram, Chromium)
+    // do not receive spurious wl_pointer.motion hover spam on every single 120 Hz touch frame.
+    const bool fromTouch = (event->pointingDevice()
+                            && event->pointingDevice()->type() == QInputDevice::DeviceType::TouchScreen);
+    if (fromTouch || (m_touchRouter && m_touchRouter->isTouchActive())) {
+        event->accept();
+        return;
+    }
+    QWaylandQuickShellSurfaceItem::hoverMoveEvent(event);
+}
+
 void WebSurface::touchEvent(QTouchEvent *event)
 {
-    if (!m_touchToPointer) {
-        QWaylandQuickShellSurfaceItem::touchEvent(event);
-        return;
-    }
-    const auto type = event->type();
-    if (type == QEvent::TouchCancel) {
-        resetTouch();
-        event->accept();
-        return;
-    }
-    if (!inputEventsEnabled() || !surface() || !view() || !compositor()) {
-        resetTouch();
-        event->ignore();
-        return;
-    }
-    QWaylandSeat *seat = compositor()->seatFor(event);
-    if (!seat) {
-        resetTouch();
-        event->ignore();
-        return;
-    }
-
-    const auto &points = event->points();
-    if (type == QEvent::TouchBegin) {
-        resetTouch();
-        if (points.isEmpty() || !inputRegionContains(points.constFirst().position())) {
-            event->ignore();
+    if (m_touchRouter) {
+        syncRouterMode();
+        if (m_touchRouter->handleTouchEvent(event))
             return;
-        }
-        const auto &primary = points.constFirst();
-        m_touchId = primary.id();
-        m_touchStart = m_touchLast = primary.position();
-        seat->sendMouseMoveEvent(view(), mapToSurface(m_touchStart), mapToScene(m_touchStart));
-        sendPointerFrameForSeat(seat);
-        event->accept();
-        return;
     }
-
-    if (m_touchId < 0) {
-        event->ignore();
-        return;
-    }
-    event->accept();
-    const auto primary = std::find_if(points.cbegin(), points.cend(), [this](const QEventPoint &point) {
-        return point.id() == m_touchId;
-    });
-    if (primary == points.cend()) {
-        if (type == QEvent::TouchEnd)
-            resetTouch();
-        return;
-    }
-
-    // Порог «это уже не касание, а прокрутка» — в точках стола (сцены), как touch slop у Android (8 dp). В единицах
-    // элемента он зависел от растяжения окна (GameWindow: Scale sx/sy) и масштаба стола: у развёрнутого окна и в
-    // доке палец проходил разное расстояние до прокрутки
-    constexpr qreal tapThreshold = 8;
-    const QPointF pos = primary->position();
-    const QPointF fromStart = mapToScene(pos) - mapToScene(m_touchStart);
-    m_touchScrolling |= QPointF::dotProduct(fromStart, fromStart) > tapThreshold * tapThreshold;
-
-    if (type == QEvent::TouchEnd || primary->state() == QEventPoint::State::Released) {
-        if (!m_touchScrolling) {
-            emit pointerPressed();
-            if (focusOnClick())
-                takeFocus(seat);
-            seat->sendMouseMoveEvent(view(), mapToSurface(m_touchStart), mapToScene(m_touchStart));
-            seat->sendMousePressEvent(Qt::LeftButton);
-            sendPointerFrameForSeat(seat);
-            seat->sendMouseReleaseEvent(Qt::LeftButton);
-            sendPointerFrameForSeat(seat);
-        }
-        resetTouch();
-        return;
-    }
-
-    const QPointF step = pos - m_touchLast;
-    m_touchLast = pos;
-    if (!m_touchScrolling || step.isNull())
-        return;
-
-    // Qt Wayland uses whole axis units. Carry fractions so slow swipes still scroll.
-    const qreal speed = qBound(10, m_touchScrollSpeed, 100) / 100.0;
-    const QPointF scaledStep = step * speed + m_touchScrollRemainder;
-    const QPoint delta = scaledStep.toPoint();
-    m_touchScrollRemainder = scaledStep - QPointF(delta);
-    if (delta.isNull())
-        return;
-
-    // Keep the wheel over the control where the gesture started.
-    if (seat->mouseFocus() != view())
-        seat->sendMouseMoveEvent(view(), mapToSurface(m_touchStart), mapToScene(m_touchStart));
-    // Колесо — прямо в seat, без синтетического QWheelEvent: тот переписывал «точку 0» своего устройства — сначала
-    // тачскрина (портил отпускание пальца), после перехода на устройство по умолчанию — мыши. Qt Wayland шлёт ось
-    // -delta / 12 — со шагом delta * 12 это прежние знаки и величины: свайп вверх или влево — положительная ось
-    if (delta.x())
-        seat->sendMouseWheelEvent(Qt::Horizontal, delta.x() * 12);
-    if (delta.y())
-        seat->sendMouseWheelEvent(Qt::Vertical, delta.y() * 12);
-    sendPointerFrameForSeat(seat);
+    // Native 10-finger wl_touch delivery for touch-native Wayland clients.
+    if (event->type() == QEvent::TouchBegin)
+        emit pointerPressed();
+    QWaylandQuickShellSurfaceItem::touchEvent(event);
 }
 
 void WebSurface::resetTouch()
 {
-    m_touchId = -1;
-    m_touchScrolling = false;
-    m_touchScrollRemainder = {};
+    if (m_touchRouter)
+        m_touchRouter->reset();
 }
 
 void WebSurface::touchUngrabEvent()
 {
-    resetTouch();
+    if (m_touchRouter)
+        m_touchRouter->cancelActiveTouch();
     QWaylandQuickShellSurfaceItem::touchUngrabEvent();
 }
 

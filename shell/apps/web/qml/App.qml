@@ -40,6 +40,7 @@ Window {
     WebEngineView {
         id: view
         anchors.fill: parent
+        focus: true
         settings.javascriptCanAccessClipboard: true
         settings.javascriptCanPaste: true
         property bool ready: false   // страница уже открывалась: дальше её ошибки — её дело (без шторки)

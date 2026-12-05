@@ -97,5 +97,9 @@ void Cable::SetEnabled(bool on)
         p->deleteLater();
         update();
     });
+    connect(p, &QProcess::errorOccurred, this, [p](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart)
+            p->deleteLater();
+    });
     p->start(TOOL, {"internet", on ? "on" : "off"});
 }

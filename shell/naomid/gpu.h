@@ -28,6 +28,7 @@ public slots:
 public:
     // «стол на полную» (Perf): наибольшая частота, 625 МГц, — поверх HoldFast
     void holdTop(bool on);
+    void reapply() { apply(); }
 
 private:
     void apply();
@@ -35,4 +36,5 @@ private:
     bool m_top = false, m_topSet = false;
     QDBusServiceWatcher m_watch;
     int m_lowest = -1;   // свой уровень без просьб — самый низкий (у kgsl уровни от быстрого 0 к медленному)
+    int m_fastLevel = 1;
 };

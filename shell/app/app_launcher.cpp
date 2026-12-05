@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFile>
 #include <QLoggingCategory>
+#include <QPointer>
 #include <QProcess>
 #include <QTimer>
 #include <QWaylandCompositor>
@@ -83,6 +84,12 @@ AppLauncher::AppLauncher(const QString &waylandSocket, double density)
     }
 }
 
+AppLauncher::~AppLauncher()
+{
+    unfreezeAllApps();
+    freezeDesk(false);
+}
+
 void AppLauncher::setDeskBoost(bool on)
 {
     if (m_boostGroup.isEmpty() || on == m_deskBoost)
@@ -116,6 +123,130 @@ void AppLauncher::freezeDesk(bool on)
     m_deskFrozen = on;
     qCInfo(lcApps, "программы стола %s ядром (процессов: %lld)", on ? "заморожены" : "оттаяли",
            qlonglong(groupPids(m_deskGroup).size()));
+}
+
+bool AppLauncher::freezeApp(qint64 pid, bool on)
+{
+    if (pid <= 0)
+        return false;
+    qint64 owner = -1;
+    const QByteArray group = groupOf(pid, &owner);
+    // Freeze ONLY dedicated per-app subgroups, never shared desk/apps parents!
+    if (group.isEmpty() || group == m_deskGroup || group == m_appsGroup || owner <= 0)
+        return false;
+    const bool already = m_frozenApps.contains(owner);
+    if (already == on)
+        return true;
+    if (!writeFile(group + "/cgroup.freeze", on ? "1" : "0")) {
+        qCWarning(lcApps, "per-app cgroup.freeze pid %lld (%s): %s",
+                  qlonglong(owner), on ? "freeze" : "thaw", strerror(errno));
+        return false;
+    }
+    if (on)
+        m_frozenApps.insert(owner);
+    else
+        m_frozenApps.remove(owner);
+    qCInfo(lcApps, "приложение pid %lld (%s) %s ядром",
+           qlonglong(owner), qPrintable(m_desk.value(owner)), on ? "заморожено" : "разморожено");
+    emit appFrozenChanged(owner, on);
+    return true;
+}
+
+bool AppLauncher::isAppFrozen(qint64 pid) const
+{
+    if (pid <= 0)
+        return false;
+    qint64 owner = -1;
+    if (groupOf(pid, &owner).isEmpty() || owner <= 0)
+        return false;
+    return m_frozenApps.contains(owner);
+}
+
+void AppLauncher::unfreezeAllApps()
+{
+    const QList<qint64> frozen = m_frozenApps.values();
+    for (qint64 owner : frozen) {
+        const QByteArray group = m_groups.value(owner);
+        if (!group.isEmpty())
+            writeFile(group + "/cgroup.freeze", "0");
+        m_frozenApps.remove(owner);
+        emit appFrozenChanged(owner, false);
+    }
+    // Defensive sweep over all tracked subgroups so no app is ever left frozen on exit.
+    for (auto it = m_groups.constBegin(); it != m_groups.constEnd(); ++it) {
+        if (!it.value().isEmpty())
+            writeFile(it.value() + "/cgroup.freeze", "0");
+    }
+}
+
+bool AppLauncher::setOomScoreAdj(qint64 pid, int score)
+{
+    if (pid <= 0)
+        return false;
+    const int clamped = qBound(-1000, score, 1000);
+    const QByteArray val = QByteArray::number(clamped);
+    const QByteArray group = groupOf(pid);
+    const QList<qint64> pids = group.isEmpty() ? QList<qint64>{pid} : groupPids(group);
+    bool anyOk = false;
+    for (qint64 p : pids) {
+        if (writeFile(QByteArray("/proc/") + QByteArray::number(p) + "/oom_score_adj", val.constData()))
+            anyOk = true;
+    }
+    return anyOk;
+}
+
+bool AppLauncher::hasActiveAudioStream(qint64 pid) const
+{
+    if (pid <= 0)
+        return false;
+    qint64 owner = -1;
+    groupOf(pid, &owner);
+    return m_audioOwners.contains(pid) || (owner > 0 && m_audioOwners.contains(owner));
+}
+
+void AppLauncher::refreshAudioStreamsAsync()
+{
+    if (m_audioRefreshing)
+        return;
+    m_audioRefreshing = true;
+    auto *proc = new QProcess(this);
+    proc->setStandardInputFile(QProcess::nullDevice());
+    connect(proc, &QProcess::finished, this, [this, proc](int code, QProcess::ExitStatus st) {
+        proc->deleteLater();
+        m_audioRefreshing = false;
+        QSet<qint64> active;
+        if (st == QProcess::NormalExit && code == 0) {
+            const QByteArray out = proc->readAllStandardOutput();
+            bool corked = false;
+            for (const QByteArray &raw : out.split('\n')) {
+                const QByteArray line = raw.trimmed();
+                if (line.startsWith("Sink Input #")) {
+                    corked = false;
+                } else if (line.startsWith("Corked:")) {
+                    corked = line.contains("yes");
+                } else if (!corked && line.startsWith("application.process.id =")) {
+                    QByteArray num = line.mid(24).trimmed();
+                    num.replace('"', "");
+                    const qint64 apid = num.toLongLong();
+                    if (apid > 0) {
+                        active.insert(apid);
+                        qint64 owner = -1;
+                        if (!groupOf(apid, &owner).isEmpty() && owner > 0)
+                            active.insert(owner);
+                    }
+                }
+            }
+        }
+        m_audioOwners = active;
+    });
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            proc->deleteLater();
+            m_audioRefreshing = false;
+            m_audioOwners.clear();
+        }
+    });
+    proc->start(QStringLiteral("pactl"), {QStringLiteral("list"), QStringLiteral("sink-inputs")});
 }
 
 QList<qint64> AppLauncher::groupPids(const QByteArray &dir)
@@ -164,17 +295,19 @@ QByteArray AppLauncher::groupOf(qint64 pid, qint64 *owner) const
     return group;
 }
 
-void AppLauncher::releaseGroup(qint64 pid)
+bool AppLauncher::releaseGroup(qint64 pid)
 {
     const QByteArray group = m_groups.value(pid);
     if (group.isEmpty())
-        return;
+        return true;
     // процессы в ней ещё есть (ушли от родителя и живут) — подгруппу оставить: по ней их найдёт «закрыть
     // принудительно»; уберёт следующий запуск оболочки
-    if (::rmdir(group.constData()) == 0 || errno == ENOENT)
+    if (::rmdir(group.constData()) == 0 || errno == ENOENT) {
         m_groups.remove(pid);
-    else
-        qCInfo(lcApps, "pid %lld завершилась, в её подгруппе ещё процессов: %lld", pid, qlonglong(groupPids(group).size()));
+        return true;
+    }
+    qCInfo(lcApps, "pid %lld завершилась, в её подгруппе ещё процессов: %lld", pid, qlonglong(groupPids(group).size()));
+    return false;
 }
 
 void AppLauncher::closeAll()
@@ -182,6 +315,7 @@ void AppLauncher::closeAll()
     if (m_closing != Closing::No)
         return;
     m_closing = Closing::Waiting;
+    unfreezeAllApps();   // обязательная разморозка всех индивидуальных подгрупп перед SIGTERM
     freezeDesk(false);   // замороженная программа SIGTERM не прочтёт — и не сохранится
     if (m_running.isEmpty()) {
         finishClosing();
@@ -209,8 +343,37 @@ void AppLauncher::finishClosing()
 
 void AppLauncher::stop(qint64 pid)
 {
-    if (QProcess *proc = m_running.value(pid))
+    if (pid <= 1 || pid == getpid())
+        return;
+    freezeApp(pid, false);   // разморозить синхронно, иначе процесс не получит SIGTERM
+    const QByteArray group = groupOf(pid, nullptr);
+    if (QProcess *proc = m_running.value(pid)) {
         proc->terminate();
+        QPointer<QProcess> guard(proc);
+        QTimer::singleShot(1500, this, [this, pid, guard, group] {
+            if (guard && m_running.value(pid) == guard && guard->state() != QProcess::NotRunning) {
+                qCWarning(lcApps, "pid %lld не закрылась по SIGTERM за 1.5 с — SIGKILL", pid);
+                guard->kill();
+            }
+            if (!group.isEmpty()) {
+                QFile killFile(QString::fromUtf8(group) + QStringLiteral("/cgroup.kill"));
+                if (killFile.open(QIODevice::WriteOnly))
+                    killFile.write("1\n");
+            }
+        });
+        return;
+    }
+    // Процесс мог быть потомком обёртки (например, naomi-telegram) или не из m_running — закрываем напрямую.
+    ::kill(pid_t(pid), SIGTERM);
+    QTimer::singleShot(1500, this, [pid, group] {
+        if (!group.isEmpty()) {
+            QFile killFile(QString::fromUtf8(group) + QStringLiteral("/cgroup.kill"));
+            if (killFile.open(QIODevice::WriteOnly))
+                killFile.write("1\n");
+        }
+        if (::kill(pid_t(pid), 0) == 0)
+            ::kill(pid_t(pid), SIGKILL);
+    });
 }
 
 QString AppLauncher::deskApp(qint64 pid) const
@@ -243,9 +406,10 @@ qint64 AppLauncher::run(const QString &app, const QString &program, double scale
 {
     auto *proc = new QProcess(this);
     QProcessEnvironment env = m_env;
-    if (program.startsWith(m_appsDir + u'/')) {
-        // Встроенные приложения Naomi линкуют статический плагин ввода naomi-input
+    if (program.startsWith(m_appsDir + u'/') || app == QLatin1String("deepseek")) {
+        // Встроенные приложения Naomi и веб-обёртки naomi-web линкуют статический плагин ввода naomi-input
         env.insert("QT_IM_MODULE", "naomi");
+        env.remove("QT_IM_MODULES");
     } else {
         // Внешние Linux-приложения используют стандартный Wayland text-input-v3
         env.insert("QT_IM_MODULE", "wayland");
@@ -310,7 +474,11 @@ qint64 AppLauncher::run(const QString &app, const QString &program, double scale
             return;
         m_running.remove(pid);
         m_desk.remove(pid);
-        releaseGroup(pid);
+        const bool groupGone = releaseGroup(pid);
+        if (groupGone) {
+            m_frozenApps.remove(pid);
+            m_audioOwners.remove(pid);
+        }
         proc->deleteLater();
         emit exited(pid, app, code);
         if (m_closing == Closing::Waiting && m_running.isEmpty())

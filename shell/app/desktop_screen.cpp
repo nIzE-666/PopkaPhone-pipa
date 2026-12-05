@@ -38,7 +38,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <sys/resource.h>
 #include <utility>
+#include <wayland-server-core.h>
 
 Q_LOGGING_CATEGORY(lcDesktop, "naomi.desktop")
 
@@ -383,7 +386,9 @@ void DesktopScreen::setCompositor(QWaylandCompositor *compositor, QWaylandQuickO
     m_compositor = compositor;
     m_output = m_native ? nativeOutput : new QWaylandQuickOutput(compositor, m_window);
     Q_ASSERT(m_output);
-    m_output->setAutomaticFrameCallback(m_native);
+    // Шлём wl_surface.frame callback сразу после sync (а не после eglSwapBuffers), чтобы клиенты
+    // рисовали кадр N+1 параллельно с рендером и выводом кадра N в оболочке (экономит ~7–8 мс на кадр).
+    m_output->setAutomaticFrameCallback(false);
     m_output->setSizeFollowsWindow(false);
     setOutputMode();
     m_output->setPosition(m_native ? QPoint() : QPoint(0, 10000));
@@ -412,9 +417,29 @@ bool DesktopScreen::showNative()
 {
     if (!m_native || !loadScene())
         return false;
+    if (!m_incubator) {
+        m_incubator = new DeskIncubator(this);
+        m_engine->setIncubationController(m_incubator);
+    }
     resizeNative();
     connect(m_window, &QWindow::widthChanged, this, &DesktopScreen::resizeNative);
     connect(m_window, &QWindow::heightChanged, this, &DesktopScreen::resizeNative);
+    // В потоке отрисовки (пока GUI-поток заблокирован в sync):
+    // 1) один раз поднимаем приоритет QSGRenderThread до nice -5 (как у GUI-потока);
+    // 2) сразу после sync отдаём Wayland-клиентам frame callback и сбрасываем сокет, чтобы Stream Tube,
+    //    Telegram и браузер начинали следующий кадр параллельно с нашим рендером/HWC2 present.
+    connect(m_window, &QQuickWindow::beforeSynchronizing, this, [this] {
+        static std::once_flag prioOnce;
+        std::call_once(prioOnce, [] { (void)::setpriority(PRIO_PROCESS, 0, -5); });
+        if (m_output)
+            m_output->frameStarted();
+    }, Qt::DirectConnection);
+    connect(m_window, &QQuickWindow::afterSynchronizing, this, [this] {
+        if (m_output)
+            m_output->sendFrameCallbacks();
+        if (m_compositor && m_compositor->display())
+            wl_display_flush_clients(m_compositor->display());
+    }, Qt::DirectConnection);
     connect(m_window, &QQuickWindow::frameSwapped, this, [this] {
         const qint64 now = steadyUs();
         m_prevUs = now;
@@ -609,16 +634,26 @@ bool DesktopScreen::init()
 
 bool DesktopScreen::loadScene()
 {
-    QQmlComponent component(m_engine, QUrl::fromLocalFile(m_qml));
-    m_root = qobject_cast<QQuickItem *>(component.create(m_engine->rootContext()));
-    if (!m_root) {
-        qCWarning(lcDesktop) << "стол:" << component.errors();
-        return false;
+    auto tryLoad = [this](const QString &path) -> QQuickItem * {
+        QQmlComponent component(m_engine, QUrl::fromLocalFile(path));
+        QQuickItem *item = qobject_cast<QQuickItem *>(component.create(m_engine->rootContext()));
+        if (!item)
+            qCWarning(lcDesktop) << "стол (" << path << "):" << component.errors();
+        return item;
+    };
+    m_usedFallback = false;
+    m_root = tryLoad(m_qml);
+    if (!m_root && !m_fallbackQml.isEmpty() && m_fallbackQml != m_qml) {
+        qCWarning(lcDesktop, "переключаюсь на резервную сцену %s", qPrintable(m_fallbackQml));
+        m_root = tryLoad(m_fallbackQml);
+        m_usedFallback = (m_root != nullptr);
     }
+    if (!m_root)
+        return false;
     m_root->setParentItem(m_window->contentItem());
     m_root->setSize(m_logical);
-    qCInfo(lcDesktop, "стол %dx%d точек, кадр %dx%d", m_logical.width(), m_logical.height(), m_pixels.width(),
-           m_pixels.height());
+    qCInfo(lcDesktop, "стол %dx%d точек, кадр %dx%d (%s)", m_logical.width(), m_logical.height(), m_pixels.width(),
+           m_pixels.height(), m_usedFallback ? "fallback legacy" : qPrintable(m_qml));
     return true;
 }
 
@@ -752,8 +787,11 @@ void DesktopScreen::stepClock()
 
 void DesktopScreen::setMaxFps(int fps, bool named)
 {
+    if (m_native)
+        return;
     m_periodUs = 1000000 / qBound(30, fps, 120);
-    static_cast<DeskClock *>(m_clock)->setIdleMs(int(m_periodUs / 1000) + 2);
+    if (m_clock)
+        static_cast<DeskClock *>(m_clock)->setIdleMs(int(m_periodUs / 1000) + 2);
     // Частоту по умолчанию сеанса (90) — выводу, только если зритель за 2 с свою не назвал (окно Mac Want не шлёт):
     // приставка называет сразу, и 90 перебили бы её 75 у Waydroid
     if (named) {
@@ -812,6 +850,8 @@ DesktopScreen::Pulse DesktopScreen::takePulse()
 
 void DesktopScreen::tick(quint64 value)
 {
+    if (m_native)
+        return;
     m_lastTickUs = steadyUs();
     if (m_pulseOn) {   // пропуск — опоздавший такт при сцене, ждущей кадра (desktop_screen.h, Pulse)
         if (const qint64 gap = m_lastTickUs - m_pulseTickUs; m_pulseTickUs && m_dirty && gap > m_periodUs * 3 / 2

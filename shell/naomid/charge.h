@@ -69,6 +69,9 @@ public slots:
     // видит эту батарею), lastFull, nextCalibration
     Q_SCRIPTABLE QVariantMap Health() const;
 
+signals:
+    void pluggedChanged(bool plugged);
+
 private slots:
     void onUPower(const QString &iface, const QVariantMap &changed, const QStringList &invalidated);
 
@@ -99,6 +102,7 @@ private:
     bool m_hot = false;
     qint64 m_warmSince = 0;          // теплее 35 °C на кабеле — с каких пор
     bool m_plugged = false;
+    bool m_pluggedKnown = false;
     int m_level = -1;
     int m_lowTicks = 0;              // подряд на 3 % и ниже без кабеля
     int m_overTicks = 0;             // подряд напряжение покоя выше, чем бывает на верхе

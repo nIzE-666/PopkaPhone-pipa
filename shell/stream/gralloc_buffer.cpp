@@ -47,14 +47,21 @@ bool grallocAllocate(GrallocBuffer &b, int width, int height, int format, int us
     serialize(b.buffer, ints.data(), fds.data());
     if (numFds < 1) {
         fprintf(stderr, "gralloc: у буфера нет fd\n");
+        grallocFree(b, EGL_NO_DISPLAY);
         return false;
     }
     b.fd = fds[0];
+    for (int i = 1; i < numFds; ++i)
+        if (fds[i] >= 0) ::close(fds[i]);
     b.stride = stride;
     const off_t end = lseek(b.fd, 0, SEEK_END);
     lseek(b.fd, 0, SEEK_SET);
     b.size = end > 0 ? size_t(end) : 0;
-    return b.size > 0;
+    if (b.size == 0) {
+        grallocFree(b, EGL_NO_DISPLAY);
+        return false;
+    }
+    return true;
 }
 
 bool grallocAllocateLinear(GrallocBuffer &b, size_t bytes, int widthHint, int usage)
@@ -75,12 +82,16 @@ bool grallocAllocateLinear(GrallocBuffer &b, size_t bytes, int widthHint, int us
 
 bool grallocAllocateExtra(GrallocBuffer &b, size_t bytes)
 {
-    if (bytes > INT_MAX || !grallocAllocate(b, int(bytes), 1, kGrallocBlob, kGrallocSwWriteOften | kGrallocHwVideoEncoder)
-        || b.size < bytes)
+    if (bytes > INT_MAX || !grallocAllocate(b, int(bytes), 1, kGrallocBlob, kGrallocSwWriteOften | kGrallocHwVideoEncoder))
         return false;
+    if (b.size < bytes) {
+        grallocFree(b, EGL_NO_DISPLAY);
+        return false;
+    }
     void *map = mmap(nullptr, bytes, PROT_WRITE, MAP_SHARED, b.fd, 0);
     if (map == MAP_FAILED) {
         perror("venus: mmap extradata");
+        grallocFree(b, EGL_NO_DISPLAY);
         return false;
     }
     dma_buf_sync sync{DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE};
@@ -114,6 +125,7 @@ bool grallocBindGl(GrallocBuffer &b, EGLDisplay dpy)
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     if (status != GL_FRAMEBUFFER_COMPLETE) {
         fprintf(stderr, "gralloc: кадровый буфер не готов (0x%x)\n", status);
+        grallocFree(b, dpy);
         return false;
     }
     return true;

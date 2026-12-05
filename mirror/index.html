@@ -10,6 +10,8 @@
      (пропорции самого окна macOS считает с заголовком — кадр так сжимался на 2 %) */
   canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: default; object-fit: contain;
     touch-action: none; }
+  /* В режиме WebGL2 буфер холста совпадает 1:1 с физическими пикселями окна, а contain-вписывание делает gl.viewport. */
+  canvas.webgl { object-fit: fill; }
   /* Заставка без дока (docs/SCREENS.md): обои стола во всё окно и часы — как у приставки (pi/dock/clock.cpp); поверх
      кадра, пока стол на это окно не выведен. Обои и часы проявляются и тают порознь (renderer.js, «Заставка») */
   #wall {

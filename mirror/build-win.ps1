@@ -15,7 +15,16 @@ try {
         '--ignore=^/(build\.sh|build-win\.ps1|make_icon\.py|icon\.icns|home\.json|package-lock\.json)$'
     )
     & node (Join-Path $packagerDir $packager.bin.'electron-packager') @packagerArgs
-    exit $LASTEXITCODE
+    $code = $LASTEXITCODE
+    if ($code -eq 0) {
+        $hostExe = Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\host\popkalink-host.exe') -ErrorAction SilentlyContinue
+        if ($hostExe) {
+            $destDir = Join-Path $PSScriptRoot 'dist\NaomiPhone Mirror-win32-x64\resources\host'
+            New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+            Copy-Item -LiteralPath $hostExe -Destination (Join-Path $destDir 'popkalink-host.exe') -Force
+        }
+    }
+    exit $code
 } finally {
     Pop-Location
 }

@@ -46,6 +46,8 @@ public slots:
     Q_SCRIPTABLE void SetStayAwake(bool on);
     Q_SCRIPTABLE void SetDeepSuspend(bool on);
     Q_SCRIPTABLE void SetDisplayOn(bool on);
+    Q_SCRIPTABLE void BoostInteraction(int ms);
+    void setPlugged(bool plugged);
 
 private:
     struct PolicyInfo {
@@ -58,7 +60,7 @@ private:
 
     void apply();
     void floors(bool on);
-    void awake(bool on);
+    void awake(bool on, qint32 latencyUs = 100);
     void boostShell(bool on);
     void boostApps(bool on);
     void skin(bool on);
@@ -66,23 +68,33 @@ private:
     // Планшетный универсальный контроллер (SM8250 / ARM64)
     void discoverTopology();
     void applyTabletProfile();
+    void applyInteractionFloors(bool on);
+    void updateShellPid();
+    void applyTabletSchedtune();
+    void updateMemLatPolling(bool displayOn);
+    void endInteractionBoost();
     void pollThermal();
     void updateWakeLock();
     void tryDeepSuspend();
     void saveTabletState() const;
     int pickCeilingKHz(const PolicyInfo &p, double ratio) const;
+    int pickFloorKHz(const PolicyInfo &p, int targetKHz, int ceilingKHz) const;
 
     Gpu *m_gpu;
     QSet<QString> m_holders;
     QDBusServiceWatcher m_watch;
     uint m_shellPid = 0;
     QFile m_cpuLatency;
+    qint32 m_cpuLatencyUs = 0;
 
     QList<PolicyInfo> m_policies;
     QString m_skinThermalPath;
+    bool m_isQuietTherm = false;
     int m_gpuLevels = 0;
     bool m_displayOn = true;
     bool m_wakeLockHeld = false;
+    bool m_interactionActive = false;
     QTimer m_thermalTimer;
     QTimer m_suspendTimer;
+    QTimer m_interactionTimer;
 };

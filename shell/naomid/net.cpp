@@ -79,7 +79,9 @@ QString Net::SshInterface(uint port)
                 (void)!fgets(comm, sizeof comm, c);
                 fclose(c);
             }
-            if (strncmp(comm, "sshd", 4) != 0)
+            const bool isSsh = strncmp(comm, "sshd", 4) == 0;
+            const bool isAdb = strncmp(comm, "adbd", 4) == 0;
+            if (!isSsh && !isAdb)
                 continue;
             std::vector<unsigned long> mine;
             bool has = false;
@@ -100,6 +102,10 @@ QString Net::SshInterface(uint port)
             }
             if (!has)
                 continue;
+            if (isAdb) {
+                closedir(proc);
+                return QStringLiteral("usb-adb");
+            }
             for (unsigned long inode : mine)
                 if (auto it = socks.find(inode); it != socks.end() && it->second.port == 22)
                     local = it->second.ip;

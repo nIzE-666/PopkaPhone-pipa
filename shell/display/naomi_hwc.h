@@ -31,6 +31,7 @@ public:
     ~NaomiHwcIntegration() override;
 
     void platformInit() override;
+    EGLDisplay createDisplay(EGLNativeDisplayType nativeDisplay) override;
     QSize screenSize() const override { return m_size; }
     QSizeF physicalScreenSize() const override { return m_physicalMm; }
     QDpi logicalDpi() const override;
@@ -54,6 +55,11 @@ public:
     // Режим панели — NaomiDisplayMode (из потока интерфейса); вызовы composer — под m_hwcMutex вместе с present().
     bool setDisplayMode(int mode);
     bool setColorWarmth(double warmth);
+    void setIdleHold(bool hold);
+    // Потокобезопасно (в том числе из RT-потока ввода): мгновенный выход из 30 Гц покоя и активация VSync.
+    void boostFromTouch();
+    // Потокобезопасно (lock-free): последняя метка аппаратного HWC2 VSync (CLOCK_MONOTONIC, нс) и период кадра в нс.
+    void lastVsyncNs(int64_t *lastVsyncNs, int64_t *periodNs) const;
     NaomiFrameSnapshot snapshot() const { return m_timer.snapshot(); }
     NaomiDisplaySizes sizes() const
     {
@@ -78,6 +84,10 @@ private:
     void setMeasuredHz(double hz);
     bool applyConfig(int hz);
     void driveRefresh();
+    void onVsync(int64_t timestampNs);
+    void setVsyncEnabledLocked(bool enabled);
+    void scheduleVsyncIdleOff();
+    void applyTouchBoostOnGui();
 
     static NaomiHwcIntegration *s_instance;
     Listener *m_listener = nullptr;
@@ -104,18 +114,32 @@ private:
     qreal m_density = 2.75;
     PresentTimer m_timer;
 
-    std::mutex m_hwcMutex;                // present() (поток отрисовки) и setDisplayMode() (интерфейс)
+    std::mutex m_hwcMutex;                // present() (поток отрисовки), setDisplayMode() и управление VSync (интерфейс)
     int m_mode = NaomiDisplayOn;          // под m_hwcMutex
+    bool m_vsyncEnabled = false;          // под m_hwcMutex
+    EGLDisplay m_eglDisplay = EGL_NO_DISPLAY;
+    bool m_eglPriorityChecked = false;
+    bool m_eglContextPrioritySupported = false;
+    std::atomic<int> m_modeAtomic{NaomiDisplayOn};
+    std::atomic<bool> m_vsyncEnabledAtomic{false};
+    std::atomic<int64_t> m_lastVsyncNs{0};
+    std::atomic<int64_t> m_vsyncPeriodNs{16666666};
+    std::atomic<int64_t> m_lastActivityNs{0};
+    std::atomic<int64_t> m_touchBoostNs{0};
+    std::atomic<int64_t> m_lastBoostPostNs{0};
+    std::atomic<bool> m_touchBoostPosted{false};
     std::atomic<double> m_refreshHz{60};  // читает поток GUI, пишет поток отрисовки
     std::atomic<int> m_requestHz{0};      // заявка, ещё не взятая потоком отрисовки
+    std::atomic<int> m_activeHz{0};       // текущая целевая частота панели (для lock-free чтения из RT-потока)
     // ниже — только поток интерфейса
     QObject m_gui;                        // живёт в потоке интерфейса: туда поток отрисовки шлёт «вывел»
     QTimer *m_watchdog = nullptr;         // отданный кадр так и не дошёл до вывода
     QTimer *m_idleTimer = nullptr;        // сбрасывает частоту в m_idleHz после паузы без кадров
+    QTimer *m_vsyncIdleTimer = nullptr;   // выключает HWC2 VSync через 500 мс полной тишины
     QList<QPointer<QWindow>> m_waiting;   // окна, ждущие своего кадра
     bool m_inFlight = false;              // кадр отдан Qt Quick, его обмен буферов ещё не кончился
     bool m_flushPosted = false;
-    // ниже — только поток отрисовки
+    // ниже — только под m_hwcMutex
     uint64_t m_presented = 0;
     Switch m_switch = Switch::Idle;
     int m_targetHz = 0;
@@ -123,14 +147,15 @@ private:
     int m_rechecks = 0;                   // «не включилась» — проверить заново (замер сразу после старта врёт)
     int64_t m_recheckAt = 0;              // когда, нс CLOCK_MONOTONIC
 
-    // Частота в покое (pipa): 2 с без частых кадров — панель на m_idleHz, первый частый кадр — назад к выбранной.
-    // Кадры, которые рисует сама проверка частоты (driveRefresh), работой не считаются — иначе частота металась бы
+    // Частота в покое (pipa): 2 с без частых кадров — панель на m_idleHz, касание (boostFromTouch) или частый кадр —
+    // мгновенно назад к выбранной. Кадры проверки частоты (driveRefresh) работой не считаются.
     void driveIdle(int64_t nowNs);
     std::atomic<int> m_userHz{0};         // выбранная частота (requestRefresh из настроек), 0 — режим панели при старте
-    int m_defaultHz = 0;                  // режим панели при старте (пишется до первого кадра)
+    std::atomic<bool> m_idleHold{false};  // запрет сброса в m_idleHz (например, пока идёт трансляция экрана)
+    std::atomic<int> m_defaultHz{0};      // режим панели при старте (пишется до первого кадра)
     int m_idleHz = 0;                     // 0 — выключено (NAOMI_IDLE_HZ)
-    int64_t m_lastPresentNs = 0;          // поток отрисовки
-    int64_t m_lastBusyNs = 0;             // последний частый кадр
+    int64_t m_lastPresentNs = 0;          // под m_hwcMutex
+    int64_t m_lastBusyNs = 0;             // последний частый кадр / касание (под m_hwcMutex)
     int64_t m_graceUntilNs = 0;           // до этого времени кадры не судим (хвост смены частоты)
-    int m_busyStreak = 0;                 // подряд частых кадров: единичный кадр не выдёргивает из 60 Гц
+    int m_busyStreak = 0;                 // подряд частых кадров
 };

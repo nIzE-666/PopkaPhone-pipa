@@ -187,13 +187,15 @@ Environment=LANG=C.UTF-8 LC_ALL=C.UTF-8
 Environment=EGL_PLATFORM=hwcomposer QT_QPA_PLATFORM=eglfs QT_QPA_EGLFS_INTEGRATION=eglfs_naomi
 Environment=QT_PLUGIN_PATH=/home/phablet/naomi/build/plugins
 Environment=XDG_RUNTIME_DIR=/run/user/32011 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/32011/bus
-Environment=NAOMI_FRAMESTATS=1
+Environment=QSG_RHI_SHADER_CACHE_PATH=/userdata/naomi/cache/shaders
+Environment=QML_DISK_CACHE_PATH=/userdata/naomi/cache/qml
 EnvironmentFile=/usr/local/lib/naomi/device.env
 EnvironmentFile=-/home/phablet/naomi/shell.env
 ExecStartPre=+/usr/local/lib/naomi/shell-prepare
 ExecStart=/home/phablet/naomi/build/app/naomi-shell
 # Оболочка закрепляет в памяти свой код (shell/app/code_pin.h): под нехватку памяти он не уходит на диск
 LimitMEMLOCK=infinity
+LimitRTPRIO=20
 # Группа процессов службы — оболочке: программы стола (браузер) живут в её подгруппе desk, и стол без зрителя
 # замораживает их ядром (docs/DESKTOP.md, «Выключатель»). Перед остановкой — оттаять: замороженная программа SIGTERM
 # не прочтёт, и остановка (и перезапуск после падения) ждала бы её до SIGKILL
@@ -212,7 +214,7 @@ EOF
         sed -i '/^OnFailure=naomi-safe.service$/d' "$UNITS/naomi-shell.service"
         sed -i '/^\[Unit\]$/a After=naomi-pipa-awake.service\nConflicts=repowerd.service\nWants=naomi-pipa-awake.service' \
             "$UNITS/naomi-shell.service"
-        sed -i '/^Environment=NAOMI_FRAMESTATS=1$/a Environment=NAOMI_WEB_NO_SPARE=1' \
+        sed -i '/^Environment=QML_DISK_CACHE_PATH=/a Environment=NAOMI_WEB_NO_SPARE=1' \
             "$UNITS/naomi-shell.service"
         # Держим только перехват кнопки питания (naomi-shell сама гасит/будит экран);
         # kernel wake_lock и глубокий сон теперь динамически ведёт naomid (Perf).

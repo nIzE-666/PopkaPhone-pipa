@@ -24,7 +24,10 @@ target_link_libraries(naomi-device PUBLIC Qt6::Core)
 
 add_subdirectory(display)
 add_subdirectory(input)
+add_subdirectory(touch)
+add_subdirectory(compositor)
 add_subdirectory(stream)
+add_subdirectory(display_rx)
 add_subdirectory(files)
 add_subdirectory(preview)
 add_subdirectory(app)
@@ -34,7 +37,8 @@ add_subdirectory(apps/camera)
 add_subdirectory(term)
 add_subdirectory(naomid)
 
-# общий QML-модуль Naomi.Ui (тема, переключатели) — для оболочки и программ: <сборка>/qml/Naomi/Ui.
+# общие QML-модули Naomi.Ui и Popka.Ui (тема «Прилив», планшетные компоненты) — для оболочки и программ:
+# <сборка>/qml/Naomi/Ui и <сборка>/qml/Popka/Ui.
 # Копируется при каждой сборке, удалённые файлы тоже уходят. Шейдеры (shaders/*.frag, GLSL 440) qsb переводит
 # для OpenGL ES видеочипа телефона — рядом, в *.frag.qsb (их и берёт ShaderEffect); версии — те же, что у
 # встроенного вершинного шейдера ShaderEffect (100 es, 120, 150): иначе «shader version mismatch»

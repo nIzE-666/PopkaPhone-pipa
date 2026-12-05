@@ -35,8 +35,9 @@ add_executable(naomi-shell main.cpp
     shell_compositor.cpp shell_compositor.h)
 target_include_directories(naomi-shell PRIVATE ${CMAKE_SOURCE_DIR}/display)
 # ввод текста (модуль «naomi», исправление опечаток) — общая библиотека shell/input, как у программ;
+# сенсорный конвейер и жесты — shell/touch (naomi-touch), пружины и планшетный WM — shell/compositor (naomi-compositor);
 # трансляция экрана — shell/stream, «Файлы» рабочего стола — shell/files; связь с браузером — сокет (Network)
-target_link_libraries(naomi-shell PRIVATE naomi-device naomi-input naomi-stream-service naomi-files naomi-preview Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Quick Qt6::QuickPrivate Qt6::DBus
+target_link_libraries(naomi-shell PRIVATE naomi-device naomi-input naomi-touch naomi-compositor naomi-stream-service naomi-display-rx naomi-files naomi-preview Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Quick Qt6::QuickPrivate Qt6::DBus
                       Qt6::Network Qt6::WaylandCompositor Qt6::WaylandCompositorPrivate)
 
 # QML копируется при каждой сборке (не только когда пересобирается C++); удалённые файлы тоже уходят. Шейдер видео

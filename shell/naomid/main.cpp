@@ -55,6 +55,8 @@ int main(int argc, char **argv)
     Perf perf(&gpu);
     System system;
     Android android;
+    QObject::connect(&charge, &Charge::pluggedChanged, &wifi, &Wifi::setPlugged);
+    QObject::connect(&charge, &Charge::pluggedChanged, &perf, &Perf::setPlugged);
     // сначала объекты, потом имя: клиент, увидевший имя, сразу находит всё
     for (BusObject *o :
          std::initializer_list<BusObject *>{&battery, &charge, &wifi, &cell, &audio, &bluetooth, &sensors, &net, &cable, &gpu,

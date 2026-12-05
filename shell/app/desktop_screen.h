@@ -43,11 +43,14 @@ class DesktopScreen : public QObject, public StreamScreen
     // кадре 2400 × 1348 на стол 1800 × 1012 — сцена идёт по 1,33333, и по scale один к одному выходил с размывом
     // на долю пикселя (замер 18 ноября 2026); нижняя доля точки стола (1012 − 1348 / 1,33333) в кадр не попадает
     Q_PROPERTY(double pixelScale READ pixelScale NOTIFY pixelsChanged)
+    Q_PROPERTY(QSize logicalSize READ logicalSize NOTIFY pixelsChanged)
 public:
     // logical — размер в точках интерфейса, dpr — пикселей в точке: кадр — logical × dpr
     DesktopScreen(QQmlEngine *engine, const QString &qml, QSize logical, qreal dpr,
                   QQuickWindow *nativeWindow = nullptr, int sceneRotation = 0, QObject *parent = nullptr);
     ~DesktopScreen() override;
+    void setFallbackQml(const QString &qml) { m_fallbackQml = qml; }
+    bool usedFallback() const { return m_usedFallback; }
 
     QQuickWindow *window() const override { return m_window; }   // есть сразу; сцена и GL — с первым setActive
     QSize pixelSize() const override { return m_pixels; }
@@ -130,6 +133,8 @@ private:
 
     QQmlEngine *m_engine;
     QString m_qml;
+    QString m_fallbackQml;
+    bool m_usedFallback = false;
     QSize m_logical, m_pixels;
     qreal m_dpr;
     const bool m_native;

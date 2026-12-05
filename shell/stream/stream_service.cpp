@@ -5,6 +5,8 @@
 #include "desk_test_input.h"
 #include "hard_keyboard.h"
 #include "media_keys.h"
+#include "../device_profile.h"
+#include "../display/naomi_display.h"
 #include "stream_input.h"
 #include "stream_protocol.h"
 #include "stream_screen.h"
@@ -13,6 +15,7 @@
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusPendingCall>
+#include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QBuffer>
@@ -54,7 +57,6 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
-#include <future>
 #include <list>
 #include <map>
 #include <set>
@@ -236,7 +238,7 @@ int routeOf(const std::string &iface)
 bool linkUp(const std::string &iface)
 {
     ifreq r{};
-    if (iface.empty() || iface.size() >= sizeof r.ifr_name)
+    if (iface.empty() || iface == "usb-adb" || iface.size() >= sizeof r.ifr_name)
         return true;
     const int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (s < 0)
@@ -292,8 +294,11 @@ struct StreamService::Shared {
     bool buffersReady = false;  // буферы кадра (inputs, outputs) выложены
     bool poolFailed = false;
     VenusEncoder::Queues queues;
+    bool fullRange = false;
+    bool lowLatency = false;
     uint64_t generation = 0;   // смена настроек кодера между записью кадра и передачей fd
     int captureIntervalUs = 0;
+    int64_t nextCaptureUs = 0; // дедлайн следующего кадра (без дрейфа фазы на 90/120/144 Гц панелях)
     bool running = false;       // кодер запущен
     // Стол меняет размер: его буферы кадра — заново, кадры пока не снимать. Счётчик, а не флаг: смен бывает две подряд
     // (главный экран сменился — форма стола от прежнего зрителя, через миллисекунды — от нового), и кадр между ними
@@ -358,8 +363,11 @@ struct StreamService::Gl {
     bool ready = false;
     EGLDisplay dpy = EGL_NO_DISPLAY;
     QSize source;               // кадр источника, пиксели
+    QSize srcCopy;              // размер промежуточной текстуры телефона (уменьшаем при blitting в 4× меньше трафика)
     int width = 0, height = 0;  // под какой кадр потока выделены буферы
     int rotation = 0;
+    bool fullRange = false;
+    bool lowLatency = false;
     GLuint srcTex = 0, srcFbo = 0;   // копия кадра окна телефона (кадр окна нельзя читать шейдером)
     std::vector<GrallocBuffer> in;
     std::vector<GrallocBuffer> out;
@@ -397,9 +405,14 @@ void StreamService::capture(int source)
     const uint64_t generation = s.generation;
     const int w = s.width[source], h = s.height[source];
     const int rotation = source == Phone ? s.sceneRotation : 0;
+    const bool fullRange = s.fullRange;
+    const bool lowLatency = s.lowLatency;
     QQuickWindow *window = source == Desktop ? m_desktop->window() : m_window.data();
     if (g.ready && (g.width != w || g.height != h || g.rotation != rotation
+                    || g.fullRange != fullRange || g.lowLatency != lowLatency
                     || g.queues.inputs != queues.inputs || g.queues.outputs != queues.outputs
+                    || g.queues.input.stride != queues.input.stride || g.queues.input.yScan != queues.input.yScan
+                    || g.queues.input.size != queues.input.size || g.queues.input.p010 != queues.input.p010
                     || g.queues.inputExtra != queues.inputExtra || g.queues.packet != queues.packet
                     || g.queues.packetExtra != queues.packetExtra)) {
         if (s.running)
@@ -420,7 +433,7 @@ void StreamService::capture(int source)
                                           kGrallocHwRender | kGrallocHwTexture | kGrallocHwVideoEncoder
                                               | kGrallocSwReadRarely)
                  && grallocBindGl(b, g.dpy) && b.stride == g.in[0].stride && b.size >= L.size;
-        ok = ok && g.packer.init(w, h, L.stride, L.yScan, L.size, g.in[0].stride, rotation);
+        ok = ok && g.packer.init(w, h, L.stride, L.yScan, L.size, g.in[0].stride, rotation, fullRange, L.p010);
         // сжатые кадры: буфер не меньше того, что просит кодер (720 × 1560 — 848 КиБ); в потоке службы gralloc
         // буфер не выделял (13 ноября 2026) — все буферы выделяет поток источника
         g.out.resize(queues.outputs);
@@ -436,9 +449,19 @@ void StreamService::capture(int source)
         for (GrallocBuffer &b : g.outExtra)
             ok = ok && grallocAllocateExtra(b, queues.packetExtra);
         if (source == Phone) {   // у стола кадр уже текстура — копия не нужна
+            const QSize orientedTarget = (rotation % 180) ? QSize(h, w) : QSize(w, h);
+            const bool exact2x = g.source.width() == orientedTarget.width() * 2
+                                 && g.source.height() == orientedTarget.height() * 2;
+            // При lowLatency на точном 2:1 (1440×900 «Киберспорт») уменьшаем прямо в glBlitFramebuffer, чтобы не
+            // удваивать трафик памяти Adreno; для натива 1:1 (2880×1800, GL_NEAREST) и дробного/качественного
+            // даунскейла (2160×1350, 1920×1200, 1440×900 HQ) передаём полную копию g.source в Nv12Packer
+            // (линейный свет + 2×2 box / 5-tap Catmull-Rom).
+            g.srcCopy = (lowLatency && exact2x) ? orientedTarget : g.source;
+            if (g.srcCopy.width() <= 0 || g.srcCopy.height() <= 0)
+                g.srcCopy = g.source;
             glGenTextures(1, &g.srcTex);
             glBindTexture(GL_TEXTURE_2D, g.srcTex);
-            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, g.source.width(), g.source.height());
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, g.srcCopy.width(), g.srcCopy.height());
             glGenFramebuffers(1, &g.srcFbo);
             glBindFramebuffer(GL_FRAMEBUFFER, g.srcFbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.srcTex, 0);
@@ -461,6 +484,8 @@ void StreamService::capture(int source)
         g.width = w;
         g.height = h;
         g.rotation = rotation;
+        g.fullRange = fullRange;
+        g.lowLatency = lowLatency;
         g.queues = queues;
         lock.lock();
         if (!s.want || s.source != source || generation != s.generation)
@@ -488,8 +513,13 @@ void StreamService::capture(int source)
         s.buffersReady = true;
         s.wake();
     }
-    if (!s.running || (s.captureIntervalUs && nowUs() - s.lastCaptureUs < s.captureIntervalUs))
+    if (!s.running)
         return;
+    if (s.captureIntervalUs > 0 && s.nextCaptureUs > 0) {
+        const int64_t slackUs = std::min<int64_t>(s.captureIntervalUs / 3, 4500);
+        if (nowUs() + slackUs < s.nextCaptureUs)
+            return;
+    }
     int slot = -1;
     for (int i = 0; i < int(s.freeSlot.size()); ++i)
         if (s.freeSlot[i]) {
@@ -516,8 +546,9 @@ void StreamService::capture(int source)
     // (NAOMI_STREAM_FENCE=1): ради неё кадр и упаковка уходили видеочипу двумя заданиями (glFlush между ними), и под
     // нагрузкой каждое стояло в его очереди отдельно; без неё кадр стола — одно задание
     static const bool split = qEnvironmentVariableIntValue("NAOMI_STREAM_FENCE") != 0;
+    const bool haveFenceApi = createSync && destroySync && dupFence;
     int frameFence = -1;
-    if (EGLSyncKHR fs = split && createSync ? createSync(g.dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr) : EGL_NO_SYNC_KHR;
+    if (EGLSyncKHR fs = split && haveFenceApi ? createSync(g.dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr) : EGL_NO_SYNC_KHR;
         fs != EGL_NO_SYNC_KHR) {
         glFlush();
         frameFence = dupFence(g.dpy, fs);
@@ -529,14 +560,14 @@ void StreamService::capture(int source)
         glBindFramebuffer(GL_READ_FRAMEBUFFER, fb0);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g.srcFbo);
         glDisable(GL_SCISSOR_TEST);
-        glBlitFramebuffer(0, 0, g.source.width(), g.source.height(), 0, 0, g.source.width(), g.source.height(),
-                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBlitFramebuffer(0, 0, g.source.width(), g.source.height(), 0, 0, g.srcCopy.width(), g.srcCopy.height(),
+                          GL_COLOR_BUFFER_BIT, g.srcCopy == g.source ? GL_NEAREST : GL_LINEAR);
     } else {
         frame = m_desktop->texture();
     }
     g.packer.pack(frame, true, g.in[slot].fbo);   // у кадра окна и цели Qt Quick первая строка — низ
     int fence = -1;
-    EGLSyncKHR sync = createSync ? createSync(g.dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr) : EGL_NO_SYNC_KHR;
+    EGLSyncKHR sync = haveFenceApi ? createSync(g.dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr) : EGL_NO_SYNC_KHR;
     glFlush();
     if (sync != EGL_NO_SYNC_KHR) {
         fence = dupFence(g.dpy, sync);
@@ -559,6 +590,14 @@ void StreamService::capture(int source)
     s.jobs.push_back({slot, fence, t, frameFence, source == Desktop ? std::exchange(m_tickValue, 0) : 0,
                       source == Desktop ? std::exchange(m_awayMark, 0) : uint8_t(0)});
     s.lastCaptureUs = t;
+    if (s.captureIntervalUs > 0) {
+        if (s.nextCaptureUs == 0 || t - s.nextCaptureUs > int64_t(s.captureIntervalUs) * 2)
+            s.nextCaptureUs = t + s.captureIntervalUs;
+        else
+            s.nextCaptureUs += s.captureIntervalUs;
+    } else {
+        s.nextCaptureUs = 0;
+    }
     s.wake();
 }
 
@@ -586,8 +625,12 @@ public:
     Worker(StreamService *service, std::shared_ptr<Shared> shared)
         : m_service(service), m_s(std::move(shared))
     {
-        m_bitrate = envInt("NAOMI_STREAM_KBPS", 60000) * 1000;
-        m_maxQp = envInt("NAOMI_STREAM_MAXQP", 22);
+        m_envBitrate = qEnvironmentVariableIsSet("NAOMI_STREAM_KBPS");
+        m_envMaxQp = qEnvironmentVariableIsSet("NAOMI_STREAM_MAXQP");
+        m_defaultBitrate = envInt("NAOMI_STREAM_KBPS", 60000) * 1000;
+        m_defaultMaxQp = envInt("NAOMI_STREAM_MAXQP", 22);
+        m_bitrate = m_defaultBitrate;
+        m_maxQp = m_defaultMaxQp;
         // NAOMI_STREAM_CTRL="0xID=число,…" — добавочные настройки кодера (разведка качества, как --ctrl у
         // naomi-venc-bench): ставятся после своих, их и перекрывают
         for (const QString &kv : qEnvironmentVariable("NAOMI_STREAM_CTRL").split(',', Qt::SkipEmptyParts)) {
@@ -621,16 +664,34 @@ private:
     // бывает несколько путей сразу, и каждый кадр идёт по всем (зритель берёт пришедший первым, ввод от него тоже
     // приходит по всем — с номером, выполняется один раз): обрыв пути ничего не прерывает. Основной (Viewer::activeFd)
     // — тот, что выбрал зритель (Use): по нему значок пути.
+    struct LookupState {
+        std::atomic<bool> done{false};
+        std::string iface;
+    };
+    struct UdpCachedFrame {
+        uint32_t frameId = 0;
+        uint64_t captureUs = 0;
+        uint64_t encodedUs = 0;
+        uint8_t flags = 0;
+        int64_t sentAt = 0;
+        std::vector<uint8_t> payload;
+    };
     struct Out { std::vector<uint8_t> data; size_t sent = 0; bool video = false; bool audio = false; };
     struct Path {
         int fd = -1;
-        std::future<std::string> lookup;   // интерфейс SSH-подключения ещё ищется (sshInterface) — путь не читается
+        std::shared_ptr<LookupState> lookup; // интерфейс SSH-подключения ещё ищется (отсоединённый поток, без блокировки closePath)
         int viewer = 0;              // чей он (Viewer::id): сказал Join; 0 — ещё нет
         bool use = false;            // просил в Join: основной сразу
         bool joined = false;         // в сеансе своего зрителя: по нему идут кадры и ввод
         int route = 0;               // stream::Route*: через какой интерфейс пришёл (usb0, wlan0)
         std::string iface;           // он сам (путь через SSH)
+        int lowat = 64 * 1024;       // текущий TCP_NOTSENT_LOWAT сокета
         bool direct = false;         // картинка напрямую (DirectJoin): по нему только кадры и Hello, ввод — нет
+        std::array<uint8_t, 16> udpToken{};
+        bool udpOffered = false;     // UdpOffer отправлен по этому Wi-Fi пути
+        bool udpActive = false;      // клиент прошёл UDP 'N','H' handshake — видео идёт по UDP + NACK
+        sockaddr_in udpPeer{};
+        int64_t udpLastRx = 0;
         int64_t lastIn = nowUs();    // когда от него было слово: зритель пингует каждый путь 10 раз в секунду
         bool needKey = false;        // кадры по нему пропадали — до опорного видео по нему не идёт
         int64_t waitKey = 0;         // ждёт опорного в покое с этой минуты (wantKey; 0 — не ждёт)
@@ -666,9 +727,15 @@ private:
         int64_t goneSince = 0;           // путей нет вовсе — помним kForgetUs
         std::set<uint32_t> seen;         // номера ввода, уже выполненные (ввод идёт по всем путям)
         // что он просит (Want, Mode, DeskSize); новый сеанс — снова H.264, 90 к/с, экран телефона
-        bool hevc = false, audio = false, lock = false;
+        bool hevc = false, audio = false, lock = false, lowLatency = false;
+        bool fullRange = false;
+        int bitDepth = 8;                // 8 или 10 (HEVC Main 10 / QP10)
+        int bitrate = 0;                 // запрошенный битрейт, бит/с (0 — по умолчанию)
+        int minQp = -1;                  // −1 — не задано, 0…40 — задано в Want
+        int maxQp = 0;                   // 0 — не задано, 6…51 — задано в Want
         bool wanted = false;             // Want в этом сеансе уже был
         int deskFps = kDeskFps, encodeFps = kDeskFps;
+        int streamWidth = 0;             // запрошенная ширина кадра на планшете (0 — по умолчанию)
         int mode = Phone;
         bool sized = false;
         std::string sizedFor;            // для какого главного экрана названа форма стола (у приставки их два)
@@ -684,6 +751,12 @@ private:
     void offerDirect(size_t i);                  // DirectAsk: слушать адрес кабеля, пропуск — зрителю (Direct)
     void handleDirect(size_t i, uint8_t type, const uint8_t *p, size_t n);
     void closeDirectListener();
+    void offerUdp(size_t i);                     // UdpAsk: открыть Wi-Fi UDP сокет и выдать UdpOffer (порт + токен)
+    void readUdp();                              // входящие UDP 'N','H' (handshake/keepalive) и 'N','K' (selective NACK)
+    void closeUdpSocket();
+    void sendUdpFragment(const sockaddr_in &peer, const std::array<uint8_t, 16> &token, const UdpCachedFrame &f,
+                         uint16_t fragIdx, uint16_t fragCnt);
+    void sendUdpVideo(Path &p, const UdpCachedFrame &f);
     void sendAddress(int path);                  // адрес Wi-Fi телефона (Address) — по пути, −1 — по всем
     void sendSettings(int path);                 // настройки стола (Mouse, Screen) — по пути, −1 — по всем
     in_addr_t m_wifiAddr = 0;                    // какой адрес Wi-Fi зрителю уже назван
@@ -692,6 +765,7 @@ private:
     void handle(size_t i, uint8_t type, const uint8_t *p, size_t n);
     // экраны и зрители
     Viewer *viewer(int id);
+    const Viewer *viewer(int id) const;
     Viewer *viewerOf(const Path &p) { return viewer(p.viewer); }
     Viewer *carrier(const std::string &screen);  // кто несёт экран (известный зритель)
     long indexOf(int fd) const;
@@ -700,6 +774,11 @@ private:
     bool shows(const Viewer &v) const;           // стол выведен хоть на один его экран
     bool shouldBeLive(const Viewer &v);
     Viewer *mainViewer();                        // чей экран главный (из идущих сеансов); нет — первый идущий
+    const Viewer *mainViewer() const;
+    bool onCable() const;                        // основной/активный зритель на кабеле (RouteCable)
+    bool hasWifiViewer() const;                  // хоть один показывающий зритель на Wi-Fi
+    void updateSocketLowat(Path &p);             // 512 КБ для usb-adb без аудио, иначе 64 КБ
+    void updateAllLowat();
     void onScreens(size_t i, const uint8_t *p, size_t n);
     void admit(size_t i);                        // путь известного зрителя: в сеанс или тихий
     void joinLive(size_t i);
@@ -736,7 +815,7 @@ private:
     void send(std::vector<uint8_t> msg, int path);           // служебное: по пути (номер в m_paths)
     void sendAll(const std::vector<uint8_t> &msg);           // по всем путям сеансов (Hello)
     void sendVideo(const std::vector<uint8_t> &msg, bool key, const std::vector<uint8_t> &echo,
-                   const std::vector<uint8_t> &away);
+                   const std::vector<uint8_t> &away, const UdpCachedFrame *udpFrame);
     void sendSound();                                        // звук стола (Shared::sound) — путями видео
     bool directJoined(int viewerId) const;                   // у зрителя есть прямой путь: его SSH кабеля видео не везёт
     bool videoPath(const Path &p) const;                     // по пути идёт видео (присоединён, не SSH при прямом)
@@ -763,6 +842,12 @@ private:
     int64_t m_linkCheckUs = 0;                   // когда проверять, не вынут ли кабель (linkUp)
     std::array<uint8_t, 16> m_directPass{};
     bool m_directPassValid = false;
+    // Опциональный Wi-Fi UDP-медиаканал + selective NACK (план 2B: только Wi-Fi, никогда не трогает USB/adb forward)
+    int m_udpFd = -1;
+    uint16_t m_udpPort = 0;
+    in_addr_t m_udpAddr = 0;
+    uint32_t m_udpFrameId = 0;
+    std::deque<UdpCachedFrame> m_udpCache;
     std::vector<Path> m_paths;                   // подключения: и сеансов, и тихие, и ещё не сказавшие, чьи
     std::list<Viewer> m_viewers;
     int m_nextViewer = 1;
@@ -773,11 +858,31 @@ private:
     int m_tickViewer = 0;                        // чей такт взят последним — ему Echo
     std::string m_shown;                         // последний Show (JSON): сменился — всем
     QByteArray m_screensPosted;                  // что знает интерфейс (postScreens)
+    bool m_envBitrate = false, m_envMaxQp = false;
+    int m_defaultBitrate = 60'000'000;
+    int m_defaultMaxQp = 22;
     int m_bitrate = 60'000'000;
+    int m_minQp = 0;
     int m_maxQp = 22;
+    int m_chromaQpOffset = 0;
     // общее из просьб зрителей (applyWants): HEVC — если просит хоть один; частота стола — главного
     bool m_hevc = false;
+    bool m_lowLatency = false;
+    bool m_fullRange = false;
+    int m_bitDepth = 8;
+    bool m_hevc10Failed = false;
     int m_deskFps = kDeskFps;
+    int64_t m_lastGpuBumpUs = 0;
+    void bumpGpuActivity()
+    {
+        if (!m_service->m_localDesktop)
+            return;
+        const int64_t now = nowUs();
+        if (now - m_lastGpuBumpUs < 500000)
+            return;
+        m_lastGpuBumpUs = now;
+        post([svc = m_service] { svc->bumpGpu(); });
+    }
     bool m_audioViewer = false;                  // хоть один зритель играет звук (Want audio)
     int m_statSound = 0, m_statSoundOld = 0;     // за секунду: кусков звука (и не посланных — старых), дольше всего
                                                  // ждал отправки и от отсчёта
@@ -849,9 +954,10 @@ void StreamService::Worker::run()
         fds.push_back({m_s->wakeFd, POLLIN, 0});
         fds.push_back({m_listen, POLLIN, 0});
         fds.push_back({m_directListen, POLLIN, 0});   // −1 — poll пропускает
+        fds.push_back({m_udpFd, POLLIN, 0});          // −1 — poll пропускает
         const size_t pathAt = fds.size(), pathCount = m_paths.size();
         for (const Path &p : m_paths)
-            fds.push_back({p.fd, short((p.lookup.valid() ? 0 : POLLIN) | (p.out.empty() ? 0 : POLLOUT)), 0});
+            fds.push_back({p.fd, short((p.lookup ? 0 : POLLIN) | (p.out.empty() ? 0 : POLLOUT)), 0});
         if (m_encoding)
             fds.push_back({m_enc.pollFd(), POLLIN | POLLOUT, 0});
         for (const auto &j : m_pending)
@@ -870,9 +976,11 @@ void StreamService::Worker::run()
         }
         sendSound();
         for (Path &p : m_paths)   // интерфейс нашёлся — путь читается со следующего круга
-            if (p.lookup.valid() && p.lookup.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-                p.iface = p.lookup.get();
+            if (p.lookup && p.lookup->done.load(std::memory_order_acquire)) {
+                p.iface = std::move(p.lookup->iface);
+                p.lookup.reset();
                 p.route = routeOf(p.iface);
+                updateSocketLowat(p);
             }
         // план экранов сменился (поток интерфейса): кому сеанс, кому тихо; обои заставки сменились — кто рисует её сам
         {
@@ -927,6 +1035,8 @@ void StreamService::Worker::run()
             accept();
         if (fds[2].revents & POLLIN)
             acceptDirect();
+        if (fds[3].revents & POLLIN)
+            readUdp();
         // Кабель вынут (у usb0 погасла несущая или его нет) — пути по нему закрыть сразу, 4 раза в секунду проверка
         if (nowUs() - m_linkCheckUs > 250000) {
             m_linkCheckUs = nowUs();
@@ -952,9 +1062,14 @@ void StreamService::Worker::run()
                 closePath(k);
             } else if (m_paths[k].park == 2 && nowUs() > m_paths[k].closeAt) {
                 closePath(k);   // зритель уже подключился заново (или подключится): тихий путь больше не нужен
-            } else if (!m_paths[k].joined && !m_paths[k].park && !m_paths[k].direct && !m_paths[k].lookup.valid()
+            } else if (!m_paths[k].joined && !m_paths[k].park && !m_paths[k].direct && !m_paths[k].lookup
                        && nowUs() - m_paths[k].lastIn > 2 * kSilentUs) {
                 closePath(k);   // подключился и не сказал, чей он
+            } else if (m_paths[k].joined && m_paths[k].udpActive && nowUs() - m_paths[k].udpLastRx > 4000000) {
+                m_paths[k].udpActive = false;
+                if (wantKey(m_paths[k]))
+                    post([svc = m_service] { svc->requestFrame(); });
+                qCInfo(lcStream, "Wi-Fi UDP молчит 4 с — откат видео на SSH TCP");
             }
         // Зрители: все пути сеанса оборвались, а он не вернулся с тем же билетом — сеанс его кончился; путей нет вовсе
         // kForgetUs — его экраны больше не на связи
@@ -1144,10 +1259,23 @@ void StreamService::Worker::run()
         const bool held = std::any_of(m_viewers.begin(), m_viewers.end(),
                                       [](const Viewer &v) { return v.live && (v.buttons || v.touching); });
         const bool calm = !held && now - m_wheelUs > 1000000 && now - m_keyUs > 1000000;
+        const bool cableClean = m_encoding && onCable() && !hasWifiViewer();
+        auto askCleanIdr = [&] {
+            if (cableClean)
+                m_enc.requestSharpKeyFrame(6);
+            else
+                m_enc.requestKeyFrame();
+        };
         if (m_encoding && !m_refreshed && m_burst >= kCleanAfter && calm && now - last > kBurstGapUs) {
             m_burst = m_movedFrames = 0;
             m_refreshed = m_refreshPending = true;
-            m_enc.requestKeyFrame();
+            askCleanIdr();
+            post([svc = m_service] { svc->requestFrame(); });
+        } else if (cableClean && !held && !m_refreshPending && m_movedFrames >= kCleanAfter && now - last > 150000) {
+            // По кабелю чистовой опорный кадр через 150 мс после остановки прокрутки с временным maxQp = 6
+            m_burst = m_movedFrames = 0;
+            m_refreshed = m_refreshPending = true;
+            m_enc.requestSharpKeyFrame(6);
             post([svc = m_service] { svc->requestFrame(); });
         } else if (m_encoding && !m_refreshed && now - last > 150000) {
             m_refreshed = m_refreshPending = true;
@@ -1156,7 +1284,7 @@ void StreamService::Worker::run()
                    && now - last > 500000) {
             m_movedFrames = 0;
             m_refreshPending = true;
-            m_enc.requestKeyFrame();
+            askCleanIdr();
             post([svc = m_service] { svc->requestFrame(); });
         }
         // Путь ждёт опорного в покое (wantKey: подключился или отстал, а кадры зрителю идут другим путём) — покой:
@@ -1221,6 +1349,7 @@ void StreamService::Worker::run()
         }
     }
     stopSession();
+    closeUdpSocket();
     for (const Path &p : m_paths)
         ::close(p.fd);
     m_paths.clear();
@@ -1240,13 +1369,15 @@ void StreamService::Worker::accept()
     setsockopt(c, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof lowat);
     Path p;
     p.fd = c;
-    // через какой интерфейс — у naomid, своим потоком: поток трансляции не ждёт (кадры идут); читать путь —
-    // когда ответ придёт, чей он — скажет первым сообщением (Join)
-    p.lookup = std::async(std::launch::async, [s = m_s, port = peerPort(c)] {
-        std::string iface = sshInterface(port);
+    // через какой интерфейс — у naomid, отсоединённым потоком: поток трансляции и closePath() никогда не блокируются
+    auto state = std::make_shared<LookupState>();
+    p.lookup = state;
+    const uint16_t port = peerPort(c);
+    std::thread([s = m_s, state, port] {
+        state->iface = sshInterface(port);
+        state->done.store(true, std::memory_order_release);
         s->wake();
-        return iface;
-    });
+    }).detach();
     m_paths.push_back(std::move(p));
 }
 
@@ -1421,11 +1552,210 @@ void StreamService::Worker::closeDirectListener()
     m_directViewer = 0;
 }
 
+void StreamService::Worker::closeUdpSocket()
+{
+    if (m_udpFd >= 0)
+        ::close(m_udpFd);
+    m_udpFd = -1;
+    m_udpPort = 0;
+    m_udpAddr = 0;
+    m_udpCache.clear();
+    for (Path &p : m_paths) {
+        p.udpOffered = false;
+        p.udpActive = false;
+    }
+}
+
+void StreamService::Worker::offerUdp(size_t i)
+{
+    Path &path = m_paths[i];
+    Viewer *v = viewerOf(path);
+    if (!v || !v->live || !path.joined || path.direct || path.route == stream::RouteCable)
+        return;
+    const in_addr_t addr = wifiAddress();
+    if (!addr) {
+        qCInfo(lcStream, "Wi-Fi UDP: нет адреса wlan — остаёмся на SSH TCP");
+        return;
+    }
+    if (m_udpFd >= 0 && m_udpAddr != addr)
+        closeUdpSocket();
+    if (m_udpFd < 0) {
+        m_udpFd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (m_udpFd < 0) {
+            qCWarning(lcStream, "Wi-Fi UDP: socket: %s", strerror(errno));
+            return;
+        }
+        const int one = 1;
+        setsockopt(m_udpFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        const int sndBuf = 1024 * 1024;
+        const int rcvBuf = 256 * 1024;
+        setsockopt(m_udpFd, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof sndBuf);
+        setsockopt(m_udpFd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof rcvBuf);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(stream::kUdpPort);
+        a.sin_addr.s_addr = addr;
+        if (bind(m_udpFd, reinterpret_cast<sockaddr *>(&a), sizeof a) < 0) {
+            a.sin_port = 0;
+            if (bind(m_udpFd, reinterpret_cast<sockaddr *>(&a), sizeof a) < 0) {
+                qCWarning(lcStream, "Wi-Fi UDP: bind: %s", strerror(errno));
+                closeUdpSocket();
+                return;
+            }
+        }
+        sockaddr_in bound{};
+        socklen_t len = sizeof bound;
+        if (getsockname(m_udpFd, reinterpret_cast<sockaddr *>(&bound), &len) < 0 || !bound.sin_port) {
+            closeUdpSocket();
+            return;
+        }
+        m_udpPort = ntohs(bound.sin_port);
+        m_udpAddr = addr;
+    }
+    if (getrandom(path.udpToken.data(), path.udpToken.size(), 0) != ssize_t(path.udpToken.size()))
+        return;
+    path.udpOffered = true;
+    path.udpActive = false;
+    path.udpLastRx = 0;
+    std::vector<uint8_t> body(4);
+    memcpy(body.data(), &addr, 4);   // IPv4 в сетевом порядке байт (как в Direct / Address)
+    body.push_back(uint8_t(m_udpPort));
+    body.push_back(uint8_t(m_udpPort >> 8));
+    body.insert(body.end(), path.udpToken.begin(), path.udpToken.end());
+    send(message(stream::UdpOffer, body.data(), body.size()), int(i));
+    char text[INET_ADDRSTRLEN] = {};
+    inet_ntop(AF_INET, &addr, text, sizeof text);
+    qCInfo(lcStream, "Wi-Fi UDP: предложен %s:%u для зрителя %s", text, m_udpPort, v->name.c_str());
+}
+
+void StreamService::Worker::sendUdpFragment(const sockaddr_in &peer, const std::array<uint8_t, 16> &token,
+                                            const UdpCachedFrame &f, uint16_t fragIdx, uint16_t fragCnt)
+{
+    if (m_udpFd < 0)
+        return;
+    const size_t offset = size_t(fragIdx) * stream::kUdpMaxPayload;
+    if (offset >= f.payload.size())
+        return;
+    const size_t chunkLen = std::min(stream::kUdpMaxPayload, f.payload.size() - offset);
+    uint8_t pkt[stream::kUdpVideoHeader + stream::kUdpMaxPayload];
+    pkt[0] = 'N';
+    pkt[1] = 'U';
+    memcpy(pkt + 2, token.data(), 4);
+    pkt[6] = uint8_t(f.frameId);
+    pkt[7] = uint8_t(f.frameId >> 8);
+    pkt[8] = uint8_t(f.frameId >> 16);
+    pkt[9] = uint8_t(f.frameId >> 24);
+    pkt[10] = uint8_t(fragIdx);
+    pkt[11] = uint8_t(fragIdx >> 8);
+    pkt[12] = uint8_t(fragCnt);
+    pkt[13] = uint8_t(fragCnt >> 8);
+    pkt[14] = f.flags;
+    for (int i = 0; i < 8; ++i) {
+        pkt[15 + i] = uint8_t(f.captureUs >> (8 * i));
+        pkt[23 + i] = uint8_t(f.encodedUs >> (8 * i));
+    }
+    memcpy(pkt + stream::kUdpVideoHeader, f.payload.data() + offset, chunkLen);
+    ssize_t rc;
+    do {
+        rc = ::sendto(m_udpFd, pkt, stream::kUdpVideoHeader + chunkLen, MSG_DONTWAIT,
+                      reinterpret_cast<const sockaddr *>(&peer), sizeof peer);
+    } while (rc < 0 && errno == EINTR);
+}
+
+void StreamService::Worker::sendUdpVideo(Path &p, const UdpCachedFrame &f)
+{
+    if (m_udpFd < 0 || f.payload.empty())
+        return;
+    const size_t fragCntSz = (f.payload.size() + stream::kUdpMaxPayload - 1) / stream::kUdpMaxPayload;
+    if (fragCntSz == 0 || fragCntSz > 65535)
+        return;
+    const uint16_t fragCnt = uint16_t(fragCntSz);
+    for (uint16_t idx = 0; idx < fragCnt; ++idx)
+        sendUdpFragment(p.udpPeer, p.udpToken, f, idx, fragCnt);
+}
+
+void StreamService::Worker::readUdp()
+{
+    if (m_udpFd < 0)
+        return;
+    uint8_t buf[1500];
+    for (int iter = 0; iter < 128; ++iter) {
+        sockaddr_in peer{};
+        socklen_t peerLen = sizeof peer;
+        const ssize_t n = ::recvfrom(m_udpFd, buf, sizeof buf, MSG_DONTWAIT,
+                                     reinterpret_cast<sockaddr *>(&peer), &peerLen);
+        if (n <= 0)
+            break;
+        if (n == 18 && buf[0] == 'N' && buf[1] == 'H') {
+            for (Path &p : m_paths) {
+                if (!p.joined || p.direct || !p.udpOffered)
+                    continue;
+                uint8_t diff = 0;
+                for (size_t k = 0; k < 16; ++k)
+                    diff |= buf[2 + k] ^ p.udpToken[k];
+                if (diff != 0)
+                    continue;
+                const bool newlyActive = !p.udpActive;
+                p.udpPeer = peer;
+                p.udpLastRx = nowUs();
+                p.udpActive = true;
+                if (newlyActive) {
+                    for (auto it = p.out.begin(); it != p.out.end();)
+                        it = it->video && it->sent == 0 ? p.out.erase(it) : it + 1;
+                    if (wantKey(p))
+                        post([svc = m_service] { svc->requestFrame(); });
+                    qCInfo(lcStream, "Wi-Fi UDP медиаканал активен (клиент :%u)", ntohs(peer.sin_port));
+                }
+                break;
+            }
+        } else if (n >= 12 && buf[0] == 'N' && buf[1] == 'K') {
+            Path *matched = nullptr;
+            for (Path &p : m_paths) {
+                if (p.joined && p.udpActive && p.udpPeer.sin_addr.s_addr == peer.sin_addr.s_addr
+                    && p.udpPeer.sin_port == peer.sin_port && memcmp(buf + 2, p.udpToken.data(), 4) == 0) {
+                    matched = &p;
+                    break;
+                }
+            }
+            if (!matched)
+                continue;
+            matched->udpLastRx = nowUs();
+            const uint32_t frameId = get32(buf + 6);
+            const uint16_t rawCount = uint16_t(buf[10] | (buf[11] << 8));
+            const uint16_t count = std::min<uint16_t>(rawCount, 64);
+            if (size_t(n) < 12 + size_t(count) * 2)
+                continue;
+            for (auto it = m_udpCache.rbegin(); it != m_udpCache.rend(); ++it) {
+                if (it->frameId != frameId)
+                    continue;
+                const size_t fragCntSz = (it->payload.size() + stream::kUdpMaxPayload - 1) / stream::kUdpMaxPayload;
+                if (fragCntSz == 0 || fragCntSz > 65535)
+                    break;
+                const uint16_t fragCnt = uint16_t(fragCntSz);
+                for (uint16_t k = 0; k < count; ++k) {
+                    const uint16_t idx = uint16_t(buf[12 + 2 * k] | (buf[13 + 2 * k] << 8));
+                    if (idx < fragCnt)
+                        sendUdpFragment(matched->udpPeer, matched->udpToken, *it, idx, fragCnt);
+                }
+                break;
+            }
+        }
+    }
+}
+
 // ---------- зрители и экраны (docs/SCREENS.md) ----------
 
 StreamService::Worker::Viewer *StreamService::Worker::viewer(int id)
 {
     for (Viewer &v : m_viewers)
+        if (v.id == id)
+            return &v;
+    return nullptr;
+}
+
+const StreamService::Worker::Viewer *StreamService::Worker::viewer(int id) const
+{
+    for (const Viewer &v : m_viewers)
         if (v.id == id)
             return &v;
     return nullptr;
@@ -1489,6 +1819,69 @@ StreamService::Worker::Viewer *StreamService::Worker::mainViewer()
         if (v.live)
             return &v;
     return nullptr;
+}
+
+const StreamService::Worker::Viewer *StreamService::Worker::mainViewer() const
+{
+    if (const Viewer *v = viewer(m_mainViewer); v && v->live)
+        return v;
+    if (m_mainPending)
+        return nullptr;
+    for (const Viewer &v : m_viewers)
+        if (v.live && shows(v))
+            return &v;
+    for (const Viewer &v : m_viewers)
+        if (v.live)
+            return &v;
+    return nullptr;
+}
+
+bool StreamService::Worker::onCable() const
+{
+    const Viewer *m = mainViewer();
+    if (!m)
+        for (const Viewer &v : m_viewers)
+            if (v.live) {
+                m = &v;
+                break;
+            }
+    if (!m)
+        return false;
+    const long k = indexOf(m->activeFd);
+    return k >= 0 && m_paths[size_t(k)].route == stream::RouteCable;
+}
+
+bool StreamService::Worker::hasWifiViewer() const
+{
+    for (const Viewer &v : m_viewers) {
+        if (!v.live || !v.showing)
+            continue;
+        const long k = indexOf(v.activeFd);
+        if (k >= 0 && m_paths[size_t(k)].route != stream::RouteCable)
+            return true;
+    }
+    return false;
+}
+
+void StreamService::Worker::updateSocketLowat(Path &p)
+{
+    if (p.fd < 0 || p.direct)
+        return;
+    const Viewer *v = viewer(p.viewer);
+    const bool audio = (v && v->audio) || m_audioViewer;
+    // Для кабельного usb-adb без аудио поднимаем TCP_NOTSENT_LOWAT до 512 КБ, чтобы крупные кадры 2.8K / 90 Мбит/с
+    // не дробились лишними циклами poll/send; со звуком держим 64 КБ, чтобы аудио обгоняло очередь видео.
+    const int lowat = (p.iface == "usb-adb" && !audio) ? 512 * 1024 : 64 * 1024;
+    if (lowat == p.lowat)
+        return;
+    p.lowat = lowat;
+    setsockopt(p.fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof lowat);
+}
+
+void StreamService::Worker::updateAllLowat()
+{
+    for (Path &p : m_paths)
+        updateSocketLowat(p);
 }
 
 // Screens: кто этот зритель и какие экраны несёт. Второе слово пути (за Join) — по нему путь идёт в сеанс или
@@ -1632,6 +2025,13 @@ void StreamService::Worker::startViewer(Viewer &v)
     v.live = true;
     v.seen.clear();
     v.hevc = v.audio = v.lock = false;   // что просил в прошлом сеансе — не в этот: скажет снова (Want, Mode, DeskSize)
+    v.lowLatency = m_service->m_localDesktop != nullptr;
+    v.fullRange = false;
+    v.bitDepth = 8;
+    v.bitrate = 0;
+    v.minQp = -1;
+    v.maxQp = 0;
+    v.streamWidth = 0;
     v.wanted = false;
     v.deskFps = v.encodeFps = kDeskFps;
     v.mode = Phone;
@@ -1645,6 +2045,13 @@ void StreamService::Worker::startViewer(Viewer &v)
         return;
     m_session = true;
     m_hevc = false;
+    m_lowLatency = m_service->m_localDesktop != nullptr;
+    m_bitrate = m_defaultBitrate;
+    m_minQp = 0;
+    m_maxQp = m_defaultMaxQp;
+    m_chromaQpOffset = 0;
+    m_fullRange = false;
+    m_bitDepth = 8;
     m_deskFps = m_encodeFps = kDeskFps;
     m_lockViewer = m_audioViewer = false;
     m_tickViewer = 0;
@@ -1820,21 +2227,30 @@ void StreamService::Worker::refresh()
 
 void StreamService::Worker::applyWants()
 {
-    bool hevc = false, audio = false, lock = false;
+    const bool tablet = DeviceProfile::current().tablet;
+    bool hevc = false, audio = false, lock = false, lowLatency = false;
     int enc = 0;
+    int liveViewers = 0;
+    bool allFullRange = true;
+    bool allBit10 = true;
     for (const Viewer &v : m_viewers) {
         if (!v.live)
             continue;
+        ++liveViewers;
         hevc |= v.hevc;
         audio |= v.audio;
         lock |= v.lock;
+        lowLatency |= v.lowLatency;
         enc = std::max(enc, v.encodeFps);
+        allFullRange &= v.fullRange;
+        allBit10 &= (v.bitDepth == 10);
     }
     if (audio != m_audioViewer) {
         m_audioViewer = audio;
         qCInfo(lcStream, "звук стола зрители %s", audio ? "играют" : "не играют");
         post([svc = m_service, audio] { svc->onAudioViewer(audio); });
     }
+    updateAllLowat();
     if (lock != m_lockViewer) {
         m_lockViewer = lock;
         // первый зритель с заставкой — стол начинает без панели и окон (он покажет сам, Reveal); пришёл к идущему
@@ -1844,10 +2260,111 @@ void StreamService::Worker::applyWants()
             qCInfo(lcStream, "зритель с экраном без дока: сеанс — без панели и окон, покажет сам");
         post([svc = m_service, lock, fresh] { svc->onLockViewer(lock, fresh); });
     }
-    // частота стола — главного; он ещё не сказал своей (Want — следом за Join) — прежняя: кодер дважды не перезапускать
     const Viewer *m = mainViewer();
+    bool restart = false;
+    bool announceHello = false;
+    if (lowLatency != m_lowLatency) {
+        m_lowLatency = lowLatency;
+        restart = m_enc.queues().inputs != 0;
+    }
+    int targetW = 0;
+    if (m_service->m_localDesktop && m && m->wanted) {
+        const QSize screen = m_service->m_gl[Phone]->source;
+        if (screen.width() > 0 && screen.height() > 0) {
+            const QSize image = screen.transposed();
+            targetW = std::clamp(m->streamWidth ? m->streamWidth : envInt("NAOMI_STREAM_WIDTH", 1440),
+                                 360, image.width()) / 2 * 2;
+            const int targetH = qRound(double(image.height()) * targetW / image.width() / 2) * 2;
+            int w = targetW, h = targetH;
+            std::unique_lock lock(m_s->m);
+            if (m_s->sceneRotation % 180 == 0)
+                std::swap(w, h);
+            if (m_s->width[Phone] != w || m_s->height[Phone] != h) {
+                m_s->width[Phone] = w;
+                m_s->height[Phone] = h;
+                lock.unlock();
+                restart = true;
+                announceHello = true;
+            }
+        }
+    }
+    if (targetW <= 0) {
+        std::lock_guard lock(m_s->m);
+        targetW = std::max(m_s->width[m_s->source], m_s->height[m_s->source]);
+    }
+
+    const bool cable = onCable();
+    int bitrate = m_defaultBitrate;
+    if (m && m->bitrate > 0)
+        bitrate = m->bitrate;
+    else if (tablet && cable && !m_envBitrate)
+        bitrate = targetW >= 2160 ? 90'000'000 : 70'000'000;
+
+    int maxQp = m_defaultMaxQp;
+    if (m && m->maxQp > 0)
+        maxQp = m->maxQp;
+    else if (tablet && cable && !m_envMaxQp)
+        maxQp = 16;
+
+    int minQp = 0;
+    if (m && m->minQp >= 0)
+        minQp = m->minQp;
+    else if (tablet && cable)
+        minQp = 5;
+    if (minQp > 0 && maxQp > 0 && minQp > maxQp)
+        minQp = maxQp;
+
+    const int chromaQpOffset = (tablet && cable) ? -6 : 0;
+    const bool fullRange = liveViewers > 0 && allFullRange;
+    const int bitDepth = (hevc && tablet && liveViewers > 0 && allBit10
+                          && !m_hevc10Failed && VenusEncoder::supportsHevc10()) ? 10 : 8;
+
+    if (fullRange != m_fullRange) {
+        m_fullRange = fullRange;
+        announceHello = true;
+        if (m_enc.queues().inputs)
+            restart = true;
+    }
+    if (bitDepth != m_bitDepth) {
+        m_bitDepth = bitDepth;
+        announceHello = true;
+        if (m_enc.queues().inputs)
+            restart = true;
+    }
+    if (minQp != m_minQp || maxQp != m_maxQp || chromaQpOffset != m_chromaQpOffset) {
+        m_minQp = minQp;
+        m_maxQp = maxQp;
+        m_chromaQpOffset = chromaQpOffset;
+        if (m_enc.queues().inputs)
+            restart = true;
+    }
+    const bool bitrateChanged = bitrate != m_bitrate;
+    if (bitrateChanged) {
+        m_bitrate = bitrate;
+        if (m_enc.queues().inputs && !m_encoding)
+            restart = true;
+    }
+
+    // частота стола — главного; он ещё не сказал своей (Want — следом за Join) — прежняя: кодер дважды не перезапускать
     const int fps = m && m->wanted ? m->deskFps : m_deskFps;
+    const bool willChange = hevc != m_hevc || fps != m_deskFps || std::max(enc, fps) != m_encodeFps;
     want(hevc, fps, std::max(enc, fps));
+    if (restart && !willChange) {
+        if (m_enc.queues().inputs) {
+            stopEncoding();
+            hello();
+            post([svc = m_service] { svc->requestFrame(); });
+        } else if (m_session) {
+            hello();
+        }
+    } else if (!restart && !willChange) {
+        if (announceHello && m_session)
+            hello();
+        if (bitrateChanged && m_encoding) {
+            m_enc.setBitrate(m_bitrate);
+            m_encSettings.bitrate = m_bitrate;
+        }
+    }
 }
 
 // Что идёт: рабочий стол, если его просит хоть один зритель; иначе экран телефона
@@ -2017,6 +2534,8 @@ void StreamService::Worker::park(size_t i)
     Path &p = m_paths[i];
     p.park = 1;
     p.joined = false;
+    p.udpOffered = false;
+    p.udpActive = false;
     p.closeAt = 0;
     for (auto it = p.out.begin(); it != p.out.end();)   // кадры и звук, ещё не начатые, — прочь
         it = (it->video || it->audio) && it->sent == 0 ? p.out.erase(it) : it + 1;
@@ -2114,10 +2633,16 @@ void StreamService::Worker::hello(int path)
         h = m_s->height[source];
     }
     const bool native = m_service->m_localDesktop;
-    QJsonObject json{{"width", w}, {"height", h}, {"fps", native ? std::min(m_deskFps, 60) : source == Desktop ? m_deskFps : 90},
+    const bool tablet = DeviceProfile::current().tablet;
+    const bool hevc10 = tablet && !m_hevc10Failed && VenusEncoder::supportsHevc10();
+    QJsonObject json{{"width", w}, {"height", h}, {"fps", native ? std::clamp(m_deskFps, 30, 120) : source == Desktop ? m_deskFps : 90},
                      {"codec", m_hevc ? "hvc1" : "avc1.42E033"},
                      {"bitrate", m_bitrate}, {"name", "NaomiPhone"},
                      {"mode", native || source == Desktop ? "desktop" : "phone"},
+                     {"fullRange", m_fullRange},
+                     {"bitDepth", m_bitDepth},
+                     {"maxWidth", tablet ? 2880 : 1920},
+                     {"hevc10", hevc10},
                      {"gen", int(path < 0 ? ++m_helloGen : m_helloGen)}};
     const QByteArray bytes = QJsonDocument(json).toJson(QJsonDocument::Compact);
     const std::vector<uint8_t> msg = message(stream::Hello, bytes.constData(), size_t(bytes.size()));
@@ -2150,6 +2675,8 @@ void StreamService::Worker::stopEncoding()
 {
     m_enc.close();
     m_encoding = false;
+    m_refreshPending = false;
+    m_encSettings.hevc10Bit = false;
     {
         std::lock_guard lock(m_s->m);
         m_s->running = false;
@@ -2170,6 +2697,11 @@ void StreamService::Worker::stopEncoding()
                 ::close(fd);
     m_pending.clear();
     m_inEncoder.clear();
+    m_udpCache.clear();
+    {
+        std::lock_guard lock(m_s->m);
+        m_s->nextCaptureUs = 0;
+    }
     // кадры прошлого потока, ещё не ушедшие, — выбросить: новый поток начнётся с опорного кадра
     for (Path &p : m_paths)
         for (auto it = p.out.begin(); it != p.out.end();)
@@ -2270,6 +2802,15 @@ int StreamService::Worker::operatingRate(int width, int height, bool desk) const
 // с опорного. Не вышло трижды за 10 с — сеансы закрыть: зрители подключатся заново сами
 void StreamService::Worker::retryEncoder(const char *why)
 {
+    if (m_enc.is10Bit() || m_encSettings.hevc10Bit) {
+        qCWarning(lcStream, "кодер в 10-bit QP10 %s — откат на 8-bit NV12 Main", why);
+        m_hevc10Failed = true;
+        m_bitDepth = 8;
+        stopEncoding();
+        hello();
+        post([svc = m_service] { svc->requestFrame(); });
+        return;
+    }
     const int64_t t = nowUs();
     if (t - m_encRestartUs > 10000000)
         m_encRestarts = 0;
@@ -2294,7 +2835,7 @@ void StreamService::Worker::applyOperatingRate()
 {
     if (!m_encoding)
         return;
-    const int rate = m_service->m_localDesktop ? m_encSettings.fps : operatingRate(m_encWidth, m_encHeight, m_encDesk);
+    const int rate = operatingRate(m_encWidth, m_encHeight, m_encDesk);
     if (rate == m_encRate)
         return;
     if (m_enc.setOperatingRate(rate))
@@ -2320,27 +2861,52 @@ void StreamService::Worker::prepareEncoder()
     // делает «скорость работы», а названное зрителем — её нижняя граница (operatingRate). На время сжатия и размер
     // кадра названная частота не влияет (замер 20 ноября 2026). NAOMI_STREAM_FPS — своя
     const bool native = m_service->m_localDesktop;
-    st.fps = native ? std::min(m_deskFps, 60) : desk ? m_deskFps : 90;
+    st.fps = native ? std::clamp(m_deskFps, 30, 120) : desk ? m_deskFps : 90;
     if (const int fps = envInt("NAOMI_STREAM_FPS", 0))   // разведка: своя названная частота
         st.fps = fps;
-    st.operatingRate = native ? st.fps : operatingRate(st.width, st.height, desk);
+    st.operatingRate = operatingRate(st.width, st.height, native || desk);
     st.hevc = m_hevc;
+    st.lowLatency = envInt("NAOMI_STREAM_LOW_LATENCY", m_lowLatency ? 1 : 0) != 0;
     // Цель битрейта — та же при любой названной частоте: размер кадра у этого кодера идёт за целью, а не за целью на
     // кадр (замер 20 ноября 2026, окно тащат 40 с: 75 к/с и 60 Мбит/с — кадр 26 КБ, как при названных 120; цель
     // 37,5 — 17–18 КБ: кодер сжимал сильнее). Больше цель — крупнее кадр и дольше путь по кабелю (15 ноября 2026)
     st.bitrate = m_bitrate;
+    st.minQp = m_minQp;
     st.maxQp = m_maxQp;
+    st.chromaQpOffset = m_chromaQpOffset;
+    st.fullRange = m_fullRange;
+    st.hevc10Bit = m_hevc && m_bitDepth == 10 && !m_hevc10Failed;
     st.extra = m_extra;
-    if (!m_enc.open(st) || !m_enc.prepareQueues(kInputs, kOutputs)) {
+    bool opened = m_enc.open(st) && m_enc.prepareQueues(kInputs, kOutputs);
+    if (!opened && st.hevc10Bit) {
+        qCWarning(lcStream, "кодер: очередь 10-bit QP10 не подготовлена — откат на 8-bit NV12 Main");
+        st.hevc10Bit = false;
+        m_hevc10Failed = true;
+        opened = m_enc.open(st) && m_enc.prepareQueues(kInputs, kOutputs);
+    }
+    if (!opened) {
         retryEncoder("не подготовил очередь");
         return;
     }
+    const int actualBitDepth = m_enc.is10Bit() ? 10 : 8;
+    if (actualBitDepth != m_bitDepth) {
+        qCWarning(lcStream, "кодер: 10-bit HEVC Main 10 недоступен — откат на 8-bit NV12 Main");
+        m_bitDepth = actualBitDepth;
+        m_hevc10Failed = true;
+        hello();
+    }
+    st.hevc10Bit = m_enc.is10Bit();
     m_encSettings = st;
-    m_encDesk = desk;
+    m_encDesk = native || desk;
     {
         std::lock_guard lock(m_s->m);
         m_s->queues = m_enc.queues();
-        m_s->captureIntervalUs = native ? 1000000 / std::max(1, st.fps) : 0;
+        m_s->fullRange = st.fullRange;
+        m_s->lowLatency = st.lowLatency;
+        // На 120 к/с снимаем каждый отрисованный кадр без задержки; ниже 120 — точный период кадра
+        // с накопителем дедлайна (nextCaptureUs), чтобы 60 к/с работали ровно 60 к/с на 90/120/144 Гц панелях.
+        m_s->captureIntervalUs = (!native || st.fps >= 120) ? 0 : (1000000 / std::max(1, st.fps));
+        m_s->nextCaptureUs = 0;
     }
     post([svc = m_service] { svc->requestFrame(); });
 }
@@ -2371,8 +2937,10 @@ void StreamService::Worker::startEncoder()
         m_s->running = true;
     }
     m_encHevc = st.hevc;
-    qCInfo(lcStream, "кодер запущен: %s %dx%d, %d к/с, скорость работы %d, цель %.1f Мбит/с", st.hevc ? "HEVC" : "H.264",
-            st.width, st.height, st.fps, st.operatingRate, st.bitrate / 1e6);
+    qCInfo(lcStream, "кодер запущен: %s%s %dx%d, %d к/с, скорость работы %d%s, %s, цель %.1f Мбит/с, QP %d..%d (хрома %d)",
+            st.hevc ? "HEVC" : "H.264", m_enc.is10Bit() ? " 10-bit" : "",
+            st.width, st.height, st.fps, st.operatingRate, st.lowLatency ? ", малая задержка" : "",
+            st.fullRange ? "Full" : "Limited", st.bitrate / 1e6, st.minQp, st.maxQp, st.chromaQpOffset);
     post([svc = m_service] { svc->requestFrame(); });
 }
 
@@ -2385,6 +2953,8 @@ void StreamService::Worker::stopSession()
         m_encoding = false;
     }
     m_enc.close();
+    m_refreshPending = false;
+    m_encSettings = {};
     {
         std::lock_guard lock(m_s->m);
         m_s->want = false;
@@ -2405,7 +2975,12 @@ void StreamService::Worker::stopSession()
                 ::close(fd);
     m_pending.clear();
     m_inEncoder.clear();
+    {
+        std::lock_guard lock(m_s->m);
+        m_s->nextCaptureUs = 0;
+    }
     closeDirectListener();
+    closeUdpSocket();
     if (!m_session)
         return;
     m_session = false;
@@ -2427,6 +3002,8 @@ void StreamService::Worker::onPacket(VenusEncoder::Packet &pkt)
         m_statVpu.push_back((encoded - it->second) / 1000.0);
         m_inEncoder.erase(it);
     }
+    while (m_inEncoder.size() > 64 || (!m_inEncoder.empty() && encoded - m_inEncoder.begin()->second > 2000000))
+        m_inEncoder.erase(m_inEncoder.begin());
     // H.264: срез 1, опорный 5, SPS 7, PPS 8; HEVC: срезы 0…31, опорные (IRAP) 16…23, VPS 32, SPS 33, PPS 34
     const bool hevc = m_encHevc;
     bool slice = false, idr = false, sps = false;
@@ -2445,6 +3022,8 @@ void StreamService::Worker::onPacket(VenusEncoder::Packet &pkt)
         m_config = config;
     if (!slice)
         return;   // только параметры — уйдут с опорным кадром
+    if (idr)
+        m_enc.restoreMaxQp();
     if (idr && !sps)
         pkt.data.insert(pkt.data.begin(), m_config.begin(), m_config.end());
     std::vector<uint8_t> head;
@@ -2453,6 +3032,7 @@ void StreamService::Worker::onPacket(VenusEncoder::Packet &pkt)
     head.push_back(idr ? 1 : 0);
     ++m_statFrames;
     m_statBytes += pkt.data.size();
+    bumpGpuActivity();
     const std::vector<uint8_t> msg = message(stream::Video, pkt.data.data(), pkt.data.size(), head);
     // метка экрана без дока — перед кадром, в той же посылке (зрителям с заставкой); кадр с меткой кодер не выдал —
     // она у следующего
@@ -2476,7 +3056,25 @@ void StreamService::Worker::onPacket(VenusEncoder::Packet &pkt)
         echoMsg = message(stream::Echo, echo.data(), echo.size());
         m_tickOf.erase(m_tickOf.begin(), std::next(it));   // и старше (кадры, что кодер не выдал)
     }
-    sendVideo(msg, idr, echoMsg, awayMsg);
+    const UdpCachedFrame *udpFrame = nullptr;
+    const bool anyUdp = m_udpFd >= 0 && std::any_of(m_paths.begin(), m_paths.end(), [](const Path &p) {
+        return p.joined && p.udpActive;
+    });
+    if (anyUdp) {
+        UdpCachedFrame f;
+        f.frameId = ++m_udpFrameId;
+        f.captureUs = uint64_t(pkt.timestampUs);
+        f.encodedUs = uint64_t(encoded);
+        f.flags = (idr ? stream::kUdpFlagKey : 0) | (hevc ? stream::kUdpFlagHevc : 0)
+                  | (m_enc.is10Bit() ? stream::kUdpFlag10Bit : 0);
+        f.sentAt = encoded;
+        f.payload = std::move(pkt.data);
+        m_udpCache.push_back(std::move(f));
+        while (m_udpCache.size() > 64 || (m_udpCache.size() > 4 && encoded - m_udpCache.front().sentAt > 500000))
+            m_udpCache.pop_front();
+        udpFrame = &m_udpCache.back();
+    }
+    sendVideo(msg, idr, echoMsg, awayMsg, udpFrame);
 }
 
 void StreamService::Worker::send(std::vector<uint8_t> msg, int path)
@@ -2499,10 +3097,10 @@ void StreamService::Worker::sendAll(const std::vector<uint8_t> &msg)
 // заставкой без дока. Путь не успевает (больше kMaxQueued кадров в очереди) — его неначатые кадры выбрасываются,
 // дальше по нему — с опорного (wantKey: сразу, если главный зритель остался без кадров, иначе в покое).
 void StreamService::Worker::sendVideo(const std::vector<uint8_t> &msg, bool key, const std::vector<uint8_t> &echo,
-                                      const std::vector<uint8_t> &away)
+                                      const std::vector<uint8_t> &away, const UdpCachedFrame *udpFrame)
 {
     // есть прямой путь — кадры по нему, а не по SSH того же кабеля (там им тесно — весь смысл прямого); по путям
-    // Wi-Fi — копии, как всегда: выдернули кабель — картинка уже идёт по Wi-Fi, без шва (docs/PI.md)
+    // Wi-Fi — копии (по UDP + selective NACK если активен, иначе по SSH TCP)
     for (size_t k = 0; k < m_paths.size(); ++k) {
         Path &p = m_paths[k];
         const Viewer *v = viewerOf(p);
@@ -2511,18 +3109,33 @@ void StreamService::Worker::sendVideo(const std::vector<uint8_t> &msg, bool key,
         p.needKey = false;
         p.waitKey = 0;
         p.waitMax = kWaitKeyMaxUs;
+        const bool withEcho = v->id == m_tickViewer && !echo.empty(), withAway = v->lock && !away.empty();
+        if (p.udpActive && udpFrame && m_udpFd >= 0) {
+            if (withEcho)
+                send(echo, int(k));
+            if (withAway)
+                send(away, int(k));
+            sendUdpVideo(p, *udpFrame);
+            continue;
+        }
         int queued = 0;
         for (const Out &o : p.out)
             queued += o.video;
-        if (queued >= kMaxQueued) {
+        // 6 кадров запаса на кабеле/lowLatency исключают шторм IDR при всплесках USB adb forward.
+        const int maxQueued = (m_lowLatency || p.route == stream::RouteCable) ? 6 : kMaxQueued;
+        if (queued >= maxQueued) {
             for (auto it = p.out.begin(); it != p.out.end();)
                 it = it->video && it->sent == 0 ? p.out.erase(it) : it + 1;
-            const bool now = wantKey(p, true);
-            qCInfo(lcStream, "путь %s не успевает — кадры сброшены, по нему — с опорного%s",
-                   p.direct ? "напрямую" : routeName(p.route), now ? "" : " (в покое: кадры идут другим путём или другим зрителям)");
-            continue;
+            if (!key) {
+                const bool now = wantKey(p, true);
+                qCInfo(lcStream, "путь %s не успевает — кадры сброшены, по нему — с опорного%s",
+                       p.direct ? "напрямую" : routeName(p.route), now ? "" : " (в покое: кадры идут другим путём или другим зрителям)");
+                continue;
+            }
+            // Входящий кадр уже опорный (IDR) — после очистки очереди ставим его сразу, без лишнего wantKey()!
+            qCInfo(lcStream, "путь %s не успевает — очередь очищена перед новым опорным кадром",
+                   p.direct ? "напрямую" : routeName(p.route));
         }
-        const bool withEcho = v->id == m_tickViewer && !echo.empty(), withAway = v->lock && !away.empty();
         if (!withEcho && !withAway) {
             p.out.push_back({msg, 0, true});
         } else {
@@ -2645,7 +3258,10 @@ void StreamService::Worker::flush(Path &p)
 {
     while (!p.out.empty()) {
         Out &o = p.out.front();
-        const ssize_t n = ::send(p.fd, o.data.data() + o.sent, o.data.size() - o.sent, MSG_NOSIGNAL);
+        ssize_t n;
+        do {
+            n = ::send(p.fd, o.data.data() + o.sent, o.data.size() - o.sent, MSG_NOSIGNAL);
+        } while (n < 0 && errno == EINTR);
         if (n < 0)
             return;   // EAGAIN — дошлётся по POLLOUT; ошибка — путь закроется по POLLERR / POLLHUP
         o.sent += size_t(n);
@@ -2782,6 +3398,9 @@ void StreamService::Worker::handle(size_t i, uint8_t type, const uint8_t *p, siz
     case stream::DirectAsk:
         offerDirect(i);
         break;
+    case stream::UdpAsk:
+        offerUdp(i);
+        break;
     case stream::Input:   // ввод — по всем путям, с номером: выполнить один раз (какой копией — неважно)
         if (n >= 5) {
             const uint32_t seq = get32(p);
@@ -2805,6 +3424,7 @@ void StreamService::Worker::handle(size_t i, uint8_t type, const uint8_t *p, siz
         break;
     case stream::Touch:
         m_s->lastInputUs = nowUs();
+        bumpGpuActivity();
         if (n >= 10) {
             const int phase = p[0], id = p[1];
             v.touching = phase < 2;
@@ -2814,6 +3434,7 @@ void StreamService::Worker::handle(size_t i, uint8_t type, const uint8_t *p, siz
         break;
     case stream::Scroll:
         m_s->lastInputUs = m_wheelUs = nowUs();
+        bumpGpuActivity();
         if (n >= 17) {
             const double x = getF(p), y = getF(p + 4), dx = getF(p + 8), dy = getF(p + 12);
             const int phase = p[16];
@@ -2822,6 +3443,7 @@ void StreamService::Worker::handle(size_t i, uint8_t type, const uint8_t *p, siz
         break;
     case stream::Key:
         m_s->lastInputUs = m_keyUs = nowUs();
+        bumpGpuActivity();
         if (n >= 9) {
             const bool down = p[0];
             const int key = int(get32(p + 1)), mods = int(get32(p + 5));
@@ -2926,17 +3548,40 @@ void StreamService::Worker::handle(size_t i, uint8_t type, const uint8_t *p, siz
         break;
     case stream::Want: {
         const QJsonObject w = QJsonDocument::fromJson(QByteArray(reinterpret_cast<const char *>(p), qsizetype(n))).object();
+        const bool tablet = DeviceProfile::current().tablet;
         v.deskFps = std::clamp(w.value(QStringLiteral("fps")).toInt(kDeskFps), 30, 120);
-        v.encodeFps = std::clamp(w.value(QStringLiteral("encodeFps")).toInt(v.deskFps), v.deskFps, 240);
+        v.encodeFps = std::clamp(w.value(QStringLiteral("encodeFps")).toInt(v.deskFps), v.deskFps, tablet ? 480 : 240);
         v.hevc = w.value(QStringLiteral("codec")).toString() == QStringLiteral("hevc");
         v.lock = !m_service->m_localDesktop && w.value(QStringLiteral("lock")).toBool();
         v.audio = w.value(QStringLiteral("audio")).toBool();
+        v.lowLatency = w.value(QStringLiteral("lowLatency")).toBool(m_service->m_localDesktop != nullptr);
+        const int maxW = tablet ? 2880 : 1920;
+        const int reqW = w.value(QStringLiteral("width")).toInt(0);
+        v.streamWidth = reqW > 0 ? std::clamp(reqW, 720, maxW) / 2 * 2 : 0;
+        if (w.contains(QStringLiteral("bitrate")) && w.value(QStringLiteral("bitrate")).isDouble()) {
+            const double reqBr = w.value(QStringLiteral("bitrate")).toDouble(0);
+            const int maxBr = tablet ? 140'000'000 : 80'000'000;
+            v.bitrate = reqBr > 0 ? int(std::clamp(reqBr, 4'000'000.0, double(maxBr))) : 0;
+        } else {
+            v.bitrate = 0;
+        }
+        if (w.contains(QStringLiteral("minQp")) && w.value(QStringLiteral("minQp")).isDouble())
+            v.minQp = std::clamp(w.value(QStringLiteral("minQp")).toInt(0), 0, 40);
+        else
+            v.minQp = -1;
+        if (w.contains(QStringLiteral("maxQp")) && w.value(QStringLiteral("maxQp")).isDouble())
+            v.maxQp = std::clamp(w.value(QStringLiteral("maxQp")).toInt(0), 6, 51);
+        else
+            v.maxQp = 0;
+        v.fullRange = w.value(QStringLiteral("fullRange")).toBool(false);
+        v.bitDepth = w.value(QStringLiteral("bitDepth")).toInt(8) == 10 ? 10 : 8;
         v.wanted = true;
         applyWants();
         break;
     }
     case stream::Pointer:   // приставка шлёт, только когда мышь сдвинулась или кнопка сменилась
         m_s->lastInputUs = nowUs();
+        bumpGpuActivity();
         if (n >= 9) {
             // кнопку держит другой зритель (тащит окно) — его движение этот не сбивает
             if (std::any_of(m_viewers.begin(), m_viewers.end(),
@@ -3281,6 +3926,18 @@ void StreamService::injectKey(bool down, int qtKey, int modifiers, const QString
         m_input->key(down, qtKey, modifiers, text);
 }
 
+void StreamService::injectPointer(int buttons, double x, double y)
+{
+    if (m_input)
+        m_input->pointer(buttons, x, y);
+}
+
+void StreamService::injectScroll(double x, double y, double dx, double dy)
+{
+    if (m_input)
+        m_input->scroll(x, y, dx, dy, 1);
+}
+
 void StreamService::onAudioViewer(bool on)
 {
     if (on == m_audio)
@@ -3358,7 +4015,7 @@ void StreamService::attach(QQuickWindow *window, StreamScreen *localDesktop, int
         const QSize image = localDesktop ? screen.transposed() : screen;
         int &w = m_shared->width[Phone], &h = m_shared->height[Phone];
         if (localDesktop)
-            w = std::clamp(envInt("NAOMI_STREAM_WIDTH", 1280), 360, image.width()) / 2 * 2;
+            w = std::clamp(envInt("NAOMI_STREAM_WIDTH", 1440), 360, image.width()) / 2 * 2;
         h = qRound(double(image.height()) * w / image.width() / 2) * 2;
         if (localDesktop && sceneRotation % 180 == 0)
             std::swap(w, h);
@@ -3909,6 +4566,9 @@ void StreamService::onRoute(int route)
 void StreamService::onViewer(bool connected, const QString &name)
 {
     m_connected = connected;
+    holdDisplayHz(connected);
+    if (connected && m_localDesktop)
+        bumpGpu();
     if (!connected) {
         m_moving = false;
         m_wifiIdle.stop();
@@ -4029,6 +4689,22 @@ void StreamService::holdGpu(bool on)
                                                     QStringLiteral("org.naomi.Phone.Gpu"), QStringLiteral("HoldFast"));
     m << on;
     QDBusConnection::systemBus().asyncCall(m);
+}
+
+void StreamService::bumpGpu()
+{
+    if (!m_connected)
+        return;
+    holdGpu(true);
+    m_gpuIdle.start();
+}
+
+void StreamService::holdDisplayHz(bool on)
+{
+    if (!m_localDesktop)
+        return;
+    if (auto fn = reinterpret_cast<NaomiSetIdleHoldFn>(QGuiApplication::platformFunction(kNaomiSetIdleHold)))
+        fn(on);
 }
 
 void StreamService::requestFrame()

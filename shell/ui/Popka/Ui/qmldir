@@ -1,0 +1,9 @@
+module Popka.Ui
+singleton ThemePriliv 1.0 ThemePriliv.qml
+PrilivSurface 1.0 PrilivSurface.qml
+ControlTile 1.0 ControlTile.qml
+LevelSlider 1.0 LevelSlider.qml
+StatusItem 1.0 StatusItem.qml
+AppIconTile 1.0 AppIconTile.qml
+NotificationRow 1.0 NotificationRow.qml
+EdgeBackIndicator 1.0 EdgeBackIndicator.qml

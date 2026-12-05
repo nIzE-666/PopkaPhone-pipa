@@ -22,6 +22,7 @@ Item {
     property bool tool: false
     property bool closeOnly: tool
     property bool chromeless: false
+    property bool tabletHosted: false
     property Item area                       // где окна живут (стол без панели): развернуть — во всю
     property size minimumSize: Qt.size(520, 340)
     default property alias content: body.data
@@ -134,11 +135,11 @@ Item {
             anchors.rightMargin: 6
             y: (win.barH - DeskStyle.windowButton) / 2
             spacing: 2
-            WinButton { visible: DeskStyle.tablet && !win.closeOnly; glyph: "pin"; active: win.pinned; onClicked: { win.pinned = !win.pinned; win.activate() } }
-            WinButton { visible: DeskStyle.tablet && !win.closeOnly; glyph: "split-left"; onClicked: win.snapHalf(false) }
-            WinButton { visible: DeskStyle.tablet && !win.closeOnly; glyph: "split-right"; onClicked: win.snapHalf(true) }
-            WinButton { visible: !win.closeOnly; glyph: "minimize"; onClicked: win.minimized = true }
-            WinButton { visible: !win.closeOnly; glyph: win.maximized ? "restore" : "maximize"; onClicked: win.toggleMaximize() }
+            WinButton { visible: DeskStyle.tablet && !win.closeOnly && !win.tabletHosted; glyph: "pin"; active: win.pinned; onClicked: { win.pinned = !win.pinned; win.activate() } }
+            WinButton { visible: DeskStyle.tablet && !win.closeOnly && !win.tabletHosted; glyph: "split-left"; onClicked: win.snapHalf(false) }
+            WinButton { visible: DeskStyle.tablet && !win.closeOnly && !win.tabletHosted; glyph: "split-right"; onClicked: win.snapHalf(true) }
+            WinButton { visible: !win.closeOnly && !win.tabletHosted; glyph: "minimize"; onClicked: win.minimized = true }
+            WinButton { visible: !win.closeOnly && !win.tabletHosted; glyph: win.maximized ? "restore" : "maximize"; onClicked: win.toggleMaximize() }
             WinButton { glyph: "close"; danger: true; onClicked: win.close() }
         }
         Rectangle {

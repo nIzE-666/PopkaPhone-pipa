@@ -25,11 +25,24 @@ constexpr uint32_t kCidOperatingRate = 0x00992035;
 // своя настройка Qualcomm (V4L2_CID_MPEG_MSM_VIDC_BASE + 0x38): режим малой задержки, 0 / 1. Имён настройки драйвер
 // не называет — найдена перебором: из 19 настроек с двумя-тремя значениями время сжатия меняет только она
 constexpr uint32_t kCidLowLatency = 0x00992038;
+// явные VUI-теги цвета msm_vidc (BASE + 0x3c..0x3f): без них драйвер по умолчанию держит BT.601 / SMPTE 170M
+constexpr uint32_t kCidColorSpace = 0x0099203c;
+constexpr uint32_t kCidFullRange = 0x0099203d;
+constexpr uint32_t kCidTransferChars = 0x0099203e;
+constexpr uint32_t kCidMatrixCoeffs = 0x0099203f;
 // своя настройка Qualcomm (V4L2_CID_MPEG_VIDC_VENC_BITRATE_SAVINGS, BASE + 131): «экономия битов» — кодер сам решает,
 // где перемену «не видно», и такие блоки не пишет: копирует из прошлого кадра. По умолчанию включена (3: и 8, и 10
 // бит). На столе это текст движущегося окна — буквы двоятся и крошатся, вокруг цветные точки (docs/STREAM.md,
 // «Экономия битов»); 0 — выключена
 constexpr uint32_t kCidBitrateSavings = 0x00992083;
+// стандартные V4L2-контролы QP, профиля HEVC и цветности (явные номера для независимости от версии заголовков)
+constexpr uint32_t kCidChromaQpOffset = 0x00990a80;   // V4L2_CID_MPEG_VIDEO_H264_CHROMA_QP_INDEX_OFFSET
+constexpr uint32_t kCidHevcMinQp = 0x00990b58;        // V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP (I | P<<8 | B<<16)
+constexpr uint32_t kCidHevcMaxQp = 0x00990b59;        // V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP (I | P<<8 | B<<16)
+constexpr uint32_t kCidHevcProfile = 0x00990b67;      // V4L2_CID_MPEG_VIDEO_HEVC_PROFILE
+constexpr int32_t kHevcProfileMain10 = 2;             // V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10
+// линейный 10-битный вход P010 Kona Venus (V4L2_PIX_FMT_SDE_Y_CBCR_H2V2_P010_VENUS)
+constexpr uint32_t kPixFmtP010Venus = v4l2_fourcc('Q', 'P', '1', '0');
 
 int xioctl(int fd, unsigned long req, void *arg)
 {
@@ -41,6 +54,8 @@ int xioctl(int fd, unsigned long req, void *arg)
 }
 
 int alignUp(int v, int a) { return (v + a - 1) / a * a; }
+size_t alignUpSize(size_t v, size_t a) { return (v + a - 1) / a * a; }
+int32_t packQp(int q) { return q | (q << 8) | (q << 16); }
 
 void setPlane(v4l2_plane &plane, int fd, size_t size, size_t used)
 {
@@ -94,6 +109,55 @@ void cpuRead(int fd, bool begin)
 
 } // namespace
 
+int VenusEncoder::maxOperatingRate(int width, int height)
+{
+    const int blocks = std::max(1, ((width + 15) / 16) * ((height + 15) / 16));
+    const bool kona = DeviceProfile::current().tablet;
+    const int64_t capacity = kona ? 3916800 : 1958400;
+    const int maxRate = kona ? 480 : 240;
+    return std::clamp(int(capacity * 98 / 100 / blocks), 30, maxRate);
+}
+
+int VenusEncoder::sharedOperatingRate(int width, int height)
+{
+    const int blocks = std::max(1, ((width + 15) / 16) * ((height + 15) / 16));
+    // На Kona SM8250 (3 916 800 MB/s) оставляем место под декодер 4K30 (972 000 MB/s); на SM7250 — прежние 1 530 000
+    const int64_t budget = DeviceProfile::current().tablet ? 2944800 : 1530000;
+    return std::clamp(int(budget / blocks), 30, maxOperatingRate(width, height));
+}
+
+bool VenusEncoder::supportsHevc10()
+{
+    if (!DeviceProfile::current().tablet)
+        return false;
+    static const bool supported = [] {
+        const int fd = openPipaEncoder(V4L2_PIX_FMT_HEVC);
+        if (fd < 0)
+            return false;
+        bool ok = hasFormat(fd, kOut, kPixFmtP010Venus);
+        if (ok) {
+            v4l2_queryctrl q{};
+            q.id = kCidHevcProfile;
+            if (xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0
+                && !(q.flags & (V4L2_CTRL_FLAG_DISABLED | V4L2_CTRL_FLAG_READ_ONLY))
+                && kHevcProfileMain10 >= q.minimum && kHevcProfileMain10 <= q.maximum) {
+                if (q.type == V4L2_CTRL_TYPE_MENU) {
+                    v4l2_querymenu menu{};
+                    menu.id = kCidHevcProfile;
+                    menu.index = uint32_t(kHevcProfileMain10);
+                    ok = xioctl(fd, VIDIOC_QUERYMENU, &menu) == 0;
+                }
+            } else {
+                ok = false;
+            }
+        }
+        ::close(fd);
+        fprintf(stderr, "venus: проба 10-bit HEVC Main 10 (QP10): %s\n", ok ? "поддерживается" : "недоступно");
+        return ok;
+    }();
+    return supported;
+}
+
 VenusEncoder::~VenusEncoder()
 {
     close();
@@ -126,6 +190,16 @@ bool VenusEncoder::setVendorControl(uint32_t id, int32_t value, const char *name
 
 bool VenusEncoder::open(const Settings &s)
 {
+    if (s.hevc && s.hevc10Bit) {
+        if (openInternal(s, true))
+            return true;
+        fprintf(stderr, "venus: 10-bit HEVC Main 10 (QP10) отклонён — автоматический откат на 8-bit NV12 Main\n");
+    }
+    return openInternal(s, false);
+}
+
+bool VenusEncoder::openInternal(const Settings &s, bool use10Bit)
+{
     close();
     if (s.width < 2 || s.height < 2 || s.width > 8192 || s.height > 8192 || s.width % 2 || s.height % 2 || s.fps < 1)
         return false;
@@ -135,6 +209,10 @@ bool VenusEncoder::open(const Settings &s)
     if (m_fd < 0) {
         if (!m_kona)
             fprintf(stderr, "venus: %s: %s\n", kDevice, strerror(errno));
+        return false;
+    }
+    if (use10Bit && !hasFormat(m_fd, kOut, kPixFmtP010Venus)) {
+        close();
         return false;
     }
     // сначала кодек (выход): без него драйвер не знает размеров
@@ -151,14 +229,20 @@ bool VenusEncoder::open(const Settings &s)
     }
     v4l2_format captureFormat = f;
 
+    if (use10Bit && !setControl(kCidHevcProfile, kHevcProfileMain10, "профиль HEVC Main 10")) {
+        close();
+        return false;
+    }
+
+    const uint32_t inputFmt = use10Bit ? kPixFmtP010Venus : V4L2_PIX_FMT_NV12;
     f = {};
     f.type = kOut;
     f.fmt.pix_mp.width = s.width;
     f.fmt.pix_mp.height = s.height;
-    f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+    f.fmt.pix_mp.pixelformat = inputFmt;
     f.fmt.pix_mp.num_planes = 1;
     if (xioctl(m_fd, VIDIOC_S_FMT, &f) < 0) {
-        fprintf(stderr, "venus: формат входа: %s\n", strerror(errno));
+        fprintf(stderr, "venus: формат входа (%s): %s\n", use10Bit ? "QP10" : "NV12", strerror(errno));
         close();
         return false;
     }
@@ -173,47 +257,71 @@ bool VenusEncoder::open(const Settings &s)
     }
     ok &= setControl(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_MPEG_VIDEO_BITRATE_MODE_VBR, "режим битрейта");
     ok &= setControl(V4L2_CID_MPEG_VIDEO_BITRATE, s.bitrate, "битрейт");
-    // Потолок квантования. У Qualcomm он один на H.264 и HEVC (номер — HEVC_MAX_QP) и упакован: QP опорного,
-    // P- и B-кадров — по байту. Без него кодер на резкой смене всего кадра (окно появилось, анимация) уходил в QP
-    // до 51 — кадр распадался на блоки; с ним кадр просто крупнее (замер 13 ноября 2026: docs/STREAM.md)
-    if (s.maxQp > 0)
-        ok &= setControl(V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, s.maxQp | s.maxQp << 8 | s.maxQp << 16, "потолок QP");
+    // Диапазон квантования QP: сначала минимум (чтобы потолок ниже дефолтных 10 не был отвергнут драйвером),
+    // затем потолок. У Qualcomm упакованные I | P<<8 | B<<16 общие для HEVC и H.264.
+    const int maxQ = s.maxQp > 0 ? std::clamp(s.maxQp, 1, 51) : 0;
+    const int minQ = s.minQp > 0 ? std::clamp(s.minQp, 1, maxQ > 0 ? maxQ : 51) : 0;
+    if (minQ > 0) {
+        if (!setControl(kCidHevcMinQp, packQp(minQ), "минимум QP") && !s.hevc)
+            setControl(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, minQ, "минимум QP H.264");
+    }
+    if (maxQ > 0)
+        ok &= setControl(kCidHevcMaxQp, packQp(maxQ), "потолок QP");
     // опорный кадр — только по просьбе (новый зритель): связь надёжная (TCP), кадры не теряются
     ok &= setControl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, 268435455, "группа кадров");
+    if (s.chromaQpOffset != 0)
+        setVendorControl(kCidChromaQpOffset, std::clamp(s.chromaQpOffset, -12, 12), "сдвиг QP цветности");
     setVendorControl(kCidBitrateSavings, 0, "экономия битов");
     if (s.lowLatency)
         setVendorControl(kCidLowLatency, 1, "малая задержка");
+    // Явные VUI-теги цвета: BT.709 primaries / matrix, sRGB transfer (13, откат на BT.709 = 1), Full/Limited range
+    if (m_kona || s.fullRange) {
+        setVendorControl(kCidColorSpace, 1, "пространство BT.709");
+        if (!setVendorControl(kCidTransferChars, 13, "передача sRGB"))
+            setVendorControl(kCidTransferChars, 1, "передача BT.709");
+        setVendorControl(kCidMatrixCoeffs, 1, "матрица BT.709");
+        setVendorControl(kCidFullRange, s.fullRange ? 1 : 0, "диапазон яркости");
+    }
     for (auto [id, value] : s.extra) {
-        if (id == kCidOperatingRate || id == kCidLowLatency || id == kCidBitrateSavings)
+        if (id == kCidOperatingRate || id == kCidLowLatency || id == kCidBitrateSavings || id == kCidChromaQpOffset
+            || id == kCidColorSpace || id == kCidFullRange || id == kCidTransferChars || id == kCidMatrixCoeffs)
             setVendorControl(id, value, "добавочная");
         else
             setControl(id, value, "добавочная");
     }
     setOperatingRate(s.operatingRate < 0 ? s.fps : s.operatingRate);
     // Размер CAPTURE зависит от кодека и режима битрейта, а число плоскостей — от настроек extradata.
-    if (m_kona && (xioctl(m_fd, VIDIOC_G_FMT, &captureFormat) < 0 || xioctl(m_fd, VIDIOC_G_FMT, &f) < 0)) {
+    if ((m_kona || use10Bit) && (xioctl(m_fd, VIDIOC_G_FMT, &captureFormat) < 0 || xioctl(m_fd, VIDIOC_G_FMT, &f) < 0)) {
         fprintf(stderr, "venus: форматы после настройки: %s\n", strerror(errno));
         ok = false;
     }
     const auto &raw = f.fmt.pix_mp;
     const auto &encoded = captureFormat.fmt.pix_mp;
-    const auto layout = nv12Layout(s.width, s.height);
+    const auto layout = use10Bit ? p010Layout(s.width, s.height) : nv12Layout(s.width, s.height);
     const auto validPlanes = [](const auto &format) {
         return format.plane_fmt[0].sizeimage && (format.num_planes == 1
                || (format.num_planes == 2 && format.plane_fmt[1].sizeimage));
     };
     if (!validPlanes(raw) || !validPlanes(encoded) || encoded.pixelformat != codec
-        || raw.pixelformat != V4L2_PIX_FMT_NV12 || int(raw.width) != s.width || int(raw.height) != s.height
+        || raw.pixelformat != inputFmt || int(raw.width) != s.width || int(raw.height) != s.height
         || int(raw.plane_fmt[0].bytesperline) != layout.stride || raw.plane_fmt[0].sizeimage != layout.size) {
-        fprintf(stderr, "venus: раскладка %dx%d не подходит: NV12 плоскостей %u, строка %u, буфер %u, CAPTURE %u\n",
-                s.width, s.height, raw.num_planes, raw.plane_fmt[0].bytesperline, raw.plane_fmt[0].sizeimage,
-                encoded.num_planes);
+        fprintf(stderr, "venus: раскладка %dx%d (%s) не подходит: плоскостей %u, строка %u (ждали %d), буфер %u (ждали %zu), CAPTURE %u\n",
+                s.width, s.height, use10Bit ? "QP10" : "NV12", raw.num_planes, raw.plane_fmt[0].bytesperline,
+                layout.stride, raw.plane_fmt[0].sizeimage, layout.size, encoded.num_planes);
         ok = false;
     }
     if (!ok) {
         close();
         return false;
     }
+    m_hevc = s.hevc;
+    m_is10Bit = use10Bit;
+    m_fullRange = s.fullRange;
+    m_minQp = minQ;
+    m_maxQp = maxQ;
+    m_sharpQpActive = false;
+    m_sharpMinLowered = false;
+    m_sharpFramesLeft = 0;
     m_queues = {layout, raw.num_planes == 2 ? raw.plane_fmt[1].sizeimage : 0,
                 encoded.plane_fmt[0].sizeimage, encoded.num_planes == 2 ? encoded.plane_fmt[1].sizeimage : 0};
     return true;
@@ -337,6 +445,54 @@ bool VenusEncoder::requestKeyFrame()
     return setControl(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1, "опорный кадр");
 }
 
+bool VenusEncoder::requestSharpKeyFrame(int maxQp)
+{
+    if (!m_streaming || m_fd < 0)
+        return false;
+    const int sharp = std::clamp(maxQp, 1, 51);
+    if (m_maxQp > 0 && sharp < m_maxQp) {
+        if (!m_sharpQpActive) {
+            const int effMin = m_minQp > 0 ? m_minQp : 10;
+            if (effMin > sharp) {
+                const int tmpMin = std::min(4, sharp);
+                if (!setControl(kCidHevcMinQp, packQp(tmpMin), "минимум QP (чистовой)") && !m_hevc)
+                    setControl(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, tmpMin, "минимум QP H.264 (чистовой)");
+                m_sharpMinLowered = true;
+            }
+            if (setControl(kCidHevcMaxQp, packQp(sharp), "потолок QP (чистовой)")) {
+                m_sharpQpActive = true;
+                m_sharpFramesLeft = 4;
+            } else if (m_sharpMinLowered) {
+                m_sharpMinLowered = false;
+                const int restoreMin = std::clamp(effMin, 1, m_maxQp);
+                if (!setControl(kCidHevcMinQp, packQp(restoreMin), "минимум QP") && !m_hevc)
+                    setControl(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, restoreMin, "минимум QP H.264");
+            }
+        } else {
+            m_sharpFramesLeft = 4;
+        }
+    }
+    return requestKeyFrame();
+}
+
+void VenusEncoder::restoreMaxQp()
+{
+    if (!m_sharpQpActive)
+        return;
+    m_sharpQpActive = false;
+    m_sharpFramesLeft = 0;
+    if (m_fd >= 0 && m_maxQp > 0)
+        setControl(kCidHevcMaxQp, packQp(m_maxQp), "потолок QP");
+    if (m_sharpMinLowered) {
+        m_sharpMinLowered = false;
+        if (m_fd >= 0) {
+            const int restoreMin = std::clamp(m_minQp > 0 ? m_minQp : 10, 1, m_maxQp > 0 ? m_maxQp : 51);
+            if (!setControl(kCidHevcMinQp, packQp(restoreMin), "минимум QP") && !m_hevc)
+                setControl(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, restoreMin, "минимум QP H.264");
+        }
+    }
+}
+
 bool VenusEncoder::setBitrate(int bitsPerSecond)
 {
     return setControl(V4L2_CID_MPEG_VIDEO_BITRATE, bitsPerSecond, "битрейт");
@@ -367,6 +523,8 @@ bool VenusEncoder::takePacket(Packet &out)
         out.data.clear();
     }
     queueOutput(int(b.index));
+    if (m_sharpQpActive && !out.data.empty() && (out.key || --m_sharpFramesLeft <= 0))
+        restoreMaxQp();
     return true;
 }
 
@@ -397,6 +555,14 @@ void VenusEncoder::close()
     ::close(m_fd);
     m_fd = -1;
     m_queues = {};
+    m_hevc = false;
+    m_is10Bit = false;
+    m_fullRange = false;
+    m_minQp = 0;
+    m_maxQp = 0;
+    m_sharpQpActive = false;
+    m_sharpMinLowered = false;
+    m_sharpFramesLeft = 0;
     m_inputs.clear();
     m_outputs.clear();
 }
@@ -408,6 +574,18 @@ VenusEncoder::Layout VenusEncoder::nv12Layout(int w, int h)
     l.yScan = alignUp(h, 512);
     l.uvScan = alignUp((h + 1) / 2, 256);
     l.size = size_t(l.stride) * (l.yScan + l.uvScan);
+    l.p010 = false;
+    return l;
+}
+
+VenusEncoder::Layout VenusEncoder::p010Layout(int w, int h)
+{
+    Layout l;
+    l.stride = alignUp(w * 2, 256);
+    l.yScan = alignUp(h, 32);
+    l.uvScan = alignUp((h + 1) / 2, 16);
+    l.size = alignUpSize(size_t(l.stride) * size_t(l.yScan + l.uvScan), 4096);
+    l.p010 = true;
     return l;
 }
 

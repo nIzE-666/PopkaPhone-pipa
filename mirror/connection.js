@@ -15,6 +15,7 @@ function connectionOptions(env, platform) {
     port: tcpPort(env.NAOMI_MIRROR_PORT) || STREAM_PORT,
     usbPort: via === 'wifi' ? null : tcpPort(env.NAOMI_MIRROR_USB_PORT),
     cableNetwork: platform !== 'win32' && via !== 'wifi' && via !== 'usb',
+    udpMedia: env.NAOMI_MIRROR_UDP !== '0',
   };
 }
 

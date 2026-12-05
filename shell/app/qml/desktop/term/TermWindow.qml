@@ -19,6 +19,7 @@ Item {
     property bool minimized: false
     property bool maximized: false
     property bool panelMode: false
+    property bool tabletHosted: false
     property int extraKeysMode: 0         // 0 — авто (скрывается при физ. клавиатуре), 1 — всегда показать, 2 — скрыть
     property int fontSize: 15
     property rect box                     // рамка окна с полосой (не развёрнутого)
@@ -278,8 +279,8 @@ Item {
 
         WinButton {
             id: pinBtn
-            visible: DeskStyle.tablet
-            x: DeskStyle.tablet ? splitLeftBtn.x - 2 - width : panelButton.x
+            visible: DeskStyle.tablet && !win.tabletHosted
+            x: (DeskStyle.tablet && !win.tabletHosted) ? splitLeftBtn.x - 2 - width : panelButton.x
             y: (DeskStyle.webBarH - height) / 2
             glyph: "pin"
             active: win.pinned
@@ -287,23 +288,25 @@ Item {
         }
         WinButton {
             id: splitLeftBtn
-            visible: DeskStyle.tablet
-            x: DeskStyle.tablet ? splitRightBtn.x - 2 - width : panelButton.x
+            visible: DeskStyle.tablet && !win.tabletHosted
+            x: (DeskStyle.tablet && !win.tabletHosted) ? splitRightBtn.x - 2 - width : panelButton.x
             y: (DeskStyle.webBarH - height) / 2
             glyph: "split-left"
             onClicked: win.snapHalf(false)
         }
         WinButton {
             id: splitRightBtn
-            visible: DeskStyle.tablet
-            x: DeskStyle.tablet ? panelButton.x - 2 - width : panelButton.x
+            visible: DeskStyle.tablet && !win.tabletHosted
+            x: (DeskStyle.tablet && !win.tabletHosted) ? panelButton.x - 2 - width : panelButton.x
             y: (DeskStyle.webBarH - height) / 2
             glyph: "split-right"
             onClicked: win.snapHalf(true)
         }
         WinButton {
             id: panelButton
-            x: win.width - 8 - 2 * width; y: (DeskStyle.webBarH - height) / 2
+            visible: !win.tabletHosted
+            x: win.tabletHosted ? (win.width - 6 - width) : (win.width - 8 - 2 * width)
+            y: (DeskStyle.webBarH - height) / 2
             glyph: "panel"
             unit: 0.9545
             line: 1.5

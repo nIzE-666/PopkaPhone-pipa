@@ -29,14 +29,23 @@ function shortcut(event, desktop) {
   return null;
 }
 
+const CODE_PUNCT = {
+  Space: 0x20, Minus: 0x2d, Equal: 0x3d, BracketLeft: 0x5b, BracketRight: 0x5d,
+  Backslash: 0x5c, Semicolon: 0x3b, Quote: 0x27, Comma: 0x2c, Period: 0x2e, Slash: 0x2f, Backquote: 0x60,
+};
+
 function remoteKey(event) {
   const { key, code } = event;
   if (event.metaKey || event.isComposing) return null;
   if (altGraph(event)) return [...key].length === 1 ? [0, 0, key] : null;
   const mods = (event.shiftKey ? SHIFT : 0) | (event.ctrlKey ? CTRL : 0) | (event.altKey ? ALT : 0);
   if (event.ctrlKey || event.altKey) {
-    // Сочетание с буквой или цифрой передаётся по физической клавише при любой раскладке.
+    // Сочетание с буквой, цифрой, знаком препинания или пробелом передаётся по физической клавише при любой раскладке.
     if (/^(Key[A-Z]|Digit[0-9])$/.test(code)) return [code.charCodeAt(code.length - 1), mods, ''];
+    if (CODE_PUNCT[code]) return [CODE_PUNCT[code], mods, ''];
+    if ([...key].length === 1 && key.charCodeAt(0) >= 0x20 && key.charCodeAt(0) < 0x80) {
+      return [key.toUpperCase().charCodeAt(0), mods, ''];
+    }
   }
   if (QT_KEY[key] || MODIFIER_CODES[key])
     return [QT_KEY[key] || MODIFIER_CODES[key], mods, key === 'Enter' ? '\r' : key === 'Tab' ? '\t' : ''];

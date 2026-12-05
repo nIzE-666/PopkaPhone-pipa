@@ -17,14 +17,20 @@
 const { execFile, spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 const crypto = require('crypto');
+const dgram = require('dgram');
 const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
 const { ipcRenderer } = require('electron');
 const { connectionOptions, sshArguments } = require('./connection');
-const { message, input, readMessages } = require('./protocol');
-const { annexBCodec, decoderConfig, isHevc, windowsCodec } = require('./video');
+const {
+  message, input, readMessages,
+  parseUdpOffer, buildUdpHello, buildUdpNack, parseUdpVideoPacket, UdpReassembler,
+} = require('./protocol');
+const {
+  HEVC10_CODEC, annexBCodec, checkHevc10Support, decoderConfig, isHevc, isHevc10, windowsCodec,
+} = require('./video');
 const { CTRL, ALT, SHIFT, QT_KEY, MODIFIER_KEYS, shortcut, remoteKey } = require('./keyboard');
 const IS_WINDOWS = process.platform === 'win32';
 const IS_MAC = process.platform === 'darwin';
@@ -38,17 +44,324 @@ const CONNECTION = connectionOptions(process.env, process.platform);
 const CABLE = '10.77.0.1';
 const T = { HELLO: 1, VIDEO: 2, PONG: 3, ROUTE: 4, SWITCH: 9, PING: 10, TOUCH: 11, SCROLL: 12, KEY: 13, KEYFRAME: 14,
   NAV: 15, VIEWER: 16, MODE: 17, POINTER: 18, JOIN: 19, USE: 20, INPUT: 21, DESKSIZE: 22, WANT: 23, AWAY: 27,
-  REVEAL: 28, AWAYSHOWN: 29, WAKE: 30, SCREEN: 32, CURSOR: 34, SCREENS: 38, SHOW: 39, CURSORAT: 40, WALLPAPER: 41 };
+  REVEAL: 28, AWAYSHOWN: 29, WAKE: 30, SCREEN: 32, CURSOR: 34, SCREENS: 38, SHOW: 39, CURSORAT: 40, WALLPAPER: 41,
+  UDPASK: 47, UDPOFFER: 48 };
 // форма курсора стола (Cursor, stream_protocol.h CursorShape) — системным курсором macOS: края окон, текст, ссылки
 const CURSOR_CSS = ['default', 'pointer', 'text', 'ew-resize', 'ns-resize', 'nwse-resize', 'nesw-resize', 'move',
   'grabbing', 'progress', 'not-allowed', 'crosshair', 'none'];
 const PARKED_PING_MS = 30000, PARKED_SILENT_MS = 95000;   // тихий путь (stream_protocol.h: kParkedPingS, kParkedSilentS)
 const NAV = { BACK: 1, HOME: 2, SHADE: 3 };
 
-const canvas = document.getElementById('screen');
-// без desynchronized: с ним Chromium рисует холст своим слоем, и на кадре 1920 × 1080 окно застревало на первом
-// кадре (кадры распаковывались, на экране — старый; 13 ноября 2026)
-const ctx = canvas.getContext('2d', { alpha: false });
+let canvas = document.getElementById('screen');
+function computeViewport(physW, physH, srcW, srcH) {
+  if (!(physW > 0 && physH > 0 && srcW > 0 && srcH > 0)) {
+    return { x: 0, yTop: 0, glY: 0, w: Math.max(1, physW | 0), h: Math.max(1, physH | 0) };
+  }
+  const scale = Math.min(physW / srcW, physH / srcH);
+  const w = Math.max(1, Math.min(physW, Math.round(srcW * scale)));
+  const h = Math.max(1, Math.min(physH, Math.round(srcH * scale)));
+  const x = Math.floor((physW - w) / 2);
+  const yTop = Math.floor((physH - h) / 2);
+  const glY = physH - yTop - h;
+  return { x, yTop, glY, w, h };
+}
+
+// Zero-copy WebGL2 рендерер для VideoFrame: физический буфер 1:1 (device-pixel-content-box),
+// contain-вписывание через gl.viewport, 1:1 texelFetch / 5-tap Catmull-Rom + FidelityFX CAS + IGN dither,
+// 10-bit RGBA16F (с откатом на RGBA8) и откат на 2D canvas.
+function createRenderer(el) {
+  if (IS_WINDOWS && process.env.NAOMI_MIRROR_RENDER !== '2d') {
+    const gl = el.getContext('webgl2', {
+      alpha: false, antialias: false, depth: false, stencil: false,
+      preserveDrawingBuffer: false, powerPreference: 'high-performance', desynchronized: false,
+    });
+    if (gl) {
+      const vsSrc = `#version 300 es
+        out vec2 vUv;
+        void main() {
+          vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+          vUv = vec2(p.x, 1.0 - p.y);
+          gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+        }`;
+      const fsSrc = `#version 300 es
+        precision highp float;
+        uniform sampler2D uTex;
+        uniform vec2 uSrcSize;
+        uniform vec2 uDstSize;
+        uniform float uSharpness;
+        in vec2 vUv;
+        out vec4 o;
+
+        // Быстрый 5-выборочный бикубический Catmull-Rom
+        vec3 sampleCatmullRom(vec2 uv) {
+          vec2 pos = uv * uSrcSize;
+          vec2 tc = floor(pos - 0.5) + 0.5;
+          vec2 f = pos - tc;
+          vec2 f2 = f * f, f3 = f2 * f;
+          vec2 w0 = f2 - 0.5 * (f3 + f);
+          vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+          vec2 w3 = 0.5 * (f3 - f2);
+          vec2 w2 = 1.0 - w0 - w1 - w3;
+          vec2 w12 = w1 + w2;
+          vec2 inv = 1.0 / uSrcSize;
+          vec2 tc0 = (tc - 1.0) * inv, tc3 = (tc + 2.0) * inv;
+          vec2 tc12 = (tc + w2 / w12) * inv;
+          vec3 c = texture(uTex, vec2(tc12.x, tc0.y)).rgb * (w12.x * w0.y)
+                 + texture(uTex, vec2(tc0.x,  tc12.y)).rgb * (w0.x  * w12.y)
+                 + texture(uTex, vec2(tc12.x, tc12.y)).rgb * (w12.x * w12.y)
+                 + texture(uTex, vec2(tc3.x,  tc12.y)).rgb * (w3.x  * w12.y)
+                 + texture(uTex, vec2(tc12.x, tc3.y)).rgb  * (w12.x * w3.y);
+          float norm = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y) + (w3.x * w12.y) + (w12.x * w3.y);
+          return clamp(c / norm, 0.0, 1.0);
+        }
+
+        void main() {
+          vec3 base;
+          if (abs(uSrcSize.x - uDstSize.x) < 0.5 && abs(uSrcSize.y - uDstSize.y) < 0.5) {
+            base = texelFetch(uTex, clamp(ivec2(vUv * uSrcSize), ivec2(0), ivec2(uSrcSize) - 1), 0).rgb;
+          } else {
+            base = sampleCatmullRom(vUv);
+          }
+          // AMD FidelityFX CAS (Contrast Adaptive Sharpening)
+          if (uSharpness > 0.001) {
+            vec2 d = 1.0 / uSrcSize;
+            vec3 n = texture(uTex, vUv + vec2(0.0, -d.y)).rgb;
+            vec3 s = texture(uTex, vUv + vec2(0.0,  d.y)).rgb;
+            vec3 w = texture(uTex, vUv + vec2(-d.x, 0.0)).rgb;
+            vec3 e = texture(uTex, vUv + vec2( d.x, 0.0)).rgb;
+            vec3 mn = min(min(min(n, s), min(w, e)), base);
+            vec3 mx = max(max(max(n, s), max(w, e)), base);
+            vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+            vec3 wt = -amp / mix(vec3(8.0), vec3(5.0), uSharpness);
+            base = clamp((base + (n + s + w + e) * wt) / (1.0 + 4.0 * wt), 0.0, 1.0);
+          }
+          // Interleaved Gradient Noise dither (±0.5 / 255) против 8-битного бандинга
+          float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+          base += (ign - 0.5) / 255.0;
+          o = vec4(clamp(base, 0.0, 1.0), 1.0);
+        }`;
+      const compile = (type, src) => {
+        const s = gl.createShader(type);
+        if (!s) return null;
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        return gl.getShaderParameter(s, gl.COMPILE_STATUS) ? s : null;
+      };
+      let prog = null, tex = null, vao = null;
+      let locSrcSize = null, locDstSize = null, locSharpness = null;
+      let halfFloatOk = true;
+      let halfFloatChecked = false;
+      let halfFloatActive = false;
+      let contextLost = false;
+
+      const setupGl = () => {
+        const vs = compile(gl.VERTEX_SHADER, vsSrc);
+        const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+        prog = vs && fs ? gl.createProgram() : null;
+        if (!prog) return false;
+        gl.attachShader(prog, vs);
+        gl.attachShader(prog, fs);
+        gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+          prog = null;
+          return false;
+        }
+        try {
+          if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = 'srgb';
+        } catch {}
+        halfFloatOk = true;
+        halfFloatChecked = false;
+        halfFloatActive = false;
+        tex = gl.createTexture();
+        vao = gl.createVertexArray();
+        locSrcSize = gl.getUniformLocation(prog, 'uSrcSize');
+        locDstSize = gl.getUniformLocation(prog, 'uDstSize');
+        locSharpness = gl.getUniformLocation(prog, 'uSharpness');
+        gl.useProgram(prog);
+        gl.bindVertexArray(vao);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.uniform1i(gl.getUniformLocation(prog, 'uTex'), 0);
+        gl.disable(gl.BLEND);
+        gl.disable(gl.DEPTH_TEST);
+        gl.clearColor(0, 0, 0, 1);
+        return true;
+      };
+
+      if (setupGl()) {
+          el.classList.add('webgl');
+          let physW = Math.max(1, Math.round((el.clientWidth || innerWidth || 1) * (window.devicePixelRatio || 1)));
+          let physH = Math.max(1, Math.round((el.clientHeight || innerHeight || 1) * (window.devicePixelRatio || 1)));
+          el.width = physW;
+          el.height = physH;
+
+          let srcW = 0, srcH = 0, sharpness = 0.45, hasFrame = false;
+          let lastVp = { x: 0, yTop: 0, glY: 0, w: physW, h: physH };
+
+          const present = () => {
+            if (contextLost || gl.isContextLost() || !hasFrame || srcW <= 0 || srcH <= 0) return;
+            if (el.width !== physW) el.width = physW;
+            if (el.height !== physH) el.height = physH;
+            lastVp = computeViewport(physW, physH, srcW, srcH);
+            gl.viewport(0, 0, physW, physH);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.viewport(lastVp.x, lastVp.glY, lastVp.w, lastVp.h);
+            gl.uniform2f(locSrcSize, srcW, srcH);
+            gl.uniform2f(locDstSize, lastVp.w, lastVp.h);
+            gl.uniform1f(locSharpness, sharpness);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+          };
+
+          const updatePhysicalSize = (w, h) => {
+            const nw = Math.max(1, Math.round(w));
+            const nh = Math.max(1, Math.round(h));
+            if (nw === physW && nh === physH && el.width === nw && el.height === nh) return;
+            physW = nw;
+            physH = nh;
+            el.width = nw;
+            el.height = nh;
+            if (contextLost || gl.isContextLost()) return;
+            if (hasFrame) present();
+            else {
+              gl.viewport(0, 0, physW, physH);
+              gl.clear(gl.COLOR_BUFFER_BIT);
+            }
+          };
+
+          const syncFallbackSize = () => {
+            const rect = el.getBoundingClientRect();
+            const dpr = window.devicePixelRatio || 1;
+            if (rect.width > 0 && rect.height > 0) updatePhysicalSize(rect.width * dpr, rect.height * dpr);
+          };
+
+          if (typeof ResizeObserver === 'function') {
+            const ro = new ResizeObserver((entries) => {
+              for (const entry of entries) {
+                const dp = entry.devicePixelContentBoxSize?.[0];
+                if (dp && dp.inlineSize > 0 && dp.blockSize > 0) {
+                  updatePhysicalSize(dp.inlineSize, dp.blockSize);
+                } else if (entry.contentRect.width > 0 && entry.contentRect.height > 0) {
+                  const dpr = window.devicePixelRatio || 1;
+                  updatePhysicalSize(entry.contentRect.width * dpr, entry.contentRect.height * dpr);
+                }
+              }
+            });
+            try {
+              ro.observe(el, { box: 'device-pixel-content-box' });
+            } catch {
+              ro.observe(el);
+              addEventListener('resize', syncFallbackSize);
+            }
+          } else {
+            addEventListener('resize', syncFallbackSize);
+          }
+
+          el.addEventListener('webglcontextlost', (e) => {
+            e.preventDefault();
+            contextLost = true;
+            hasFrame = false;
+          });
+          el.addEventListener('webglcontextrestored', () => {
+            contextLost = !setupGl();
+            hasFrame = false;
+            if (!contextLost && typeof send === 'function') send(T.KEYFRAME);
+          });
+
+          return {
+            name: 'WebGL2',
+            canvas: el,
+            setSharpness(v) {
+              const next = Math.max(0, Math.min(1, Number(v) || 0));
+              if (Math.abs(next - sharpness) < 1e-4) return;
+              sharpness = next;
+              if (hasFrame) present();
+            },
+            draw(frame, is10BitStream) {
+              if (contextLost || gl.isContextLost()) return;
+              srcW = frame.displayWidth || frame.codedWidth || srcW;
+              srcH = frame.displayHeight || frame.codedHeight || srcH;
+              const is10Bit = Boolean(is10BitStream || (frame.format && /10|P010/i.test(frame.format)));
+              let uploaded = false;
+              if (is10Bit && halfFloatOk) {
+                try {
+                  if (!halfFloatChecked) gl.getError();
+                  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, frame);
+                  if (!halfFloatChecked) {
+                    halfFloatChecked = true;
+                    if (gl.getError() !== gl.NO_ERROR) halfFloatOk = false;
+                    else uploaded = true;
+                  } else {
+                    uploaded = true;
+                  }
+                } catch {
+                  halfFloatOk = false;
+                }
+              }
+              halfFloatActive = uploaded;
+              if (!uploaded) {
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+              }
+              hasFrame = true;
+              present();
+            },
+            frameRect(rect, fallbackFrame) {
+              if (srcW > 0 && srcH > 0 && physW > 0 && physH > 0) {
+                const vp = computeViewport(physW, physH, srcW, srcH);
+                const sx = rect.width / physW;
+                const sy = rect.height / physH;
+                return {
+                  left: rect.left + vp.x * sx,
+                  top: rect.top + vp.yTop * sy,
+                  width: vp.w * sx,
+                  height: vp.h * sy,
+                };
+              }
+              const fw = fallbackFrame?.width || rect.width || 1;
+              const fh = fallbackFrame?.height || rect.height || 1;
+              const k = Math.min(rect.width / fw, rect.height / fh);
+              const w = fw * k, h = fh * k;
+              return { left: rect.left + (rect.width - w) / 2, top: rect.top + (rect.height - h) / 2, width: w, height: h };
+            },
+            hudDetail() {
+              const tags = [];
+              if (halfFloatActive) tags.push('16F');
+              if (sharpness > 0.001) tags.push(`CAS ${sharpness.toFixed(2)}`);
+              return tags.length ? `WebGL2(${tags.join(',')})` : 'WebGL2';
+            },
+            dstSize() {
+              return hasFrame ? `${lastVp.w}×${lastVp.h}` : '';
+            },
+          };
+      }
+      // WebGL2 контекст был создан, но шейдер не собрался — меняем элемент <canvas> перед getContext('2d')
+      const fresh = el.cloneNode(false);
+      el.replaceWith(fresh);
+      el = fresh;
+    }
+  }
+  const ctx2d = el.getContext('2d', { alpha: false });
+  return {
+    name: '2D',
+    canvas: el,
+    setSharpness() {},
+    draw(frame) {
+      if (!ctx2d) return;
+      if (el.width !== frame.displayWidth || el.height !== frame.displayHeight) {
+        el.width = frame.displayWidth;
+        el.height = frame.displayHeight;
+      }
+      ctx2d.drawImage(frame, 0, 0, el.width, el.height);
+    },
+    hudDetail() { return '2D'; },
+    dstSize() { return ''; },
+  };
+}
+const renderer = createRenderer(canvas);
+canvas = renderer.canvas;
 const statusEl = document.getElementById('status');
 const hudEl = document.getElementById('hud');
 
@@ -76,11 +389,13 @@ ipcRenderer.on('toggle-hud', () => document.body.classList.toggle('hud'));
 // окну, от 16:9 до 4:3, кратная 4. Окно поменяли (тянут край, полный экран) — через 250 мс после последнего
 // изменения телефон перестраивает стол и шлёт новый Hello; пока тянут — полосы, как раньше.
 function deskHeight() {
+  if (!(innerWidth > 0 && innerHeight > 0)) return 720;
   const h = Math.round(1280 * innerHeight / innerWidth / 4) * 4;
   return Math.min(960, Math.max(720, h));
 }
 function syncDesk(force) {
   if (!desktop()) return;
+  if (!force && hello && hello.maxWidth >= 2880) return;   // планшет pipa с нативным столом
   const h = deskHeight();
   if (!force && hello && hello.mode === 'desktop' && hello.height === h * 3 / 2) return;   // уже такой
   const b = Buffer.alloc(2);
@@ -118,9 +433,18 @@ let screenCfg = stored('screenCfg', { clock: 1, clockX: 275, clockY: 378, width:
 let wallHash = '';
 try { wallHash = localStorage.getItem('wall') || ''; } catch {}
 
+let wallBlobUrl = null;
 function applyWall(jpeg) {
-  wallEl.style.backgroundImage = jpeg && jpeg.length
-    ? `url(${URL.createObjectURL(new Blob([jpeg], { type: 'image/jpeg' }))})` : 'linear-gradient(#1b1424, #08070b)';
+  if (wallBlobUrl) {
+    URL.revokeObjectURL(wallBlobUrl);
+    wallBlobUrl = null;
+  }
+  if (jpeg && jpeg.length) {
+    wallBlobUrl = URL.createObjectURL(new Blob([jpeg], { type: 'image/jpeg' }));
+    wallEl.style.backgroundImage = `url(${wallBlobUrl})`;
+  } else {
+    wallEl.style.backgroundImage = 'linear-gradient(#1b1424, #08070b)';
+  }
 }
 if (wallHash && wallHash !== 'none') {
   try { applyWall(fs.readFileSync(WALL_FILE)); } catch { wallHash = ''; }
@@ -222,6 +546,7 @@ const paths = new Map();                 // 'кабель' | 'wi-fi' → под�
 const failures = new Map();
 let active = null;                       // путь видео и ввода
 const retryAt = { 'кабель': 0, 'wi-fi': 0 };
+const backoffMs = { 'кабель': 1500, 'wi-fi': 1500 };
 let probing = false;
 let off = false;                         // телефон сказал: трансляция выключена (Switch 0) — ждём на одном тихом пути
 let wantedCodec = IS_WINDOWS ? 'h264' : 'hevc';
@@ -253,14 +578,28 @@ function open(way, use) {
       { windowsHide: true });
   if (direct) peer.setNoDelay(true);
   const me = {
-    direct, way, quiet, writer: direct ? peer : peer.stdin, close: () => direct ? peer.destroy() : peer.kill(),
-    inbuf: Buffer.alloc(0), lastData: 0, ready: false, route: 0, rtt: 0, opened: Date.now(),
+    direct, way, quiet, writer: direct ? peer : peer.stdin,
+    closeUdp() {
+      if (this.udpKeepTimer) { clearInterval(this.udpKeepTimer); this.udpKeepTimer = null; }
+      if (this.udpBurstTimer) { clearTimeout(this.udpBurstTimer); this.udpBurstTimer = null; }
+      if (this.udpTickTimer) { clearInterval(this.udpTickTimer); this.udpTickTimer = null; }
+      if (this.udpSock) { try { this.udpSock.close(); } catch {} this.udpSock = null; }
+      if (this.udpReasm) { this.udpReasm.reset(); this.udpReasm = null; }
+      this.udpRx = false;
+    },
+    close() {
+      this.closeUdp();
+      if (direct) peer.destroy();
+      else peer.kill();
+    },
+    inChunks: [], inLen: 0, lastData: 0, ready: false, route: 0, rtt: 0, opened: Date.now(),
+    udpAsked: false, udpRx: false, udpSock: null, udpReasm: null, udpKeepTimer: null, udpBurstTimer: null, udpTickTimer: null,
   };
   paths.set(way, me);
   const error = (text) => {
     const detail = (direct ? 'ADB: ' : 'SSH: ') + text.trim();
     console.warn(detail);
-    if (IS_WINDOWS && !me.ready) failures.set(way, detail);
+    if (IS_WINDOWS && !me.ready && (!active || active === me)) failures.set(way, detail);
   };
   peer.on('error', (err) => error(err.message));
   if (!direct) {
@@ -268,29 +607,62 @@ function open(way, use) {
     peer.stderr.on('data', (d) => error(d.toString()));
   }
   const reader = direct ? peer : peer.stdout;
+  const peekMsgLen = (chunks) => {
+    if (chunks[0].length >= 4) return chunks[0].readUInt32LE(0);
+    const hdr = Buffer.allocUnsafe(4);
+    let copied = 0;
+    for (const c of chunks) {
+      const take = Math.min(4 - copied, c.length);
+      c.copy(hdr, copied, 0, take);
+      copied += take;
+      if (copied === 4) break;
+    }
+    return hdr.readUInt32LE(0);
+  };
   reader.on('data', (d) => {
     if (paths.get(way) !== me) return;
     me.lastData = Date.now();
     me.ready = true;
+    backoffMs[way] = 1500;
     failures.delete(way);
     try {
-      const buffer = me.inbuf.length ? Buffer.concat([me.inbuf, d]) : d;
-      me.inbuf = readMessages(buffer, (type, body) => {
+      me.inChunks.push(d);
+      me.inLen += d.length;
+      if (me.inLen < 4) return;
+      const needed = peekMsgLen(me.inChunks);
+      if (needed >= 1 && needed <= 32 * 1024 * 1024 && me.inLen < 4 + needed) return;
+      const flat = me.inChunks.length === 1 ? me.inChunks[0] : Buffer.concat(me.inChunks, me.inLen);
+      me.inChunks = [];
+      me.inLen = 0;
+      const rem = readMessages(flat, (type, body) => {
         if (paths.get(way) === me) handle(me, type, body);
       });
+      if (rem.length > 0) {
+        me.inChunks = [Buffer.from(rem)];
+        me.inLen = rem.length;
+      }
     } catch (err) {
       console.warn('Трансляция:', err.message);
       me.close();
     }
   });
   peer.on('close', () => {
+    me.closeUdp();
     if (paths.get(way) !== me) return;
     paths.delete(way);
-    if (direct && !me.ready && !failures.has(way)) failures.set(way, 'ADB: служба трансляции не отвечает');
-    retryAt[way] = Date.now() + 1500;
+    if (direct && !me.ready && (!active || active === me) && !failures.has(way)) {
+      failures.set(way, 'ADB: служба трансляции не отвечает');
+    }
+    const delay = me.ready ? 1500 : backoffMs[way];
+    if (!me.ready) backoffMs[way] = Math.min(15000, backoffMs[way] * 2);
+    retryAt[way] = Date.now() + delay;
     if (active === me) {
       active = null;
       showVia();
+    }
+    if (!paths.size) {
+      hello = null;
+      lastCapture = 0;
     }
   });
   const join = Buffer.alloc(9);
@@ -299,8 +671,8 @@ function open(way, use) {
   sendOn(me, T.JOIN, join);
   sendOn(me, T.SCREENS, screensJson());   // кто мы и какой у нас экран — вторым словом каждого пути, и тихого
   if (use && !quiet) {
-    setActive(me);
-    wantVideo();
+    setActive(me, true);
+    wantVideo(true);
     syncDesk(true);   // форма стола — раньше выбора стола: телефон пришлёт один Hello уже нужного размера
     send(T.MODE, Buffer.from([mode === 'desktop' ? 1 : 0]));
   }
@@ -317,16 +689,92 @@ function screensJson() {
       w: Math.round(innerWidth * devicePixelRatio), h: Math.round(innerHeight * devicePixelRatio) }],
   }));
 }
-// частота стола, когда главный экран — это окно: частота экрана Mac, но не больше 60 (стол и кодер настроены под 60)
-const SCREEN_HZ = Math.min(60, Math.max(30, Math.round(ipcRenderer.sendSync('screen-hz'))));
-function wantVideo() {
-  send(T.WANT, Buffer.from(JSON.stringify({ codec: wantedCodec, fps: SCREEN_HZ, lock: true })));
-}
+// Пресеты качества и отклика (Windows USB + авто-профиль Wi-Fi).
+const USB_PRESETS = {
+  ultra:    { width: 2880, maxFps: 60,  encodeFps: 188, lowLatency: false, bitrate: 100_000_000, minQp: 4, maxQp: 15, fullRange: true,  allow10Bit: true  },
+  sharp120: { width: 2160, maxFps: 120, encodeFps: 340, lowLatency: false, bitrate: 90_000_000,  minQp: 4, maxQp: 16, fullRange: true,  allow10Bit: true  },
+  esports:  { width: 1440, maxFps: 120, encodeFps: 480, lowLatency: true,  bitrate: 70_000_000,  minQp: 5, maxQp: 16, fullRange: true,  allow10Bit: false },
+};
+const WIFI_PRESET = {
+  width: 1440, maxFps: 60, encodeFps: 240, lowLatency: false, bitrate: 24_000_000, maxQp: 22, fullRange: false, allow10Bit: false,
+};
 
-function setActive(me) {
+let monitorHz = Math.max(30, Math.round(ipcRenderer.sendSync('screen-hz') || 60));
+let prefs = (() => {
+  try {
+    const p = ipcRenderer.sendSync('prefs');
+    if (p && typeof p === 'object') return p;
+  } catch {}
+  return { preset: 'sharp120', hevc10: 'auto', sharpness: 0.45, windowMode: 'fit' };
+})();
+renderer.setSharpness(prefs.sharpness);
+
+let hevc10Supported = false;
+let hevc10Failed = false;
+let lastWantJson = '';
+let lastWired = null;
+
+const isWired = () => !!(active?.direct || via === 'кабель');
+function currentPreset() {
+  if (!isWired()) return WIFI_PRESET;
+  return USB_PRESETS[prefs.preset] || USB_PRESETS.sharp120;
+}
+function wantedFps(preset) {
+  if (!IS_WINDOWS) return Math.min(60, Math.max(30, monitorHz));
+  const minFps = preset.maxFps > 60 ? 60 : 30;
+  return Math.min(preset.maxFps, Math.max(minFps, monitorHz));
+}
+function wantBitDepth(preset) {
+  if (!IS_WINDOWS || !isWired()) return 8;
+  if (!preset.allow10Bit || prefs.hevc10 !== 'auto') return 8;
+  if (wantedCodec !== 'hevc' || !hevc10Supported || hevc10Failed) return 8;
+  // Если hello ещё не пришёл, запрашиваем 10-bit оптимистично (избегаем двойной переинициализации кодера на pipa)
+  if (hello && !hello.hevc10) return 8;
+  return 10;
+}
+function buildWantPayload() {
+  const preset = currentPreset();
+  const payload = { codec: wantedCodec, fps: wantedFps(preset), lock: true };
+  if (IS_WINDOWS) {
+    const maxW = hello ? (hello.maxWidth || 1920) : preset.width;
+    payload.width = Math.min(preset.width, maxW);
+    payload.encodeFps = preset.encodeFps;
+    payload.lowLatency = preset.lowLatency;
+    payload.bitrate = preset.bitrate;
+    if (preset.minQp !== undefined) payload.minQp = preset.minQp;
+    payload.maxQp = preset.maxQp;
+    payload.fullRange = preset.fullRange;
+    payload.bitDepth = wantBitDepth(preset);
+  }
+  return payload;
+}
+function wantVideo(force = false) {
+  const json = JSON.stringify(buildWantPayload());
+  if (!force && json === lastWantJson) return;
+  lastWantJson = json;
+  send(T.WANT, Buffer.from(json));
+}
+ipcRenderer.on('screen-hz', (_e, hz) => {
+  const next = Math.max(30, Math.round(hz || 60));
+  if (next === monitorHz) return;
+  monitorHz = next;
+  if (active && !off) wantVideo();
+});
+ipcRenderer.on('prefs', (_e, next) => {
+  if (!next || typeof next !== 'object') return;
+  const prev = prefs;
+  prefs = next;
+  if (typeof prefs.sharpness === 'number') renderer.setSharpness(prefs.sharpness);
+  if (prev.hevc10 !== prefs.hevc10 && prefs.hevc10 === 'auto') hevc10Failed = false;
+  if (active && !off && (prev.preset !== prefs.preset || prev.hevc10 !== prefs.hevc10)) {
+    wantVideo();
+  }
+});
+
+function setActive(me, suppressWant = false) {
   active = me;
   pongs = [];          // задержка — уже этого пути (сдвиг часов остаётся: часы телефона те же)
-  showVia();
+  showVia(!suppressWant);
   console.log(`связь: ${me.way}`);
 }
 
@@ -343,12 +791,17 @@ function currentVia() {
   return active.route === 1 ? 'кабель' : active.route === 2 ? 'wi-fi' : active.way;
 }
 let shownVia = null;
-function showVia() {
+function showVia(syncWant = true) {
   via = currentVia();
   if (via === shownVia) return;
   shownVia = via;
   ipcRenderer.send('via', via);
   checkAwdl();
+  if (IS_WINDOWS && via) {
+    const wired = isWired();
+    if (syncWant && lastWired !== null && wired !== lastWired && active && !off) wantVideo();
+    lastWired = wired;
+  }
 }
 
 // Стол на это окно не выведен (или выключен) либо выведен (Switch): все пути закрыть — откроются заново, тихим или
@@ -356,14 +809,18 @@ function showVia() {
 function setOff(on) {
   if (on === off && on) return;
   off = on;
+  lastWantJson = '';
   console.log(on ? 'телефон: стол сюда не выведен — заставка, жду тихо' : 'телефон: стол выведен сюда — подключаюсь');
   paths.forEach((p) => p.close());
   paths.clear();
   active = null;
   retryAt['кабель'] = retryAt['wi-fi'] = 0;
+  backoffMs['кабель'] = backoffMs['wi-fi'] = 1500;
   showVia();
   status('');
   if (on) {
+    hello = null;
+    lastCapture = 0;
     clearTimeout(clockLater);
     entering = false;
     splash(true, wallOn ? 0 : 250, clockOn ? 0 : 180);
@@ -435,7 +892,15 @@ async function keepRoute() {
       if (ok && cableLink() && !paths.has('кабель')) open('кабель', false);
       else retryAt['кабель'] = Date.now() + 1500;
     }
-    if (CONNECTION.via !== 'wifi' && !paths.has('wi-fi') && now >= retryAt['wi-fi'] && wifiHost()) open('wi-fi', false);
+    // На Windows при живом USB-подключении не открываем дублирующий поток по Wi-Fi, чтобы планшет не тратил ресурсы
+    // на двойную отправку 120 к/с кадров. Если USB оборвётся — Wi-Fi откроется автоматически.
+    const usbHealthy = IS_WINDOWS && CONNECTION.usbPort && alive(paths.get('кабель'));
+    if (usbHealthy && paths.has('wi-fi')) {
+      const spareWifi = paths.get('wi-fi');
+      if (spareWifi && spareWifi !== active) spareWifi.close();
+    } else if (!usbHealthy && CONNECTION.via !== 'wifi' && !paths.has('wi-fi') && now >= retryAt['wi-fi'] && wifiHost()) {
+      open('wi-fi', false);
+    }
   }
   // видео — по кабелю, когда он живой; иначе — по живому
   const c = paths.get('кабель'), w = paths.get('wi-fi');
@@ -475,9 +940,72 @@ function pingOn(proc) {
   sendOn(proc, T.PING, b);
 }
 
+function deliverVideo(me, body) {
+  me.videos = (me.videos || 0) + 1;
+  const capture = Number(body.readBigUInt64LE(0));
+  if (capture > lastCapture || lastCapture - capture >= 10e6) me.first = (me.first || 0) + 1;
+  // (часы телефона пошли заново — перезагрузился — метка «в прошлом» на много секунд: это не копия)
+  if (capture <= lastCapture && lastCapture - capture < 10e6) return;
+  lastCapture = capture;
+  onVideo(body);
+}
+
+function maybeAskUdp(me) {
+  if (!CONNECTION.udpMedia || off || me.direct || me.way !== 'wi-fi' || me.udpAsked) return;
+  if (me.route === 1) return;   // кабель — всегда TCP
+  me.udpAsked = true;
+  sendOn(me, T.UDPASK);
+}
+
+function startUdpOnPath(me, offer) {
+  if (!CONNECTION.udpMedia || off || me.direct || paths.get(me.way) !== me) return;
+  me.closeUdp();
+  const sock = dgram.createSocket('udp4');
+  const reasm = new UdpReassembler({ nackAfterMs: 12, nackRepeatMs: 15, maxNacks: 3, dropAfterMs: 70 });
+  me.udpSock = sock;
+  me.udpReasm = reasm;
+  const helloPkt = buildUdpHello(offer.token);
+  const sendHello = () => {
+    if (me.udpSock !== sock) return;
+    sock.send(helloPkt, offer.port, offer.ip, () => {});
+  };
+  const sendNack = (frameId, missing) => {
+    if (me.udpSock !== sock) return;
+    const pkt = buildUdpNack(offer.token, frameId, missing);
+    sock.send(pkt, offer.port, offer.ip, () => {});
+  };
+  sock.on('error', (err) => {
+    console.warn('Wi-Fi UDP:', err.message);
+    if (me.udpSock === sock) me.closeUdp();
+  });
+  sock.on('message', (msg) => {
+    if (me.udpSock !== sock || paths.get(me.way) !== me) return;
+    const pkt = parseUdpVideoPacket(msg, offer.token);
+    if (!pkt) return;
+    me.lastData = Date.now();
+    me.udpRx = true;
+    const assembled = reasm.onPacket(pkt, performance.now());
+    if (assembled) deliverVideo(me, assembled.body);
+  });
+  sock.bind(0, () => {
+    if (me.udpSock !== sock) return;
+    try { sock.setRecvBufferSize(1024 * 1024); } catch {}
+    sendHello();
+    me.udpBurstTimer = setTimeout(sendHello, 50);
+    me.udpKeepTimer = setInterval(sendHello, 1500);
+    me.udpTickTimer = setInterval(() => {
+      if (me.udpSock !== sock || paths.get(me.way) !== me) return;
+      reasm.tick(performance.now(), sendNack, () => send(T.KEYFRAME));
+    }, 10);
+    console.log(`Wi-Fi UDP: подключён к ${offer.ip}:${offer.port}`);
+  });
+}
+
 let fitted = null;
+const guestSmooth = { init: false, x: 0.5, y: 0.5, tx: 0.5, ty: 0.5, vel: 0, t: 0 };
 function handle(me, type, body) {
   if (type === T.PONG) {
+    if (body.length < 16) return;
     const mac = Number(body.readBigUInt64LE(0)), phone = Number(body.readBigUInt64LE(8)), back = nowUs();
     me.rtt = back - mac;
     if (me !== active) return;
@@ -487,16 +1015,45 @@ function handle(me, type, body) {
     offsetUs = best.offset;
     stats.rtt = best.rtt;
   } else if (type === T.SWITCH) {
+    if (body.length < 1) return;
     setOff(body[0] === 0);
   } else if (type === T.ROUTE) {
+    if (body.length < 1) return;
     me.route = body[0];
     if (me === active) showVia();
+    if (hello) maybeAskUdp(me);
+  } else if (type === T.UDPOFFER) {
+    const offer = parseUdpOffer(body);
+    if (offer) startUdpOnPath(me, offer);
   } else if (type === T.CURSOR) {
+    if (body.length < 1) return;
     canvas.style.cursor = desktop() ? CURSOR_CSS[body[0]] || 'default' : 'default';
-  } else if (type === T.CURSORAT) {   // мышь стола ведёт другой экран (приставка): стрелка там, где она
-    const r = frameRect();
-    guestEl.style.display = body[0] && !wallOn ? 'block' : 'none';
-    guestEl.style.transform = `translate(${r.left + body.readFloatLE(1) * r.width - 3}px, ${r.top + body.readFloatLE(5) * r.height - 2}px)`;
+  } else if (type === T.CURSORAT) {   // мышь стола ведёт другой экран: адаптивное сглаживание PopkaDisplay (pointer.h)
+    if (body.length < 9) return;
+    const vis = body[0] && !wallOn;
+    guestEl.style.display = vis ? 'block' : 'none';
+    if (vis) {
+      const nx = body.readFloatLE(1), ny = body.readFloatLE(5);
+      const now = performance.now();
+      const dt = guestSmooth.t > 0 ? Math.min(50, Math.max(0.5, now - guestSmooth.t)) : 8;
+      guestSmooth.t = now;
+      const r = frameRect();
+      const dxPx = (nx - guestSmooth.tx) * Math.max(1, r.width);
+      const dyPx = (ny - guestSmooth.ty) * Math.max(1, r.height);
+      guestSmooth.vel = guestSmooth.vel * 0.7 + (Math.hypot(dxPx, dyPx) / dt) * 0.3;
+      guestSmooth.tx = nx; guestSmooth.ty = ny;
+      if (!guestSmooth.init || dt >= 45) {
+        guestSmooth.x = nx; guestSmooth.y = ny; guestSmooth.init = true;
+      } else {
+        const tau = Math.max(0, 24 * (1 - Math.min(1, guestSmooth.vel / 0.5)));
+        const alpha = tau < 0.5 ? 1 : (1 - Math.exp(-dt / tau));
+        guestSmooth.x += (nx - guestSmooth.x) * alpha;
+        guestSmooth.y += (ny - guestSmooth.y) * alpha;
+      }
+      guestEl.style.transform = `translate(${r.left + guestSmooth.x * r.width - 3}px, ${r.top + guestSmooth.y * r.height - 2}px)`;
+    } else {
+      guestSmooth.init = false;
+    }
   } else if (type === T.SCREEN) {   // настройки экрана стола: нам — часы заставки (есть ли, где, ширина стола)
     try {
       const c = JSON.parse(body.toString());
@@ -506,6 +1063,7 @@ function handle(me, type, body) {
       setClock(clockOn, 0);
     } catch {}
   } else if (type === T.WALLPAPER) {   // обои стола — заставке: помнятся до следующего запуска
+    if (body.length < 16) return;
     const hash = body.subarray(0, 16).toString().replace(/\0+$/, ''), jpeg = body.subarray(16);
     if (hash !== wallHash) {
       wallHash = hash;
@@ -517,21 +1075,34 @@ function handle(me, type, body) {
       console.log(`обои заставки: ${jpeg.length ? Math.round(jpeg.length / 1024) + ' КБ' : 'нет (градиент)'}`);
     }
   } else if (type === T.AWAY) {   // метка кадра: стол уходит с экрана или возвращается — до её Video
+    if (body.length < 9) return;
     awayMarks.set(Number(body.readBigUInt64LE(0)), body[8]);
     if (awayMarks.size > 16) awayMarks.delete(awayMarks.keys().next().value);
   } else if (type === T.HELLO && off) {   // ждали тихо, а телефон ведёт сеанс (включили, пока он перезапускался)
     setOff(false);
   } else if (type === T.HELLO) {   // новый поток (новый сеанс или сменили, что смотрим): декодер — заново
-    const h = JSON.parse(body.toString());
+    let h;
+    try { h = JSON.parse(body.toString()); } catch { return; }
+    maybeAskUdp(me);
     if (h.gen && hello && h.gen <= hello.gen && h.gen > hello.gen - 1000) return;   // копия по другому пути
-    hello = h;
+    hello = {
+      ...h,
+      fullRange: Boolean(h.fullRange),
+      bitDepth: h.bitDepth === 10 ? 10 : 8,
+      maxWidth: Number.isFinite(Number(h.maxWidth)) && Number(h.maxWidth) > 0 ? Number(h.maxWidth) : 1920,
+      hevc10: Boolean(h.hevc10),
+    };
     // холст — нового размера с первым кадром нового потока (draw): иначе на смене формы стола он на миг пустел
     resetDecoder();
     status('');
     entering = true;   // первый кадр потока — на экран: заставка (если она есть) тает, телефону — Reveal
+    // Если сервер подтвердил поддержку 10-bit HEVC (hevc10: true), а первый Want ушёл с bitDepth=8 — дозапрашиваем 10-bit.
+    if (IS_WINDOWS && active && !off && hello.hevc10 && wantBitDepth(currentPreset()) === 10) {
+      wantVideo();
+    }
     // окно — под то, что смотрим, только когда это сменилось (не при переходе кабель ↔ Wi-Fi: размер — как был)
     const mode = hello.mode || 'phone';
-    const fit = IS_WINDOWS && mode === 'phone' ? [mode, hello.width, hello.height].join(':') : mode;
+    const fit = IS_WINDOWS ? [mode, hello.width, hello.height].join(':') : mode;
     if (fit !== fitted) {
       fitted = fit;
       ipcRenderer.send('fit', mode, { width: hello.width, height: hello.height });
@@ -539,25 +1110,21 @@ function handle(me, type, body) {
       syncDesk(false);   // стол не той формы, что окно (телефон перезапускали) — поправить
     }
   } else if (type === T.VIDEO) {
+    if (body.length <= 17) return;
     // кадр — по всем путям: первая копия, вторая (метка захвата не новее) — мимо
-    me.videos = (me.videos || 0) + 1;
-    const capture = Number(body.readBigUInt64LE(0));
-    if (capture > lastCapture || lastCapture - capture >= 10e6) me.first = (me.first || 0) + 1;
-    // (часы телефона пошли заново — перезагрузился — метка «в прошлом» на много секунд: это не копия)
-    if (capture <= lastCapture && lastCapture - capture < 10e6) return;
-    lastCapture = capture;
-    onVideo(body);
+    deliverVideo(me, body);
   }
 }
 let lastCapture = 0;
 
 // ---------- видео ----------
 
-let decoderRetry = null, decodeFailed = false;
+let decoderRetry = null, decodeFailed = false, h264SwFallback = false, activeCodec = '', configuredCodec = '';
 
 function resetDecoder() {
   if (decoder && decoder.state !== 'closed') decoder.close();
   decoder = null;
+  configuredCodec = '';
   clearTimeout(decoderRetry);
   decoderRetry = null;
   decodeFailed = false;
@@ -575,10 +1142,17 @@ function decoderError(error, codec) {
     return;
   }
   decodeFailed = true;
-  if (isHevc(codec) && wantedCodec === 'hevc') {
+  if (isHevc10(codec) && !hevc10Failed) {
+    hevc10Failed = true;
+    status('10-bit HEVC недоступен. Переключаюсь на 8-bit HEVC…');
+    wantVideo(true);
+  } else if (isHevc(codec) && wantedCodec === 'hevc') {
     wantedCodec = 'h264';
     status('HEVC недоступен. Запрашиваю H.264…');
-    wantVideo();
+    wantVideo(true);
+  } else if (!isHevc(codec) && !h264SwFallback) {
+    h264SwFallback = true;
+    status('Аппаратный H.264 недоступен. Переключаюсь на резервный декодер…');
   } else {
     status(isHevc(codec) ? 'HEVC недоступен. Кодек общий для всех экранов'
       : 'Ошибка декодирования H.264. Запрашиваю опорный кадр…');
@@ -595,15 +1169,17 @@ function configure(codec) {
     error: (error) => { if (decoder === current) decoderError(error, codec); },
   });
   decoder = current;
-  // H.264 на Windows может декодироваться программно, если профиль недоступен с ускорением.
-  const acceleration = IS_WINDOWS && !isHevc(codec) ? 'no-preference' : 'prefer-hardware';
-  decoder.configure(decoderConfig(codec, IS_WINDOWS ? hello : null, acceleration));
+  configuredCodec = codec;
+  activeCodec = isHevc10(codec) ? 'HEVC 10b' : isHevc(codec) ? 'HEVC' : 'H.264';
+  const acceleration = IS_WINDOWS && !isHevc(codec) && h264SwFallback ? 'no-preference' : 'prefer-hardware';
+  const frameCfg = IS_WINDOWS ? hello : (hello ? { fullRange: hello.fullRange } : null);
+  decoder.configure(decoderConfig(codec, frameCfg, acceleration));
 }
 
 // NAOMI_MIRROR_DUMP=файл.h264 — принятый поток (первые копии кадров), как есть: разобрать ffmpeg (качество кадров)
 const DUMP = process.env.NAOMI_MIRROR_DUMP;
 if (DUMP) fs.writeFileSync(DUMP, Buffer.alloc(0));
-let lastVideo = null;
+let lastVideo = null, lastQueueKeyReqMs = 0;
 function onVideo(body) {
   if (DUMP) fs.appendFileSync(DUMP, body.subarray(17));
   const capture = Number(body.readBigUInt64LE(0));
@@ -611,9 +1187,32 @@ function onVideo(body) {
   const key = body[16] & 1;
   const data = body.subarray(17);
   stats.bytes += data.length;
-  if (waitingKey && (!key || decoderRetry)) return;
+  if (waitingKey && !key) return;
+  if (waitingKey && key && decoderRetry) {
+    clearTimeout(decoderRetry);
+    decoderRetry = null;
+  }
+  if (decoder && decoder.decodeQueueSize > 4 && !key) {
+    waitingKey = true;
+    stats.skipped++;
+    const nowMs = performance.now();
+    if (nowMs - lastQueueKeyReqMs >= 500) {
+      lastQueueKeyReqMs = nowMs;
+      send(T.KEYFRAME);
+    }
+    return;
+  }
+  const advertised = hello?.bitDepth === 10 && isHevc(hello?.codec) ? HEVC10_CODEC : hello?.codec;
   try {
-    if (!decoder) configure(annexBCodec(data, hello?.codec));
+    if (!decoder) {
+      configure(annexBCodec(data, advertised));
+    } else if (key) {
+      const detected = annexBCodec(data, advertised);
+      if (detected !== configuredCodec) {
+        resetDecoder();
+        configure(detected);
+      }
+    }
     waitingKey = false;
     const recv = nowUs();
     // провал связи: кадр пришёл позже, чем был снят после прошлого (в движении — кадры идут подряд)
@@ -624,7 +1223,7 @@ function onVideo(body) {
     if (pending.size > 30) pending.delete(pending.keys().next().value);
     decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: capture, data }));
   } catch (error) {
-    decoderError(error, annexBCodec(data, hello?.codec));
+    decoderError(error, annexBCodec(data, advertised));
   }
 }
 
@@ -645,13 +1244,26 @@ function trace(item, drawn) {
 // больше чем на LAG кадров: старшие выбрасываются, задержка не копится. Экран обновляется реже, чем идут кадры
 // (60 Гц при 90 к/с), — всегда самый свежий.
 const LAG = 3;
-const queue = [];          // распакованные, ждут своего обновления экрана
+const queue = [];          // распакованные, ждут своего обновления экрана (по Wi-Fi)
 let ticking = false, lastTick = 0, tickMs = 8.3;
 function onFrame(frame) {
   const info = pending.get(frame.timestamp);
   pending.delete(frame.timestamp);
-  queue.push({ frame, info, decoded: nowUs() });
-  const keep = tickMs > 1000 / ((hello && hello.fps) || 90) + 1 ? 1 : LAG;
+  const item = { frame, info, decoded: nowUs() };
+  // По кабелю на Windows не держим очередь кадров (LAG=3 добавляла до 50 мс) и не ждём лишний rAF —
+  // сразу отдаём свежий кадр в WebGL2 swapchain для ближайшего vsync.
+  if (IS_WINDOWS && isWired()) {
+    while (queue.length) {
+      const old = queue.shift();
+      trace(old, 0);
+      old.frame.close();
+      stats.skipped++;
+    }
+    draw(item);
+    return;
+  }
+  queue.push(item);
+  const keep = isWired() || tickMs > 1000 / ((hello && hello.fps) || 90) + 1 ? 1 : LAG;
   while (queue.length > keep) {
     const old = queue.shift();
     trace(old, 0);
@@ -675,23 +1287,24 @@ function tick(t) {
 
 function draw(item) {
   const { frame, info } = item;
-  if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-    canvas.width = frame.displayWidth;
-    canvas.height = frame.displayHeight;
+  const ts = frame.timestamp;
+  try {
+    renderer.draw(frame, hello?.bitDepth === 10 || isHevc10(configuredCodec));
+  } finally {
+    frame.close();
   }
-  ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
   const drawn = nowUs();
   trace(item, drawn);
   if (info && offsetUs !== null) {
-    const captured = frame.timestamp - offsetUs;   // захват кадра — по часам Mac
-    stats.add('phone', (info.encoded - frame.timestamp) / 1000);
+    const captured = ts - offsetUs;   // захват кадра — по часам ПК
+    stats.add('phone', (info.encoded - ts) / 1000);
     stats.add('net', (info.recv - info.encoded + offsetUs) / 1000);
     stats.add('decode', (item.decoded - info.recv) / 1000);
+    stats.add('draw', (drawn - item.decoded) / 1000);
     stats.add('total', (drawn - captured) / 1000);
   }
-  const mark = awayMarks.get(frame.timestamp);
-  awayMarks.delete(frame.timestamp);
-  frame.close();
+  const mark = awayMarks.get(ts);
+  awayMarks.delete(ts);
   stats.frames++;
   if (!shown || decodeFailed) {
     shown = true;
@@ -737,14 +1350,19 @@ setInterval(() => {
   const s = stats.series;
   const spare = [...paths.values()].find((p) => p !== active && p.ready && Date.now() - p.lastData < 600);
   // кадров по каждому пути за секунду: пришло / из них первыми
-  const per = [...paths.values()].map((p) => `${p.way} ${p.videos || 0}/${p.first || 0}`).join(', ');
+  const per = [...paths.values()].map((p) => {
+    const udpTag = p.udpRx ? `+UDP${p.udpReasm?.stats.nacksSent ? ` nack:${p.udpReasm.stats.nacksSent}` : ''}` : '';
+    return `${p.way}${udpTag} ${p.videos || 0}/${p.first || 0}`;
+  }).join(', ');
   paths.forEach((p) => { p.videos = 0; p.first = 0; });
-  const line = `${desktop() ? 'стол' : IS_WINDOWS ? 'планшет' : 'телефон'} ${hello ? `${hello.width}×${hello.height}` : '…'} · ${via}`
+  const dst = renderer.dstSize();
+  const res = hello ? `${hello.width}×${hello.height}${dst ? `→${dst}` : ''}${hello.fullRange ? ' Full' : ''}` : '…';
+  const line = `${desktop() ? 'стол' : IS_WINDOWS ? 'планшет' : 'телефон'} ${res} · ${activeCodec || '…'}/${renderer.hudDetail()} · ${via}`
     + `${spare ? ` (запасной: ${spare.way}, пинг ${f1(spare.rtt / 1000)} мс)` : ''} · ${Math.round(stats.frames / sec)} к/с · `
     + `${f1(stats.bytes * 8 / sec / 1e6)} Мбит/с\n`
     + `телефон (кадр → сжат) ${f1(median(s.phone))} мс\n`
     + `связь ${f1(median(s.net))} мс · провал до ${f1(stats.stall)} мс · пинг ${f1(stats.rtt / 1000)} мс\n`
-    + `распаковка ${f1(median(s.decode))} мс\n`
+    + `распаковка ${f1(median(s.decode))} мс · вывод ${f1(median(s.draw))} мс\n`
     + `итого до ${PLATFORM_NAME} ${f1(median(s.total))} мс · не показано ${stats.skipped}\n`
     + `кадры по путям (пришло / первыми): ${per}`
     + (awdl ? '\nAWDL Mac включён: провалы связи ~90 мс раз в 0,5 с' : '');
@@ -760,9 +1378,10 @@ setInterval(() => {
 
 // ---------- ввод ----------
 
-// где на холсте сам кадр: он вписан в окно со своими пропорциями (object-fit: contain)
+// где на холсте сам кадр: в WebGL2 — строго по gl.viewport (contain), в 2D — по object-fit: contain
 function frameRect() {
   const r = canvas.getBoundingClientRect();
+  if (renderer.frameRect) return renderer.frameRect(r, hello);
   const k = Math.min(r.width / canvas.width, r.height / canvas.height);
   const w = canvas.width * k, h = canvas.height * k;
   return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, width: w, height: h };
@@ -770,6 +1389,7 @@ function frameRect() {
 
 function norm(e) {
   const r = frameRect();
+  if (!(r.width > 0 && r.height > 0)) return [0.5, 0.5];
   return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height];
 }
 
@@ -785,14 +1405,42 @@ function touch(phase, x, y) {
 // Рабочий стол — мышь как мышь: каждое движение (и без кнопок — наведение), кнопки (1 — левая, 2 — правая,
 // 4 — средняя). Экран телефона — мышь как палец: нажал — коснулся, повёл, отпустил.
 let buttons = 0;
-function pointer(e) {
-  const [x, y] = norm(e);
+function pointerXY(x, y, modsByte) {
   const b = Buffer.alloc(9);
-  // и Shift, Ctrl (⌘), Alt — выделение с Ctrl и Shift в «Файлах»
-  b[0] = buttons | (e.shiftKey ? 16 : 0) | (e.ctrlKey || (IS_MAC && e.metaKey) ? 32 : 0) | (e.altKey ? 64 : 0);
+  b[0] = modsByte;
   b.writeFloatLE(x, 1);
   b.writeFloatLE(y, 5);
   send(T.POINTER, b);
+}
+function pointerMods(e) {
+  return buttons | (e.shiftKey ? 16 : 0) | (e.ctrlKey || (IS_MAC && e.metaKey) ? 32 : 0) | (e.altKey ? 64 : 0);
+}
+function pointer(e) {
+  const [x, y] = norm(e);
+  pointerXY(x, y, pointerMods(e));
+}
+// Схлопываем высокочастотные движения мыши (до 1000 Гц на Windows) до ≤250 Гц без задержки первого и последнего шага:
+// клики, отпускания, колесо и клавиши уходят мгновенно (0 мс).
+let pendingMove = null, lastMoveMs = 0, moveTimer = null;
+function flushMove() {
+  if (moveTimer) { clearTimeout(moveTimer); moveTimer = null; }
+  if (!pendingMove) return;
+  const m = pendingMove;
+  pendingMove = null;
+  lastMoveMs = performance.now();
+  if (m.desk) pointerXY(m.x, m.y, m.mods);
+  else touch(1, m.x, m.y);
+}
+function queueMove(desk, x, y, modsByte) {
+  const now = performance.now();
+  if (now - lastMoveMs >= 4 && !moveTimer) {
+    lastMoveMs = now;
+    if (desk) pointerXY(x, y, modsByte);
+    else touch(1, x, y);
+    return;
+  }
+  pendingMove = { desk, x, y, mods: modsByte };
+  if (!moveTimer) moveTimer = setTimeout(flushMove, Math.max(1, 4 - (now - lastMoveMs)));
 }
 
 let touchId = null;
@@ -800,6 +1448,7 @@ canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('pointerdown', (e) => {
   if (e.pointerType === 'touch' && !e.isPrimary) return;
   if (wake()) return;   // заставка: щелчок — «стол сюда»
+  flushMove();
   if (desktop()) {
     canvas.setPointerCapture(e.pointerId);
     buttons = e.buttons & 7;
@@ -814,18 +1463,27 @@ canvas.addEventListener('pointerdown', (e) => {
 canvas.addEventListener('pointermove', (e) => {
   if (e.pointerType === 'touch' && !e.isPrimary) return;
   guestEl.style.display = 'none';   // своя мышь в окне — чужая стрелка не нужна
-  // все точки между кадрами Chromium — скорость пальца и ход мыши точнее
   const all = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+  const latest = all.length ? all[all.length - 1] : e;
   if (desktop()) {
-    buttons = e.buttons & 7;
-    for (const p of all.length ? all : [e]) pointer(p);
+    const nextButtons = e.buttons & 7;
+    if (nextButtons !== buttons) {
+      flushMove();
+      buttons = nextButtons;
+      pointer(latest);
+      return;
+    }
+    const [x, y] = norm(latest);
+    queueMove(true, x, y, pointerMods(latest));
     return;
   }
   if (touchId !== e.pointerId) return;
-  for (const p of all.length ? all : [e]) touch(1, ...norm(p));
+  const [x, y] = norm(latest);
+  queueMove(false, x, y, 0);
 });
 const lift = (phase) => (e) => {
   if (e.pointerType === 'touch' && !e.isPrimary) return;
+  flushMove();
   if (desktop()) {
     if (phase === 3 && !buttons) return;
     buttons = phase === 3 ? 0 : e.buttons & 7;
@@ -855,6 +1513,7 @@ canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
   if (e.ctrlKey) return;   // щипок трекпада — не прокрутка
   const r = frameRect();
+  if (!(r.width > 0 && r.height > 0)) return;
   const units = e.deltaMode === 1 ? [16, 16] : e.deltaMode === 2 ? [r.width, r.height] : [1, 1];
   if (!wheelEnd) wheelAt = norm(e);
   scroll(wheelAt[0], wheelAt[1], (e.deltaX * units[0]) / r.width, (e.deltaY * units[1]) / r.height, 1);
@@ -996,6 +1655,16 @@ function onDesktopKey(e, down) {
 }
 
 window.addEventListener('blur', () => {
+  flushMove();
+  pendingMove = null;
+  if (buttons) {
+    buttons = 0;
+    pointerXY(0.5, 0.5, 0);
+  }
+  if (touchId !== null) {
+    touchId = null;
+    touch(3, 0.5, 0.5);
+  }
   heldKeys.forEach((args) => { if (args) key(false, ...args); });
   heldKeys.clear();
 });
@@ -1005,7 +1674,10 @@ window.addEventListener('keyup', (e) => onKey(e, false));
 
 if (process.env.NAOMI_MIRROR_HUD) document.body.classList.add('hud');
 async function start() {
-  if (IS_WINDOWS) wantedCodec = await windowsCodec(globalThis.VideoDecoder);
+  if (IS_WINDOWS) {
+    wantedCodec = await windowsCodec(globalThis.VideoDecoder);
+    hevc10Supported = wantedCodec === 'hevc' && await checkHevc10Support(globalThis.VideoDecoder);
+  }
   keepRoute();
   setInterval(keepRoute, 100);
   setInterval(() => paths.forEach((p) => { if (!p.quiet) pingOn(p); }), 100);

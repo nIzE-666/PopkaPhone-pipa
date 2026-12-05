@@ -2,8 +2,15 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { test } = require('node:test');
 const { connectionOptions, sshArguments } = require('../connection');
-const { message, input, readMessages } = require('../protocol');
-const { annexBCodec, decoderConfig, HEVC_CODEC, windowsCodec } = require('../video');
+const {
+  message, input, readMessages,
+  UDP_VIDEO_HEADER, UDP_FLAG_KEY, UDP_FLAG_HEVC,
+  parseUdpOffer, buildUdpHello, buildUdpNack, parseUdpVideoPacket, UdpReassembler,
+} = require('../protocol');
+const {
+  annexBCodec, checkHevc10Support, decoderConfig, HEVC_CODEC, HEVC10_CODEC, isHevc10, windowsCodec,
+} = require('../video');
+const { fitSize, defaultPrefs, sanitizePrefs } = require('../main');
 
 test('ADB and Wi-Fi use the same framing and input sequence numbers', () => {
   const frame = message(21, input(0x01020304, 15, Buffer.from([2])));
@@ -25,8 +32,9 @@ test('ADB and Wi-Fi use the same framing and input sequence numbers', () => {
 test('Windows uses the forwarded loopback port and leaves SSH on the device stream port', () => {
   const env = { NAOMI_MIRROR_USB_PORT: '39411', NAOMI_MIRROR_HOST: '192.0.2.42', NAOMI_MIRROR_PORT: '8479' };
   assert.deepEqual(connectionOptions(env, 'win32'), {
-    via: 'auto', host: '192.0.2.42', usbPort: 39411, port: 8479, cableNetwork: false,
+    via: 'auto', host: '192.0.2.42', usbPort: 39411, port: 8479, cableNetwork: false, udpMedia: true,
   });
+  assert.equal(connectionOptions({ ...env, NAOMI_MIRROR_UDP: '0' }, 'win32').udpMedia, false);
   assert.equal(connectionOptions({ ...env, NAOMI_MIRROR_VIA: 'wifi' }, 'win32').usbPort, null);
   assert.equal(connectionOptions({ NAOMI_MIRROR_PORT: '99999' }, 'win32').port, 8478);
   assert.equal(connectionOptions({}, 'darwin').cableNetwork, true);
@@ -69,4 +77,180 @@ test('Windows asks for HEVC only when WebCodecs supports the tablet frame', asyn
   assert.equal(await windowsCodec({ isConfigSupported: async (cfg) => ({ supported: cfg.codec === HEVC_CODEC }) }), 'hevc');
   assert.equal(await windowsCodec({ isConfigSupported: async () => ({ supported: false }) }), 'h264');
   assert.equal(await windowsCodec(undefined), 'h264');
+});
+
+test('Annex B distinguishes HEVC Main 8-bit from Main 10 and decoderConfig passes fullRange', () => {
+  const hevcMain10VpsSps = Buffer.from(
+    '0000000140010c01ffff02200000030090000003000003009cac09'
+    + '0000000142010102200000030090000003000003009ca00a080c81'
+    + '000000014401c0f2f03c90',
+    'hex',
+  );
+  assert.equal(annexBCodec(hevcMain10VpsSps, HEVC_CODEC), HEVC10_CODEC);
+  assert.equal(annexBCodec(hevcMain10VpsSps), HEVC10_CODEC);
+  assert.equal(isHevc10(HEVC10_CODEC), true);
+  assert.equal(isHevc10(HEVC_CODEC), false);
+  for (const start of ['000001', '00000001']) {
+    // SPS profile_idc=2 (Main 10, Main tier 0x02 and High tier 0x22)
+    assert.equal(annexBCodec(Buffer.from(start + '42010102200000', 'hex'), HEVC_CODEC), HEVC10_CODEC);
+    assert.equal(annexBCodec(Buffer.from(start + '42010122200000', 'hex'), HEVC_CODEC), HEVC10_CODEC);
+    // SPS profile_idc=0 with compatibility flag bit 2 (Main 10 only)
+    assert.equal(annexBCodec(Buffer.from(start + '42010100200000', 'hex'), HEVC_CODEC), HEVC10_CODEC);
+    // SPS profile_idc=1 (Main 8-bit)
+    assert.equal(annexBCodec(Buffer.from(start + '42010101600000', 'hex'), HEVC10_CODEC), HEVC_CODEC);
+    // VPS-only Main 10
+    assert.equal(annexBCodec(Buffer.from(start + '40010c01ffff02200000', 'hex'), HEVC_CODEC), HEVC10_CODEC);
+  }
+  assert.equal(annexBCodec(Buffer.alloc(0), HEVC10_CODEC), HEVC10_CODEC);
+  assert.equal(annexBCodec(Buffer.alloc(0), 'hvc1.2.4.L153.B0'), HEVC10_CODEC);
+
+  const cfgLimited = decoderConfig(HEVC_CODEC, { width: 2160, height: 1350 });
+  assert.equal(cfgLimited.colorSpace.fullRange, false);
+  const cfgFull = decoderConfig(HEVC10_CODEC, { width: 2880, height: 1800, fullRange: true });
+  assert.equal(cfgFull.colorSpace.fullRange, true);
+  assert.equal(cfgFull.codec, HEVC10_CODEC);
+  assert.equal(cfgFull.codedWidth, 2880);
+  assert.equal(cfgFull.codedHeight, 1800);
+});
+
+test('checkHevc10Support checks hardware Main 10 decoding safely', async () => {
+  let seenConfig = null;
+  const supported = await checkHevc10Support({
+    isConfigSupported: async (cfg) => {
+      seenConfig = cfg;
+      return { supported: cfg.codec === HEVC10_CODEC && cfg.hardwareAcceleration === 'prefer-hardware' };
+    },
+  });
+  assert.equal(supported, true);
+  assert.equal(seenConfig.codec, HEVC10_CODEC);
+  assert.equal(seenConfig.hardwareAcceleration, 'prefer-hardware');
+  assert.equal(await checkHevc10Support({ isConfigSupported: async () => ({ supported: false }) }), false);
+  assert.equal(await checkHevc10Support({ isConfigSupported: async () => { throw new Error('boom'); } }), false);
+  assert.equal(await checkHevc10Support(undefined), false);
+});
+
+test('fitSize aligns 1:1 physical pixels cleanly across Windows DPI scale factors 1.0, 1.25, 1.5, 2.0', () => {
+  const opts = { isWindows: true };
+  // 1440×900 must map strictly 1:1 to physical pixels on 100%, 125%, 150%, 200% displays (never 1472×920 blur).
+  const cases1440 = [
+    { scaleFactor: 1.0,  workAreaSize: { width: 1920, height: 1032 }, expect: { width: 1440, height: 900 } },
+    { scaleFactor: 1.25, workAreaSize: { width: 1536, height: 816 },  expect: { width: 1152, height: 720 } },
+    { scaleFactor: 1.5,  workAreaSize: { width: 1280, height: 672 },  expect: { width: 960,  height: 600 } },
+    { scaleFactor: 1.5,  workAreaSize: { width: 1707, height: 912 },  expect: { width: 960,  height: 600 } },
+    { scaleFactor: 2.0,  workAreaSize: { width: 1920, height: 1032 }, expect: { width: 720,  height: 450 } },
+  ];
+  for (const c of cases1440) {
+    const res11 = fitSize('phone', { width: 1440, height: 900 }, c, '1:1', opts);
+    assert.deepEqual(res11, c.expect);
+    assert.equal(Math.round(res11.width * c.scaleFactor), 1440);
+    assert.equal(Math.round(res11.height * c.scaleFactor), 900);
+    // 'fit' mode also lands cleanly at 1:1 when 1440×900 fits in workArea.
+    assert.deepEqual(fitSize('phone', { width: 1440, height: 900 }, c, 'fit', opts), c.expect);
+  }
+
+  // 2160×1350 on 4K @ 150% and 200% lands 1:1 in physical pixels.
+  assert.deepEqual(
+    fitSize('phone', { width: 2160, height: 1350 }, { scaleFactor: 1.5, workAreaSize: { width: 2560, height: 1392 } }, '1:1', opts),
+    { width: 1440, height: 900 },
+  );
+  assert.deepEqual(
+    fitSize('phone', { width: 2160, height: 1350 }, { scaleFactor: 2.0, workAreaSize: { width: 1920, height: 1032 } }, '1:1', opts),
+    { width: 1080, height: 675 },
+  );
+
+  // 2880×1800 on 4K @ 150% and 200% lands 1:1; on 1080p @ 100%/125% uses exact 2:1 supersampling in 1:1 mode.
+  assert.deepEqual(
+    fitSize('phone', { width: 2880, height: 1800 }, { scaleFactor: 1.5, workAreaSize: { width: 2560, height: 1392 } }, '1:1', opts),
+    { width: 1920, height: 1200 },
+  );
+  assert.deepEqual(
+    fitSize('phone', { width: 2880, height: 1800 }, { scaleFactor: 2.0, workAreaSize: { width: 1920, height: 1032 } }, '1:1', opts),
+    { width: 1440, height: 900 },
+  );
+  assert.deepEqual(
+    fitSize('phone', { width: 2880, height: 1800 }, { scaleFactor: 1.0, workAreaSize: { width: 1920, height: 1032 } }, '1:1', opts),
+    { width: 1440, height: 900 },
+  );
+  assert.deepEqual(
+    fitSize('phone', { width: 2880, height: 1800 }, { scaleFactor: 1.25, workAreaSize: { width: 1536, height: 816 } }, '1:1', opts),
+    { width: 1152, height: 720 },
+  );
+});
+
+test('prefs default to sharp120 / auto 10-bit / CAS 0.45 / fit and sanitize invalid values', () => {
+  assert.deepEqual(defaultPrefs(), { preset: 'sharp120', hevc10: 'auto', sharpness: 0.45, windowMode: 'fit' });
+  assert.deepEqual(sanitizePrefs({ preset: 'ultra', hevc10: 'off', sharpness: 0.3, windowMode: '1:1' }),
+    { preset: 'ultra', hevc10: 'off', sharpness: 0.3, windowMode: '1:1' });
+  assert.deepEqual(sanitizePrefs({ preset: 'bogus', hevc10: 'yes', sharpness: 'NaN', windowMode: 'bad' }),
+    { preset: 'sharp120', hevc10: 'auto', sharpness: 0.45, windowMode: 'fit' });
+});
+
+test('Wi-Fi UDP offer, fragment reassembly, selective NACK, and stale frame drop', () => {
+  const token = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
+  const offerBody = Buffer.alloc(22);
+  offerBody[0] = 192; offerBody[1] = 0; offerBody[2] = 2; offerBody[3] = 42;
+  offerBody.writeUInt16LE(45678, 4);
+  token.copy(offerBody, 6);
+  const offer = parseUdpOffer(offerBody);
+  assert.equal(offer.ip, '192.0.2.42');
+  assert.equal(offer.port, 45678);
+  assert.deepEqual(offer.token, token);
+  assert.equal(parseUdpOffer(Buffer.alloc(10)), null);
+
+  const helloPkt = buildUdpHello(token);
+  assert.equal(helloPkt.length, 18);
+  assert.equal(helloPkt.subarray(0, 2).toString(), 'NH');
+  assert.deepEqual(helloPkt.subarray(2), token);
+
+  const nackPkt = buildUdpNack(token, 42, [1, 3]);
+  assert.equal(nackPkt.subarray(0, 2).toString(), 'NK');
+  assert.deepEqual(nackPkt.subarray(2, 6), token.subarray(0, 4));
+  assert.equal(nackPkt.readUInt32LE(6), 42);
+  assert.equal(nackPkt.readUInt16LE(10), 2);
+  assert.equal(nackPkt.readUInt16LE(12), 1);
+  assert.equal(nackPkt.readUInt16LE(14), 3);
+
+  const makeFrag = (frameId, fragIdx, fragCnt, flags, capUs, encUs, payload) => {
+    const b = Buffer.alloc(UDP_VIDEO_HEADER + payload.length);
+    b[0] = 0x4e; b[1] = 0x55;
+    token.copy(b, 2, 0, 4);
+    b.writeUInt32LE(frameId, 6);
+    b.writeUInt16LE(fragIdx, 10);
+    b.writeUInt16LE(fragCnt, 12);
+    b[14] = flags;
+    b.writeBigUInt64LE(BigInt(capUs), 15);
+    b.writeBigUInt64LE(BigInt(encUs), 23);
+    payload.copy(b, UDP_VIDEO_HEADER);
+    return b;
+  };
+
+  const reasm = new UdpReassembler({ nackAfterMs: 12, nackRepeatMs: 15, maxNacks: 2, dropAfterMs: 70 });
+  const p0 = parseUdpVideoPacket(makeFrag(10, 0, 3, UDP_FLAG_KEY | UDP_FLAG_HEVC, 1000, 1200, Buffer.from('AAA')), token);
+  const p2 = parseUdpVideoPacket(makeFrag(10, 2, 3, UDP_FLAG_KEY | UDP_FLAG_HEVC, 1000, 1200, Buffer.from('CCC')), token);
+  assert.equal(parseUdpVideoPacket(makeFrag(10, 0, 3, 1, 1, 1, Buffer.from('X')), Buffer.alloc(16, 0xff)), null);
+  assert.equal(reasm.onPacket(p0, 100), null);
+  assert.equal(reasm.onPacket(p2, 102), null);
+
+  const nacks = [];
+  let keyReqs = 0;
+  reasm.tick(115, (fid, miss) => nacks.push([fid, miss]), () => { keyReqs++; });
+  assert.deepEqual(nacks, [[10, [1]]]);
+  assert.equal(keyReqs, 0);
+
+  // Missing fragment 1 arrives after selective NACK -> frame completes
+  const p1 = parseUdpVideoPacket(makeFrag(10, 1, 3, UDP_FLAG_KEY | UDP_FLAG_HEVC, 1000, 1200, Buffer.from('BBB')), token);
+  const done = reasm.onPacket(p1, 120);
+  assert.ok(done);
+  assert.equal(done.frameId, 10);
+  assert.equal(done.body.readBigUInt64LE(0), 1000n);
+  assert.equal(done.body.readBigUInt64LE(8), 1200n);
+  assert.equal(done.body[16], 1);
+  assert.equal(done.body.subarray(17).toString(), 'AAABBBCCC');
+
+  // Stale incomplete frame drops after 70ms and requests keyframe
+  const pDrop = parseUdpVideoPacket(makeFrag(11, 0, 2, 0, 2000, 2100, Buffer.from('DDD')), token);
+  assert.equal(reasm.onPacket(pDrop, 200), null);
+  reasm.tick(280, () => {}, () => { keyReqs++; });
+  assert.equal(keyReqs, 1);
+  assert.equal(reasm.stats.droppedFrames, 1);
 });

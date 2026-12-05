@@ -109,4 +109,6 @@ private:
     QVariantMap m_sysInfo;
     QString m_systemStatus;
     bool m_sysBusy = false;
+    bool m_sysRefreshing = false;
+    bool m_sysRefreshQueued = false;
 };

@@ -25,13 +25,17 @@ const char kKgsl[] = "/sys/class/kgsl/kgsl-3d0/";
 const char kStune[] = "/dev/stune";
 const char kShellGroup[] = "/dev/stune/shell";
 const char kShellBoost[] = "20";
+const char kShellBoostTablet[] = "15";
+const char kShellBoostInteraction[] = "20";
 const int kShellNice = -5;
 const char kAppGroup[] = "/dev/stune/top-app";
 const char kAppBoost[] = "10";
+const char kBackgroundGroup[] = "/dev/stune/background";
 const char kSkinCpuOffset[] = "/sys/devices/virtual/thermal/tz-by-name/skin-therm-cpu/offset";
 const char kSkinCpuShift[] = "-4000";
 const char kCpuLatency[] = "/dev/cpu_dma_latency";
 const qint32 kCpuLatencyUs = 100;
+const qint32 kInteractionLatencyUs = 80;
 const char kStore[] = "/userdata/naomi/state/perf.conf";
 const char kWakeLockName[] = "naomi-pipa";
 const char kScreenState[] = "/sys/class/thermal/thermal_message/screen_state";
@@ -72,6 +76,31 @@ bool hasActiveSshSession()
             return true;
     }
     return false;
+}
+
+uint findProcessByComm(const QByteArray &targetComm)
+{
+    const QDir proc(QStringLiteral("/proc"));
+    for (const QString &pid : proc.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        if (pid.isEmpty() || !pid.at(0).isDigit())
+            continue;
+        if (readFile(proc.filePath(pid + QStringLiteral("/comm"))) == targetComm)
+            return pid.toUInt();
+    }
+    return 0;
+}
+
+bool isProcessComm(uint pid, const QByteArray &targetComm)
+{
+    if (!pid)
+        return false;
+    return readFile(QStringLiteral("/proc/%1/comm").arg(pid)) == targetComm;
+}
+
+void writeFileIfChanged(const QString &path, const QByteArray &value, bool quiet = true)
+{
+    if (readFile(path) != value)
+        writeFile(path, value, quiet);
 }
 
 QString normalizeProfile(const QString &raw)
@@ -132,7 +161,11 @@ Perf::Perf(Gpu *gpu, QObject *parent)
     m_suspendTimer.setInterval(15000);
     connect(&m_suspendTimer, &QTimer::timeout, this, &Perf::tryDeepSuspend);
 
+    m_interactionTimer.setSingleShot(true);
+    connect(&m_interactionTimer, &QTimer::timeout, this, &Perf::endInteractionBoost);
+
     applyTabletProfile();
+    updateMemLatPolling(m_displayOn);
     updateWakeLock();
     pollThermal();
     m_thermalTimer.start();
@@ -140,6 +173,8 @@ Perf::Perf(Gpu *gpu, QObject *parent)
 
 Perf::~Perf()
 {
+    endInteractionBoost();
+    awake(false);
     if (m_wakeLockHeld)
         writeFile(QStringLiteral("/sys/power/wake_unlock"), kWakeLockName, true);
 }
@@ -171,9 +206,14 @@ void Perf::discoverTopology()
               [](const PolicyInfo &a, const PolicyInfo &b) { return a.firstCpu < b.firstCpu; });
 
     m_skinThermalPath = DeviceProfile::current().thermalPaths().skin;
+    if (!m_skinThermalPath.isEmpty()) {
+        QString typePath = m_skinThermalPath;
+        typePath.replace(QStringLiteral("/temp"), QStringLiteral("/type"));
+        m_isQuietTherm = (readFile(typePath) == "quiet_therm");
+    }
     m_gpuLevels = readFile(QLatin1String(kKgsl) + QStringLiteral("num_pwrlevels")).toInt();
-    qCInfo(lcPerf, "tablet topology: %d CPU clusters, %d GPU levels, skin=%s",
-           int(m_policies.size()), m_gpuLevels, qPrintable(m_skinThermalPath));
+    qCInfo(lcPerf, "tablet topology: %d CPU clusters, %d GPU levels, skin=%s (quiet_therm=%d)",
+           int(m_policies.size()), m_gpuLevels, qPrintable(m_skinThermalPath), int(m_isQuietTherm));
 }
 
 int Perf::pickCeilingKHz(const PolicyInfo &p, double ratio) const
@@ -189,6 +229,21 @@ int Perf::pickCeilingKHz(const PolicyInfo &p, double ratio) const
             break;
     }
     return std::max(p.minKHz, best);
+}
+
+int Perf::pickFloorKHz(const PolicyInfo &p, int targetKHz, int ceilingKHz) const
+{
+    const int cap = ceilingKHz > 0 ? std::min(p.maxKHz, ceilingKHz) : p.maxKHz;
+    if (targetKHz <= p.minKHz || p.freqs.isEmpty())
+        return std::min(std::max(p.minKHz, targetKHz), cap);
+    int chosen = cap;
+    for (int f : p.freqs) {
+        if (f >= targetKHz) {
+            chosen = f;
+            break;
+        }
+    }
+    return std::clamp(chosen, p.minKHz, cap);
 }
 
 void Perf::saveTabletState() const
@@ -211,43 +266,44 @@ void Perf::applyTabletProfile()
     // Потолки по кластерам (доля от cpuinfo_max_freq: [Little, Big, Prime]):
     // На SM8250 3.19 ГГц у Prime потребляет вдвое больше Вт чем 2.65 ГГц — в Балансе держим 85%.
     double ratios[3] = {1.0, 0.90, 0.85};
-    int sampleUs = 20000;
-    int upThresh = 70;
+    int sampleUs = 10000;
+    int upThresh = 60;
     int ioBusy = 1;
-    int downFactor = 2;
-    QByteArray boostFreq = "0:1171200";
-    int boostMs = 60;
+    int downFactor = 3;
+    QByteArray boostFreq = "0:1344000 4:1670400 7:1632000";
+    int boostMs = 150;
     int gpuMaxLvl = 0;   // 0 = max freq in kgsl
 
     if (prof == QLatin1String("eco")) {
         ratios[0] = 0.75; ratios[1] = 0.65; ratios[2] = 0.55;
         sampleUs = 30000; upThresh = 85; ioBusy = 0; downFactor = 1;
-        boostFreq = "0:0"; boostMs = 0;
+        boostFreq = "0:1036800 4:0"; boostMs = 40;
         gpuMaxLvl = m_gpuLevels > 4 ? 4 : 0;   // ~441 MHz cap on Adreno 650
     } else if (prof == QLatin1String("performance")) {
         ratios[0] = 1.0; ratios[1] = 1.0; ratios[2] = 1.0;
-        sampleUs = 10000; upThresh = 55; ioBusy = 1; downFactor = 4;
-        boostFreq = "0:1516800"; boostMs = 120;
+        sampleUs = 10000; upThresh = 50; ioBusy = 1; downFactor = 4;
+        boostFreq = "0:1516800 4:1862400 7:1977600"; boostMs = 200;
         gpuMaxLvl = 0;
     }
 
     // Ступенчатая термозащита по датчику корпуса (quiet_therm / skin-therm) поверх профиля
     if (therm >= 3) {
-        ratios[0] = std::min(ratios[0], 0.75);
-        ratios[1] = std::min(ratios[1], 0.55);
-        ratios[2] = std::min(ratios[2], 0.45);
-        gpuMaxLvl = std::max(gpuMaxLvl, m_gpuLevels > 5 ? 5 : 0);
+        ratios[0] = std::min(ratios[0], 0.80);
+        ratios[1] = std::min(ratios[1], 0.65);
+        ratios[2] = std::min(ratios[2], 0.55);
+        gpuMaxLvl = std::max(gpuMaxLvl, m_gpuLevels > 3 ? 3 : 0);
+        boostFreq = "0:0 4:0";
         boostMs = 0;
     } else if (therm == 2) {
-        ratios[0] = std::min(ratios[0], 0.90);
-        ratios[1] = std::min(ratios[1], 0.70);
-        ratios[2] = std::min(ratios[2], 0.60);
-        gpuMaxLvl = std::max(gpuMaxLvl, m_gpuLevels > 4 ? 4 : 0);
+        ratios[0] = std::min(ratios[0], 0.92);
+        ratios[1] = std::min(ratios[1], 0.78);
+        ratios[2] = std::min(ratios[2], 0.68);
+        gpuMaxLvl = std::max(gpuMaxLvl, m_gpuLevels > 2 ? 2 : 0);
         boostMs = std::min(boostMs, 40);
     } else if (therm == 1) {
-        ratios[1] = std::min(ratios[1], 0.85);
-        ratios[2] = std::min(ratios[2], 0.77);
-        gpuMaxLvl = std::max(gpuMaxLvl, m_gpuLevels > 2 ? 2 : 0);
+        ratios[1] = std::min(ratios[1], 0.88);
+        ratios[2] = std::min(ratios[2], 0.80);
+        gpuMaxLvl = std::max(gpuMaxLvl, m_gpuLevels > 1 ? 1 : 0);
     }
 
     for (int i = 0; i < m_policies.size(); ++i) {
@@ -276,8 +332,150 @@ void Perf::applyTabletProfile()
         writeFile(QLatin1String(kKgsl) + QStringLiteral("force_no_nap"), "0", true);
         writeFile(QLatin1String(kKgsl) + QStringLiteral("max_pwrlevel"),
                   QByteArray::number(std::clamp(gpuMaxLvl, 0, m_gpuLevels - 1)), true);
-        writeFile(QLatin1String(kKgsl) + QStringLiteral("min_pwrlevel"),
-                  QByteArray::number(m_gpuLevels - 1), true);
+        if (m_gpu)
+            m_gpu->reapply();
+        else
+            writeFile(QLatin1String(kKgsl) + QStringLiteral("min_pwrlevel"),
+                      QByteArray::number(m_gpuLevels - 1), true);
+    }
+
+    if (therm >= 3 && m_interactionActive) {
+        endInteractionBoost();
+    } else {
+        if (m_interactionActive)
+            applyInteractionFloors(true);
+        applyTabletSchedtune();
+    }
+}
+
+void Perf::applyInteractionFloors(bool on)
+{
+    if (!DeviceProfile::current().tablet)
+        return;
+
+    const QString prof = profile();
+    const int therm = thermalLevel();
+    const bool boost = on && m_displayOn && therm < 3 && prof != QLatin1String("eco");
+
+    if (m_gpuLevels > 0) {
+        if (boost) {
+            writeFileIfChanged(QLatin1String(kKgsl) + QStringLiteral("force_no_nap"), "1");
+            int desired = (prof == QLatin1String("performance")) ? 0 : 2; // 683 MHz (perf) / 525 MHz (balanced)
+            if (therm == 1)
+                desired = std::max(desired, 3); // 490 MHz
+            else if (therm >= 2)
+                desired = std::max(desired, 4); // 441 MHz
+            const int ceiling = readFile(QLatin1String(kKgsl) + QStringLiteral("max_pwrlevel")).toInt();
+            const int lvl = std::clamp(desired, std::max(0, ceiling), m_gpuLevels - 1);
+            writeFileIfChanged(QLatin1String(kKgsl) + QStringLiteral("min_pwrlevel"), QByteArray::number(lvl));
+        } else {
+            writeFileIfChanged(QLatin1String(kKgsl) + QStringLiteral("force_no_nap"), "0");
+            if (m_gpu)
+                m_gpu->reapply();
+            else
+                writeFileIfChanged(QLatin1String(kKgsl) + QStringLiteral("min_pwrlevel"),
+                                   QByteArray::number(m_gpuLevels - 1));
+        }
+    }
+
+    // На ядре Halium 4.19 pipa нет schedtune — во время касания/прокрутки поднимаем пол частот
+    // кластеров CPU, а через ~750 мс после окончания жеста возвращаем минимальные частоты покоя.
+    static constexpr int kBalFloors[3] = {1075200, 1478400, 1632000};
+    static constexpr int kPerfFloors[3] = {1344000, 1766400, 1977600};
+    static constexpr int kWarmFloors[3] = {883200, 1171200, 1190400};
+    const int *floorsKHz = (therm >= 2) ? kWarmFloors
+                         : (prof == QLatin1String("performance")) ? kPerfFloors
+                                                                  : kBalFloors;
+    for (int i = 0; i < m_policies.size(); ++i) {
+        const auto &p = m_policies.at(i);
+        if (p.minKHz <= 0)
+            continue;
+        int freq = p.minKHz;
+        if (boost) {
+            const int curMax = readFile(p.dir + QStringLiteral("/scaling_max_freq")).toInt();
+            freq = pickFloorKHz(p, floorsKHz[std::min(i, 2)], curMax);
+        }
+        writeFileIfChanged(p.dir + QStringLiteral("/scaling_min_freq"), QByteArray::number(freq));
+    }
+}
+
+void Perf::updateShellPid()
+{
+    static const QByteArray kShellComm = QByteArrayLiteral("naomi-shell");
+    if (calledFromDBus()) {
+        const uint callerPid = bus().interface()->servicePid(message().service()).value();
+        if (isProcessComm(callerPid, kShellComm)) {
+            m_shellPid = callerPid;
+            return;
+        }
+    }
+    if (!isProcessComm(m_shellPid, kShellComm))
+        m_shellPid = findProcessByComm(kShellComm);
+}
+
+void Perf::applyTabletSchedtune()
+{
+    if (!DeviceProfile::current().tablet || !QFile::exists(QLatin1String(kStune) + QStringLiteral("/schedtune.boost")))
+        return;
+
+    const bool active = m_displayOn;
+    const bool allowBoost = active && thermalLevel() < 3;
+    const QString shellDir = QLatin1String(kShellGroup);
+    if (QDir().mkpath(shellDir)) {
+        updateShellPid();
+        if (m_shellPid) {
+            const QByteArray cg = readFile(QStringLiteral("/proc/%1/cgroup").arg(m_shellPid));
+            if (!cg.contains(":schedtune:/shell") && !cg.contains("schedtune:/shell"))
+                writeFile(shellDir + QStringLiteral("/cgroup.procs"), QByteArray::number(m_shellPid), true);
+        }
+        writeFileIfChanged(shellDir + QStringLiteral("/schedtune.prefer_idle"), active ? "1" : "0");
+        if (QFile::exists(shellDir + QStringLiteral("/schedtune.prefer_high_cap")))
+            writeFileIfChanged(shellDir + QStringLiteral("/schedtune.prefer_high_cap"),
+                               (allowBoost && m_interactionActive) ? "1" : "0");
+        const QByteArray shellBoost = !allowBoost ? QByteArrayLiteral("0")
+                                    : m_interactionActive ? QByteArray(kShellBoostInteraction)
+                                                          : QByteArray(kShellBoostTablet);
+        writeFileIfChanged(shellDir + QStringLiteral("/schedtune.boost"), shellBoost);
+    }
+
+    const QString appDir = QLatin1String(kAppGroup);
+    if (QDir().mkpath(appDir)) {
+        writeFileIfChanged(appDir + QStringLiteral("/schedtune.prefer_idle"), active ? "1" : "0");
+        if (QFile::exists(appDir + QStringLiteral("/schedtune.prefer_high_cap")))
+            writeFileIfChanged(appDir + QStringLiteral("/schedtune.prefer_high_cap"), "0");
+        writeFileIfChanged(appDir + QStringLiteral("/schedtune.boost"), allowBoost ? QByteArray(kAppBoost) : QByteArrayLiteral("0"));
+    }
+
+    const QString bgDir = QLatin1String(kBackgroundGroup);
+    if (QDir(bgDir).exists()) {
+        writeFileIfChanged(bgDir + QStringLiteral("/schedtune.prefer_idle"), "0");
+        writeFileIfChanged(bgDir + QStringLiteral("/schedtune.boost"), "0");
+    }
+}
+
+void Perf::updateMemLatPolling(bool displayOn)
+{
+    if (!DeviceProfile::current().tablet)
+        return;
+    const QByteArray interval = displayOn ? QByteArrayLiteral("8") : QByteArrayLiteral("40");
+    const QDir dir(QStringLiteral("/sys/class/devfreq"));
+    for (const QString &entry : dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        const QString base = dir.filePath(entry);
+        if (readFile(base + QStringLiteral("/governor")) != "mem_latency")
+            continue;
+        writeFileIfChanged(base + QStringLiteral("/polling_interval"), interval);
+    }
+}
+
+void Perf::endInteractionBoost()
+{
+    m_interactionTimer.stop();
+    const bool wasActive = m_interactionActive;
+    m_interactionActive = false;
+    awake(false);
+    if (wasActive) {
+        applyInteractionFloors(false);
+        applyTabletSchedtune();
     }
 }
 
@@ -292,16 +490,24 @@ void Perf::pollThermal()
 
     const int cur = thermalLevel();
     int next = cur;
-    // Пороги с гистерезисом 2 °C (вход 39 / 42 / 45 °C, выход 37 / 40 / 43 °C)
-    if (tempC >= 45.0)
+    // quiet_therm на SM8250 (pipa) — термистор на плате рядом с контроллером зарядки/SoC:
+    // на быстрой зарядке показывает ~40 °C в покое и ~51 °C при обычном 1080p60-видео
+    // (при температуре батареи 38–41 °C и CPU 61–65 °C). Поэтому для quiet_therm пороги
+    // 50 / 56 / 62 °C (гистерезис 3 °C), а для наружного skin-therm — 39 / 42 / 45 °C (2 °C).
+    const double t1 = m_isQuietTherm ? 50.0 : 39.0;
+    const double t2 = m_isQuietTherm ? 56.0 : 42.0;
+    const double t3 = m_isQuietTherm ? 62.0 : 45.0;
+    const double hyst = m_isQuietTherm ? 3.0 : 2.0;
+
+    if (tempC >= t3)
         next = 3;
-    else if (tempC >= 42.0)
-        next = std::max(cur == 3 && tempC > 43.0 ? 3 : 2, 2);
-    else if (tempC >= 39.0)
-        next = (cur >= 2 && tempC > 40.0) ? 2 : 1;
-    else if (tempC < 37.0)
+    else if (tempC >= t2)
+        next = (cur == 3 && tempC > t3 - hyst) ? 3 : 2;
+    else if (tempC >= t1)
+        next = (cur >= 2 && tempC > t2 - hyst) ? 2 : 1;
+    else if (tempC < t1 - hyst)
         next = 0;
-    else if (cur >= 2 && tempC <= 40.0)
+    else if (cur >= 2 && tempC <= t2 - hyst)
         next = 1;
 
     if (next != cur) {
@@ -358,6 +564,7 @@ void Perf::tryDeepSuspend()
     if (writeFile(QStringLiteral("/sys/power/wake_lock"), kWakeLockName, true))
         m_wakeLockHeld = true;
     applyTabletProfile();
+    updateMemLatPolling(m_displayOn);
     updateWakeLock();
 }
 
@@ -398,8 +605,13 @@ void Perf::SetDisplayOn(bool on)
 {
     if (!DeviceProfile::current().tablet)
         return;
+    updateShellPid();
     m_displayOn = on;
     writeFile(QLatin1String(kScreenState), on ? "1" : "0", true);
+    if (!on)
+        endInteractionBoost();
+    applyTabletSchedtune();
+    updateMemLatPolling(on);
     if (on) {
         if (!m_thermalTimer.isActive())
             m_thermalTimer.start();
@@ -408,6 +620,41 @@ void Perf::SetDisplayOn(bool on)
         m_thermalTimer.stop();
     }
     updateWakeLock();
+}
+
+void Perf::setPlugged(bool plugged)
+{
+    if (!DeviceProfile::current().tablet)
+        return;
+    if (!m_displayOn) {
+        if (plugged) {
+            if (!m_thermalTimer.isActive())
+                m_thermalTimer.start();
+        } else {
+            m_thermalTimer.stop();
+        }
+    }
+    updateWakeLock();
+}
+
+void Perf::BoostInteraction(int ms)
+{
+    if (!DeviceProfile::current().tablet)
+        return;
+    if (ms <= 0 || !m_displayOn || thermalLevel() >= 3) {
+        endInteractionBoost();
+        return;
+    }
+    const int clampedMs = std::clamp(ms, 50, 2000);
+    updateShellPid();
+    const bool wasActive = m_interactionActive;
+    m_interactionActive = true;
+    awake(true, kInteractionLatencyUs);
+    if (!wasActive) {
+        applyInteractionFloors(true);
+        applyTabletSchedtune();
+    }
+    m_interactionTimer.start(clampedMs);
 }
 
 void Perf::HoldDesk(bool on)
@@ -433,7 +680,7 @@ void Perf::apply()
     if (on == desk())
         return;
     floors(on);
-    awake(on);
+    awake(on, kCpuLatencyUs);
     boostShell(on);
     boostApps(on);
     m_gpu->holdTop(on);
@@ -456,20 +703,26 @@ void Perf::floors(bool on)
     }
 }
 
-void Perf::awake(bool on)
+void Perf::awake(bool on, qint32 latencyUs)
 {
     if (!on) {
         m_cpuLatency.close();
+        m_cpuLatencyUs = 0;
         return;
     }
-    if (m_cpuLatency.isOpen())
+    if (m_cpuLatency.isOpen() && m_cpuLatencyUs == latencyUs)
         return;
+    if (m_cpuLatency.isOpen())
+        m_cpuLatency.close();
     m_cpuLatency.setFileName(QLatin1String(kCpuLatency));
     if (!m_cpuLatency.open(QIODevice::WriteOnly | QIODevice::Unbuffered)
-        || m_cpuLatency.write(reinterpret_cast<const char *>(&kCpuLatencyUs), sizeof kCpuLatencyUs) != sizeof kCpuLatencyUs) {
+        || m_cpuLatency.write(reinterpret_cast<const char *>(&latencyUs), sizeof latencyUs) != sizeof latencyUs) {
         qCWarning(lcPerf, "%s: %s — ядра спят как обычно", kCpuLatency, qPrintable(m_cpuLatency.errorString()));
         m_cpuLatency.close();
+        m_cpuLatencyUs = 0;
+        return;
     }
+    m_cpuLatencyUs = latencyUs;
 }
 
 void Perf::boostShell(bool on)

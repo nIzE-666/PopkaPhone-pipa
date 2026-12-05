@@ -49,6 +49,7 @@ public slots:
     Q_SCRIPTABLE void Forget(const QString &ssid);
     // держать радио без энергосбережения (true), пока зовущий на шине, или отпустить (false)
     Q_SCRIPTABLE void HoldAwake(bool on);
+    void setPlugged(bool plugged);
 
 signals:
     // reason: password (не подошёл или нужен), notfound, unsupported (WEP, 802.1X, OWE), timeout, error
@@ -95,4 +96,5 @@ private:
     QElapsedTimer m_listWanted;         // с последнего Scan()
     QSet<QString> m_holders;            // кто держит радио без сна (имена на шине)
     QDBusServiceWatcher m_holdWatch;    // ушёл с шины (и упал) — отпустить за него
+    bool m_plugged = false;             // питание от кабеля — отключает Wi-Fi power_save без конфликта с HoldAwake
 };

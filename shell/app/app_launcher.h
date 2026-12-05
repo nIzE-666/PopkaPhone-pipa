@@ -24,6 +24,7 @@ class AppLauncher : public QObject
     Q_OBJECT
 public:
     AppLauncher(const QString &waylandSocket, double density);
+    ~AppLauncher() override;
     // Закрыть все программы мягко (SIGTERM — успеют сохраниться), через 2 с — SIGKILL; затем allClosed().
     // Выход оболочки ждёт этого с живым циклом событий: программе Qt, чтобы выйти, нужен композитор.
     void closeAll();
@@ -54,6 +55,14 @@ public:
     // Заморозить или оттаять программы стола ядром (cgroup.freeze). Нет своей подгруппы (служба без Delegate=yes,
     // оболочка не службой) — ничего (в журнал — один раз, при запуске).
     void freezeDesk(bool on);
+    // Индивидуальная заморозка одного приложения в его собственной подгруппе cgroup v2 (per-app cgroup.freeze).
+    // Перед закрытием, показом или выходом оболочка обязана синхронно разморозить подгруппу (on = false).
+    Q_INVOKABLE bool freezeApp(qint64 pid, bool on);
+    Q_INVOKABLE bool isAppFrozen(qint64 pid) const;
+    Q_INVOKABLE void unfreezeAllApps();
+    Q_INVOKABLE bool setOomScoreAdj(qint64 pid, int score);
+    Q_INVOKABLE bool hasActiveAudioStream(qint64 pid) const;
+    void refreshAudioStreamsAsync();
     // Подъём программ стола на большие ядра (schedtune.boost группы /dev/stune/desk — её подключает shell-prepare):
     // стол смотрят (приставка, окно Mac) — да, нет — нет. Группы нет — ничего.
     void setDeskBoost(bool on);
@@ -70,11 +79,12 @@ signals:
     void exited(qint64 pid, const QString &app, int exitCode);
     // окно программы стола (Main.qml → Desktop.qml): QWaylandXdgToplevel и QWaylandXdgSurface
     void deskWindow(QObject *toplevel, QObject *xdgSurface);
+    void appFrozenChanged(qint64 pid, bool frozen);
     void allClosed();
 
 private:
     void finishClosing();
-    void releaseGroup(qint64 pid);
+    bool releaseGroup(qint64 pid);
     static bool writeFile(const QByteArray &path, const char *value);
 
     QWaylandCompositor *m_compositor = nullptr;
@@ -85,6 +95,9 @@ private:
     QByteArray m_deskGroup;   // каталог подгруппы программ стола в /sys/fs/cgroup; пусто — заморозки нет
     QByteArray m_appsGroup;   // подгруппа программ стола, которых не морозят (apps); пусто — нет
     QHash<qint64, QByteArray> m_groups;   // pid запущенной программы стола → её своя подгруппа
+    QSet<qint64> m_frozenApps;            // owner pid индивидуально замороженных подгрупп
+    QSet<qint64> m_audioOwners;           // owner pid с активным воспроизведением звука (PulseAudio)
+    bool m_audioRefreshing = false;
     int m_groupSeq = 0;
     bool m_deskFrozen = false;
     QByteArray m_boostGroup;  // группа schedtune программ стола (/dev/stune/desk); пусто — подъёма нет

@@ -1,13 +1,25 @@
 #include "keyboard_context.h"
 #include "keyboard_logic.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDBusConnection>
 #include <QGuiApplication>
-#include <QTimer>
 #include <QInputMethodEvent>
 #include <QInputMethodQueryEvent>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeyEvent>
+#include <QSettings>
+#include <QSocketNotifier>
+#include <QTimer>
+
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 namespace {
 KeyboardContext *g_instance = nullptr;
@@ -50,14 +62,66 @@ KeyboardContext::KeyboardContext()
 
 KeyboardContext::~KeyboardContext()
 {
+    closeVoiceSocket();
     if (g_instance == this)
         g_instance = nullptr;
 }
 
+void KeyboardContext::setManualOnly(bool enabled)
+{
+    if (m_manualOnly == enabled)
+        return;
+    m_manualOnly = enabled;
+    emit autoShowChanged();
+}
+
+void KeyboardContext::setAutoShow(bool enabled)
+{
+    setManualOnly(!enabled);
+    QSettings(QStringLiteral("naomi"), QStringLiteral("shell")).setValue(QStringLiteral("keyboard/autoShow"), enabled);
+}
+
+void KeyboardContext::initAutoShow(bool defaultEnabled)
+{
+    const bool saved = QSettings(QStringLiteral("naomi"), QStringLiteral("shell"))
+                           .value(QStringLiteral("keyboard/autoShow"), defaultEnabled)
+                           .toBool();
+    setManualOnly(!saved);
+}
+
+void KeyboardContext::setSuppressAutoShow(bool suppress)
+{
+    if (m_suppressAutoShow == suppress)
+        return;
+    m_suppressAutoShow = suppress;
+    if (suppress && m_visible && !m_manual)
+        setVisible(false);
+    emit suppressAutoShowChanged();
+}
+
+void KeyboardContext::setInsetHeight(qreal height)
+{
+    const qreal clamped = qMax<qreal>(0.0, height);
+    if (qAbs(clamped - m_insetHeight) < 0.5)
+        return;
+    m_insetHeight = clamped;
+    emit insetHeightChanged();
+}
+
+void KeyboardContext::updateCursorRect()
+{
+    const QRectF r = query(Qt::ImCursorRectangle).toRectF();
+    if (r == m_cursorRect)
+        return;
+    m_cursorRect = r;
+    emit cursorRectChanged();
+}
+
 void KeyboardContext::showInputPanel()
 {
-    // поле само просит клавиатуру (касание по нему); в режиме manualOnly (планшет) — только кнопка на панели
-    if (naomi::keyboard::shouldShowOnAutoRequest(m_manualOnly, query(Qt::ImEnabled).toBool()))
+    // поле само просит клавиатуру (касание по нему или zwp_text_input_v3/v1);
+    // при manualOnly или подключённой аппаратной клавиатуре — только ручной вызов
+    if (!m_suppressAutoShow && naomi::keyboard::shouldShowOnAutoRequest(m_manualOnly, query(Qt::ImEnabled).toBool()))
         setVisible(true);
 }
 
@@ -111,21 +175,34 @@ bool KeyboardContext::inputEnabled() const
 // Открытая вручную кнопкой панели (m_manual) остаётся на экране, пока её не скроют.
 void KeyboardContext::setFocusObject(QObject *object)
 {
+    clearVoiceUndo();
+    const bool imEnabled = object ? query(Qt::ImEnabled).toBool() : false;
+    m_lastWaylandImEnabled = (object && object->inherits("QWaylandQuickItem") && imEnabled);
     if (naomi::keyboard::shouldDismissOnFocusChange(m_visible, m_manual, object != nullptr,
-                                                    object ? query(Qt::ImEnabled).toBool() : false,
+                                                    imEnabled,
                                                     m_dismissOnFocusLoss))
         setVisible(false);
+    updateCursorRect();
     emit focusObjectChanged();
 }
 
 void KeyboardContext::update(Qt::InputMethodQueries queries)
 {
-    if ((queries & Qt::ImEnabled)
-        && naomi::keyboard::shouldDismissOnImUpdate(m_visible, m_manual, QGuiApplication::focusObject() != nullptr,
-                                                    query(Qt::ImEnabled).toBool()))
-        setVisible(false);
-    if (queries & Qt::ImEnabled)
+    if (queries & Qt::ImCursorRectangle)
+        updateCursorRect();
+    if (queries & Qt::ImEnabled) {
+        QObject *focus = QGuiApplication::focusObject();
+        const bool imEnabled = focus ? query(Qt::ImEnabled).toBool() : false;
+        const bool isWayland = focus && focus->inherits("QWaylandQuickItem");
+        if (isWayland && imEnabled && !m_lastWaylandImEnabled && !m_visible && !m_suppressAutoShow
+            && naomi::keyboard::shouldShowOnAutoRequest(m_manualOnly, true)) {
+            setVisible(true);
+        }
+        m_lastWaylandImEnabled = isWayland && imEnabled;
+        if (naomi::keyboard::shouldDismissOnImUpdate(m_visible, m_manual, focus != nullptr, imEnabled))
+            setVisible(false);
         emit focusObjectChanged();
+    }
 }
 
 bool KeyboardContext::usesDirectInput(QObject *focus) const
@@ -138,6 +215,7 @@ void KeyboardContext::commit(const QString &text)
 {
     if (text.isEmpty())
         return;
+    clearVoiceUndo();
     QObject *focus = QGuiApplication::focusObject();
     if (usesDirectInput(focus)) {
         QInputMethodEvent e;
@@ -186,6 +264,7 @@ void KeyboardContext::replaceBefore(int count, const QString &text)
 
 void KeyboardContext::key(int qtKey)
 {
+    clearVoiceUndo();
     QObject *focus = QGuiApplication::focusObject();
     const auto sendDirect = [focus, qtKey] {
         const QString text = qtKey == Qt::Key_Return ? QStringLiteral("\r")
@@ -317,13 +396,243 @@ QVariant KeyboardContext::query(Qt::InputMethodQuery q) const
 
 void KeyboardContext::setVisible(bool visible)
 {
-    if (!visible)
+    if (!visible) {
         m_manual = false;
+        if (m_voiceState == QLatin1String("listening"))
+            cancelVoice();
+        clearVoiceUndo();
+        setInsetHeight(0.0);
+    }
     if (visible == m_visible)
         return;
     m_visible = visible;
     emitInputPanelVisibleChanged();
     emit visibleChanged();
+}
+
+void KeyboardContext::setVoiceState(const QString &state, const QString &status)
+{
+    if (m_voiceErrorTimer && state != QLatin1String("error"))
+        m_voiceErrorTimer->stop();
+    if (m_voiceState != state) {
+        m_voiceState = state;
+        emit voiceStateChanged();
+    }
+    if (m_voiceStatus != status) {
+        m_voiceStatus = status;
+        emit voiceStatusChanged();
+    }
+    if (state != QLatin1String("listening"))
+        setVoiceLevel(0.0);
+    if (state == QLatin1String("error")) {
+        if (!m_voiceErrorTimer) {
+            m_voiceErrorTimer = new QTimer(this);
+            m_voiceErrorTimer->setSingleShot(true);
+            connect(m_voiceErrorTimer, &QTimer::timeout, this, [this] {
+                if (m_voiceState == QLatin1String("error"))
+                    setVoiceState(QStringLiteral("idle"), QString());
+            });
+        }
+        m_voiceErrorTimer->start(2600);
+    }
+}
+
+void KeyboardContext::setVoiceLevel(qreal level)
+{
+    const qreal clamped = qBound<qreal>(0.0, level, 1.0);
+    if (qAbs(clamped - m_voiceLevel) < 0.005)
+        return;
+    m_voiceLevel = clamped;
+    emit voiceLevelChanged();
+}
+
+void KeyboardContext::clearVoiceUndo()
+{
+    if (m_lastVoiceChars == 0)
+        return;
+    m_lastVoiceChars = 0;
+    emit canUndoVoiceChanged();
+}
+
+bool KeyboardContext::ensureVoiceSocket()
+{
+    if (m_voiceFd >= 0)
+        return true;
+    QByteArray runtimeDir = qgetenv("XDG_RUNTIME_DIR");
+    if (runtimeDir.isEmpty())
+        runtimeDir = QByteArray("/run/user/") + QByteArray::number(quint64(::getuid()));
+    const QByteArray sockPath = runtimeDir + "/naomi-voice.sock";
+
+    sockaddr_un addr {};
+    if (size_t(sockPath.size()) >= sizeof(addr.sun_path))
+        return false;
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sockPath.constData(), size_t(sockPath.size()) + 1);
+
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return false;
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
+        ::close(fd);
+        return false;
+    }
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags >= 0)
+        ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    m_voiceFd = fd;
+    m_voiceReadBuf.clear();
+    m_voiceNotifier = new QSocketNotifier(fd, QSocketNotifier::Read, this);
+    connect(m_voiceNotifier, &QSocketNotifier::activated, this, &KeyboardContext::onVoiceSocketReady);
+    return true;
+}
+
+void KeyboardContext::closeVoiceSocket()
+{
+    if (m_voiceNotifier) {
+        m_voiceNotifier->setEnabled(false);
+        delete m_voiceNotifier;
+        m_voiceNotifier = nullptr;
+    }
+    if (m_voiceFd >= 0) {
+        ::close(m_voiceFd);
+        m_voiceFd = -1;
+    }
+    m_voiceReadBuf.clear();
+}
+
+bool KeyboardContext::sendVoiceCommand(const char *cmd)
+{
+    const bool wasOpen = m_voiceFd >= 0;
+    if (!ensureVoiceSocket())
+        return false;
+    const QByteArray payload = QByteArray("{\"cmd\":\"") + cmd + "\"}\n";
+    ssize_t written = ::send(m_voiceFd, payload.constData(), size_t(payload.size()), MSG_NOSIGNAL);
+    if (written != payload.size()) {
+        closeVoiceSocket();
+        if (!wasOpen || !ensureVoiceSocket())
+            return false;
+        written = ::send(m_voiceFd, payload.constData(), size_t(payload.size()), MSG_NOSIGNAL);
+        if (written != payload.size()) {
+            closeVoiceSocket();
+            return false;
+        }
+    }
+    return true;
+}
+
+void KeyboardContext::toggleVoice()
+{
+    if (m_voiceState == QLatin1String("listening")) {
+        stopVoice();
+        return;
+    }
+    if (m_voiceState == QLatin1String("processing"))
+        return;
+    if (!sendVoiceCommand("start")) {
+        setVoiceState(QStringLiteral("error"), QStringLiteral("Голосовая служба недоступна"));
+        return;
+    }
+    setVoiceState(QStringLiteral("listening"), QStringLiteral("Слушаю… говорите RU / EN"));
+}
+
+void KeyboardContext::stopVoice()
+{
+    if (m_voiceFd >= 0)
+        sendVoiceCommand("stop");
+}
+
+void KeyboardContext::cancelVoice()
+{
+    if (m_voiceFd >= 0)
+        sendVoiceCommand("cancel");
+    setVoiceState(QStringLiteral("idle"), QString());
+}
+
+void KeyboardContext::undoVoice()
+{
+    if (m_lastVoiceChars <= 0)
+        return;
+    const int count = m_lastVoiceChars;
+    clearVoiceUndo();
+    replaceBefore(count, QString());
+}
+
+void KeyboardContext::pasteClipboard()
+{
+    const QClipboard *cb = QGuiApplication::clipboard();
+    if (!cb)
+        return;
+    const QString text = cb->text();
+    if (!text.isEmpty())
+        commit(text);
+}
+
+void KeyboardContext::onVoiceSocketReady()
+{
+    if (m_voiceFd < 0)
+        return;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::recv(m_voiceFd, buf, sizeof(buf), 0);
+        if (n > 0) {
+            m_voiceReadBuf.append(buf, qsizetype(n));
+            for (;;) {
+                const qsizetype nl = m_voiceReadBuf.indexOf('\n');
+                if (nl < 0)
+                    break;
+                const QByteArray line = m_voiceReadBuf.left(nl).trimmed();
+                m_voiceReadBuf.remove(0, nl + 1);
+                if (!line.isEmpty())
+                    handleVoiceMessage(line);
+            }
+        } else if (n == 0) {
+            closeVoiceSocket();
+            if (m_voiceState == QLatin1String("listening") || m_voiceState == QLatin1String("processing"))
+                setVoiceState(QStringLiteral("error"), QStringLiteral("Связь с диктовкой прервана"));
+            return;
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                return;
+            closeVoiceSocket();
+            if (m_voiceState == QLatin1String("listening") || m_voiceState == QLatin1String("processing"))
+                setVoiceState(QStringLiteral("error"), QStringLiteral("Ошибка сокета голоса"));
+            return;
+        }
+    }
+}
+
+void KeyboardContext::handleVoiceMessage(const QByteArray &line)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(line);
+    if (!doc.isObject())
+        return;
+    const QJsonObject obj = doc.object();
+    const QString type = obj.value(QLatin1String("type")).toString();
+    if (type == QLatin1String("level")) {
+        setVoiceLevel(obj.value(QLatin1String("level")).toDouble());
+    } else if (type == QLatin1String("state")) {
+        setVoiceState(obj.value(QLatin1String("state")).toString(QStringLiteral("idle")),
+                      obj.value(QLatin1String("status")).toString());
+    } else if (type == QLatin1String("result")) {
+        const QString raw = obj.value(QLatin1String("text")).toString().trimmed();
+        if (raw.isEmpty())
+            return;
+        const bool hadPreviousVoice = m_lastVoiceChars > 0;
+        QString inserted = raw;
+        const QString before = textBeforeCursor();
+        if (!before.isEmpty()) {
+            const QChar last = before.back();
+            if (!last.isSpace() && last != QLatin1Char('(') && last != QLatin1Char('[')
+                && last != QLatin1Char('{') && last != QLatin1Char('"') && last != QChar(0x00AB))
+                inserted.prepend(QLatin1Char(' '));
+        } else if (hadPreviousVoice) {
+            inserted.prepend(QLatin1Char(' '));
+        }
+        commit(inserted);
+        m_lastVoiceChars = int(inserted.size());
+        emit canUndoVoiceChanged();
+    }
 }
 
 QPlatformInputContext *KeyboardContextPlugin::create(const QString &key, const QStringList &)

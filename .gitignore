@@ -18,3 +18,5 @@ mirror/package-lock.json
 mirror/home.json
 # приложение планшета: сборка
 tablet/build/
+# нативный хост PopkaLink: бинарник собирается host/build.ps1
+host/*.exe

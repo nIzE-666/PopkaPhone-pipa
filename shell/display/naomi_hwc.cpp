@@ -61,6 +61,13 @@ const char kGetAttributeSymbol[] =
 const char kSetColorTransformSymbol[] =
     "_ZN7android4HWC24impl7Display17setColorTransformERKNS_7details6TMat44IfEE";
 
+int64_t monotonicNs()
+{
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return int64_t(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
 void *androidDisplay(hwc2_compat_display *display)
 {
     return *reinterpret_cast<void **>(display);   // hwc2_compat_display { HWC2::Display *self; }
@@ -104,6 +111,30 @@ bool setColorWarmth(double warmth)
 {
     auto *self = NaomiHwcIntegration::instance();
     return self && self->setColorWarmth(warmth);
+}
+
+void setIdleHold(bool hold)
+{
+    if (auto *self = NaomiHwcIntegration::instance())
+        self->setIdleHold(hold);
+}
+
+void boostFromTouch()
+{
+    if (auto *self = NaomiHwcIntegration::instance())
+        self->boostFromTouch();
+}
+
+void lastVsyncNs(int64_t *lastVsyncNs, int64_t *periodNs)
+{
+    if (auto *self = NaomiHwcIntegration::instance()) {
+        self->lastVsyncNs(lastVsyncNs, periodNs);
+    } else {
+        if (lastVsyncNs)
+            *lastVsyncNs = 0;
+        if (periodNs)
+            *periodNs = 0;
+    }
 }
 
 const char *modeName(int mode)
@@ -162,8 +193,9 @@ private:
 
 struct NaomiHwcIntegration::Listener : HWC2EventListener
 {
-    NaomiHwcIntegration *self;
+    std::atomic<NaomiHwcIntegration *> self{nullptr};
     std::atomic<hwc2_display_t> primaryId{0};
+    std::atomic<bool> hasPrimary{false};
 };
 
 NaomiHwcIntegration::NaomiHwcIntegration()
@@ -174,7 +206,22 @@ NaomiHwcIntegration::NaomiHwcIntegration()
 NaomiHwcIntegration::~NaomiHwcIntegration()
 {
     s_instance = nullptr;
-    delete m_listener;
+    if (m_listener) {
+        // Обезвреживаем коллбеки HWC2 Binder до разрушения объекта; сам m_listener не удаляем
+        // без снятия регистрации в HAL, чтобы асинхронный Binder-поток не словил UAF.
+        m_listener->self.store(nullptr, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_hwcMutex);
+        setVsyncEnabledLocked(false);
+    }
+    m_listener = nullptr;
+}
+
+EGLDisplay NaomiHwcIntegration::createDisplay(EGLNativeDisplayType nativeDisplay)
+{
+    m_eglDisplay = QEglFSDeviceIntegration::createDisplay(nativeDisplay);
+    return m_eglDisplay;
 }
 
 void NaomiHwcIntegration::platformInit()
@@ -189,24 +236,41 @@ void NaomiHwcIntegration::platformInit()
         qFatal("naomi.hwc: нет устройства HWC2 — экраном уже владеет другой композитор?");
 
     m_listener = new Listener;
-    m_listener->on_vsync_received = [](HWC2EventListener *, int32_t, hwc2_display_t, int64_t) {};
+    m_listener->on_vsync_received = [](HWC2EventListener *l, int32_t, hwc2_display_t display, int64_t timestamp) {
+        auto *listener = static_cast<Listener *>(l);
+        auto *self = listener->self.load(std::memory_order_acquire);
+        if (!self)
+            return;
+        if (listener->hasPrimary.load(std::memory_order_acquire)
+            && display != listener->primaryId.load(std::memory_order_relaxed))
+            return;
+        self->onVsync(timestamp);
+    };
     m_listener->on_hotplug_received = [](HWC2EventListener *l, int32_t, hwc2_display_t display,
                                          bool connected, bool primary) {
-        auto *self = static_cast<Listener *>(l)->self;
+        auto *listener = static_cast<Listener *>(l);
+        auto *self = listener->self.load(std::memory_order_acquire);
+        if (!self)
+            return;
         hwc2_compat_device_on_hotplug(self->m_device, display, connected);
-        if (primary && connected)
-            static_cast<Listener *>(l)->primaryId = display;
+        if (primary && connected) {
+            listener->primaryId.store(display, std::memory_order_relaxed);
+            listener->hasPrimary.store(true, std::memory_order_release);
+        }
     };
     m_listener->on_refresh_received = [](HWC2EventListener *l, int32_t, hwc2_display_t id) {
         auto *listener = static_cast<Listener *>(l);
-        if (DeviceProfile::current().tablet && id == listener->primaryId.load())
-            listener->self->requestFullFrame();
+        auto *self = listener->self.load(std::memory_order_acquire);
+        if (!self)
+            return;
+        if (DeviceProfile::current().tablet && id == listener->primaryId.load(std::memory_order_relaxed))
+            self->requestFullFrame();
     };
-    m_listener->self = this;
+    m_listener->self.store(this, std::memory_order_release);
     hwc2_compat_device_register_callback(m_device, m_listener, 0);
 
     for (int i = 0; i < 50 && !m_display; ++i) {
-        const auto id = profile.tablet ? m_listener->primaryId.load() : 0;
+        const auto id = profile.tablet ? m_listener->primaryId.load(std::memory_order_relaxed) : 0;
         m_display = hwc2_compat_device_get_display_by_id(m_device, id);
         if (!m_display)
             QThread::msleep(100);
@@ -215,6 +279,7 @@ void NaomiHwcIntegration::platformInit()
         qFatal("naomi.hwc: основной дисплей не появился");
 
     hwc2_compat_display_set_power_mode(m_display, HWC2_POWER_MODE_ON);
+    hwc2_compat_display_set_vsync_enabled(m_display, HWC2_VSYNC_DISABLE);
 
     void *lib = android_dlopen("libhwc2_compat_layer.so", RTLD_NOW);
     m_setConfigSym = lib ? android_dlsym(lib, kSetConfigSymbol) : nullptr;
@@ -234,8 +299,15 @@ void NaomiHwcIntegration::platformInit()
 
     m_modes = profile.displayModes;
     if (profile.tablet) {
-        if (m_activeConfigId >= 0)
-            m_modes.append({qRound(m_refreshHz.load()), m_activeConfigId});
+        QList<DeviceProfile::DisplayMode> probed;
+        auto hasHz = [](const QList<DeviceProfile::DisplayMode> &list, int hz) {
+            return std::any_of(list.cbegin(), list.cend(), [hz](const auto &m) { return m.hz == hz; });
+        };
+        if (m_activeConfigId >= 0) {
+            const int activeHz = qRound(m_refreshHz.load());
+            if (activeHz >= 24 && activeHz <= 240)
+                probed.append({activeHz, m_activeConfigId});
+        }
         const auto attribute = reinterpret_cast<GetAttributeFn>(lib ? android_dlsym(lib, kGetAttributeSymbol) : nullptr);
         if (attribute) {
             // У C API libhybris есть только активный режим. Читаем атрибуты без смены режима.
@@ -250,11 +322,20 @@ void NaomiHwcIntegration::platformInit()
                     || attribute(display, id, HWC2_ATTRIBUTE_HEIGHT) != m_panel.height())
                     continue;
                 const int hz = qRound(1e9 / period);
-                if (hz >= 24 && hz <= 240 && configForHz(hz) < 0)
-                    m_modes.append({hz, int(id)});
+                if (hz >= 24 && hz <= 240 && !hasHz(probed, hz))
+                    probed.append({hz, int(id)});
             }
         } else {
-            qCWarning(lcNaomiHwc, "нет getAttribute — оставляю активный режим pipa");
+            qCWarning(lcNaomiHwc, "нет getAttribute — использую таблицу режимов профиля %s", profile.name);
+        }
+        if (probed.size() > 1) {
+            m_modes = probed;
+        } else if (m_modes.isEmpty()) {
+            m_modes = probed;
+        } else if (m_activeConfigId >= 0) {
+            const int activeHz = qRound(m_refreshHz.load());
+            if (activeHz >= 24 && activeHz <= 240 && !hasHz(m_modes, activeHz))
+                m_modes.append({activeHz, m_activeConfigId});
         }
         std::sort(m_modes.begin(), m_modes.end(), [](const auto &a, const auto &b) { return a.hz < b.hz; });
         for (const auto &mode : m_modes)
@@ -263,12 +344,13 @@ void NaomiHwcIntegration::platformInit()
     // Частоту включает поток отрисовки, когда кадры уже идут (driveRefresh): режим, заданный до
     // первого кадра, composer запоминает, а панель остаётся на старом. Qt сразу знает целевую.
     const int requestedHz = qEnvironmentVariableIntValue("NAOMI_REFRESH");
-    const int initialHz = configForHz(requestedHz) >= 0 ? requestedHz : profile.tablet ? 0 : profile.defaultHz;
+    const int initialHz = configForHz(requestedHz) >= 0 ? requestedHz
+                        : configForHz(profile.defaultHz) >= 0 ? profile.defaultHz : 0;
     if (requestedHz && requestedHz != initialHz)
         qCWarning(lcNaomiHwc, "частота %d Гц недоступна", requestedHz);
-    if (requestRefresh(initialHz))
-        m_refreshHz = initialHz;  // оценка интервала для Qt до первых кадров, счётчик использует текущую частоту
-    m_defaultHz = qRound(m_refreshHz.load());
+    if (initialHz > 0 && requestRefresh(initialHz))
+        setMeasuredHz(initialHz);  // оценка интервала для Qt до первых кадров, счётчик использует текущую частоту
+    int defaultHz = qRound(m_refreshHz.load());
     // частота покоя: берём из профиля устройства (на pipa — 30 Гц с откатом на 48/60 Гц; NAOMI_IDLE_HZ=0 — выкл.)
     int idleHz = qEnvironmentVariableIsSet("NAOMI_IDLE_HZ") ? qEnvironmentVariableIntValue("NAOMI_IDLE_HZ")
                : profile.idleRefreshHz;
@@ -283,14 +365,16 @@ void NaomiHwcIntegration::platformInit()
     m_idleHz = idleHz > 0 && configForHz(idleHz) >= 0 && m_setConfigSym ? idleHz : 0;
     // панель при старте — на частоте покоя: прошлая оболочка ушла в покое (режим composer помнит). Рабочая тогда —
     // высшая до 120 Гц (144 — только выбором в настройках)
-    if (m_idleHz && m_defaultHz <= m_idleHz) {
+    if (m_idleHz && defaultHz <= m_idleHz) {
         for (const auto &mode : m_modes)
-            if (mode.hz <= 120 && mode.hz > m_defaultHz)
-                m_defaultHz = mode.hz;
-        m_requestHz = m_defaultHz;
+            if (mode.hz <= 120 && mode.hz > defaultHz)
+                defaultHz = mode.hz;
+        m_requestHz = defaultHz;
     }
+    m_defaultHz.store(defaultHz, std::memory_order_release);
+    m_activeHz.store(defaultHz, std::memory_order_release);
     if (m_idleHz)
-        qCInfo(lcNaomiHwc, "частота в покое: %d Гц (2 с без частых кадров), рабочая — %d Гц", m_idleHz, m_defaultHz);
+        qCInfo(lcNaomiHwc, "частота в покое: %d Гц (2 с без частых кадров), рабочая — %d Гц", m_idleHz, defaultHz);
 
     // Кадр меньше панели (NAOMI_RENDER — ширина, например 720): Qt рисует 720 × 1560, а на панель его растягивает
     // дисплей (MDP) — слой DEVICE с обрезкой по кадру и местом во всю панель. Видеочипу работы меньше, растяжение
@@ -362,7 +446,133 @@ int NaomiHwcIntegration::kickHz(int hz) const
 void NaomiHwcIntegration::setMeasuredHz(double hz)
 {
     m_refreshHz = hz;
-    m_timer.setPeriodNs(int64_t(1e9 / hz));
+    const int64_t periodNs = hz >= 1.0 ? int64_t(std::llround(1e9 / hz)) : 16666666LL;
+    m_vsyncPeriodNs.store(periodNs, std::memory_order_release);
+    m_timer.setPeriodNs(periodNs);
+}
+
+void NaomiHwcIntegration::onVsync(int64_t timestampNs)
+{
+    if (timestampNs <= 0)
+        return;
+    const int64_t prev = m_lastVsyncNs.exchange(timestampNs, std::memory_order_acq_rel);
+    if (prev > 0 && timestampNs > prev) {
+        const int64_t delta = timestampNs - prev;
+        const double hz = m_refreshHz.load(std::memory_order_relaxed);
+        const int64_t nominalNs = hz >= 1.0 ? int64_t(std::llround(1e9 / hz)) : 16666666LL;
+        // Принимаем только одиночный аппаратный интервал VSync (±25% от текущей частоты),
+        // чтобы пропуск тика или пауза после HWC2_VSYNC_DISABLE не искажали m_vsyncPeriodNs.
+        if (delta >= 3500000LL && delta <= 40000000LL && std::llabs(delta - nominalNs) <= nominalNs / 4)
+            m_vsyncPeriodNs.store(delta, std::memory_order_release);
+    }
+}
+
+void NaomiHwcIntegration::lastVsyncNs(int64_t *lastVsyncNs, int64_t *periodNs) const
+{
+    if (lastVsyncNs)
+        *lastVsyncNs = m_lastVsyncNs.load(std::memory_order_acquire);
+    if (periodNs)
+        *periodNs = m_vsyncPeriodNs.load(std::memory_order_acquire);
+}
+
+void NaomiHwcIntegration::setVsyncEnabledLocked(bool enabled)
+{
+    if (!m_display)
+        return;
+    if (enabled && m_mode != NaomiDisplayOn)
+        return;
+    if (m_vsyncEnabled == enabled)
+        return;
+    const hwc2_error_t err = hwc2_compat_display_set_vsync_enabled(
+        m_display, enabled ? HWC2_VSYNC_ENABLE : HWC2_VSYNC_DISABLE);
+    if (err == HWC2_ERROR_NONE) {
+        m_vsyncEnabled = enabled;
+        m_vsyncEnabledAtomic.store(enabled, std::memory_order_release);
+    } else {
+        qCWarning(lcNaomiHwc, "setVsyncEnabled(%d): ошибка %d", int(enabled), err);
+    }
+}
+
+void NaomiHwcIntegration::scheduleVsyncIdleOff()
+{
+    static constexpr int kVsyncIdleMs = 500;
+    if (!m_vsyncIdleTimer) {
+        m_vsyncIdleTimer = new QTimer(&m_gui);
+        m_vsyncIdleTimer->setSingleShot(true);
+        QObject::connect(m_vsyncIdleTimer, &QTimer::timeout, &m_gui, [this] {
+            const int64_t nowNs = monotonicNs();
+            const int64_t lastAct = std::max(m_lastActivityNs.load(std::memory_order_acquire),
+                                             m_touchBoostNs.load(std::memory_order_acquire));
+            if (m_modeAtomic.load(std::memory_order_acquire) == NaomiDisplayOn
+                && lastAct > 0 && nowNs - lastAct < 500000000LL) {
+                const int remainMs = int((500000000LL - (nowNs - lastAct) + 999999LL) / 1000000LL);
+                m_vsyncIdleTimer->start(std::clamp(remainMs, 10, kVsyncIdleMs));
+                return;
+            }
+            std::lock_guard<std::mutex> lock(m_hwcMutex);
+            setVsyncEnabledLocked(false);
+        });
+    }
+    m_vsyncIdleTimer->start(kVsyncIdleMs);
+}
+
+void NaomiHwcIntegration::boostFromTouch()
+{
+    if (m_modeAtomic.load(std::memory_order_acquire) != NaomiDisplayOn)
+        return;
+    const int64_t nowNs = monotonicNs();
+    m_touchBoostNs.store(nowNs, std::memory_order_release);
+    m_lastActivityNs.store(nowNs, std::memory_order_release);
+
+    const int user = m_userHz.load(std::memory_order_relaxed);
+    const int defHz = m_defaultHz.load(std::memory_order_relaxed);
+    const int fast = user ? user : defHz;
+    const int active = m_activeHz.load(std::memory_order_acquire);
+    const bool needWakeHz = m_idleHz > 0 && fast > m_idleHz && active > 0 && active <= m_idleHz;
+    if (needWakeHz)
+        m_requestHz.store(fast, std::memory_order_release);
+
+    const bool needVsync = !m_vsyncEnabledAtomic.load(std::memory_order_acquire);
+    const int64_t lastPost = m_lastBoostPostNs.load(std::memory_order_relaxed);
+    if (!needWakeHz && !needVsync && nowNs - lastPost < 150000000LL)
+        return;
+    if (!m_touchBoostPosted.exchange(true, std::memory_order_acq_rel)) {
+        m_lastBoostPostNs.store(nowNs, std::memory_order_relaxed);
+        QMetaObject::invokeMethod(&m_gui, [this] { applyTouchBoostOnGui(); }, Qt::QueuedConnection);
+    }
+}
+
+void NaomiHwcIntegration::applyTouchBoostOnGui()
+{
+    m_touchBoostPosted.store(false, std::memory_order_release);
+    if (m_modeAtomic.load(std::memory_order_acquire) != NaomiDisplayOn)
+        return;
+    const int64_t nowNs = monotonicNs();
+    bool kickFrame = false;
+    {
+        std::lock_guard<std::mutex> lock(m_hwcMutex);
+        if (m_mode != NaomiDisplayOn)
+            return;
+        setVsyncEnabledLocked(true);
+        m_lastBusyNs = std::max(m_lastBusyNs, nowNs);
+        m_busyStreak = 0;
+        const int user = m_userHz.load(std::memory_order_relaxed);
+        const int defHz = m_defaultHz.load(std::memory_order_relaxed);
+        const int fast = user ? user : defHz;
+        const int current = m_targetHz ? m_targetHz : defHz;
+        if (m_idleHz > 0 && fast > m_idleHz && current <= m_idleHz) {
+            m_requestHz.store(fast, std::memory_order_release);
+            if (m_presented >= 2) {
+                driveRefresh();
+                kickFrame = true;
+            }
+        }
+    }
+    scheduleVsyncIdleOff();
+    if (m_idleHz > 0 && !m_idleHold.load(std::memory_order_relaxed) && m_idleTimer)
+        m_idleTimer->start(2200);
+    if (kickFrame)
+        requestFullFrame();
 }
 
 bool NaomiHwcIntegration::requestRefresh(int hz)
@@ -374,8 +584,25 @@ bool NaomiHwcIntegration::requestRefresh(int hz)
     return true;
 }
 
-// Поток отрисовки, в present() до driveRefresh. Покой определяем по промежуткам между кадрами: на столе в покое
-// рисуют только часы (кадр в секунду), а касание, прокрутка, видео, игра — кадры чаще 10 в секунду
+void NaomiHwcIntegration::setIdleHold(bool hold)
+{
+    const bool prev = m_idleHold.exchange(hold);
+    if (hold == prev || !m_idleHz)
+        return;
+    if (hold) {
+        const int user = m_userHz.load(std::memory_order_relaxed);
+        const int fast = user ? user : m_defaultHz.load(std::memory_order_relaxed);
+        if (fast > m_idleHz && m_activeHz.load(std::memory_order_acquire) == m_idleHz) {
+            m_requestHz = fast;
+            requestFullFrame();
+        }
+    } else if (m_modeAtomic.load(std::memory_order_acquire) == NaomiDisplayOn) {
+        requestFullFrame();
+    }
+}
+
+// Под m_hwcMutex, в present() до driveRefresh. Покой определяем по промежуткам между кадрами: на столе в покое
+// рисуют только часы (кадр в секунду), а касание, прокрутка, видео, игра — кадры чаще 10 в секунду.
 void NaomiHwcIntegration::driveIdle(int64_t nowNs)
 {
     constexpr int64_t kBusyGapNs = 100000000;    // кадры ближе 100 мс — работа
@@ -385,23 +612,40 @@ void NaomiHwcIntegration::driveIdle(int64_t nowNs)
     constexpr int64_t kGraceNs = 300000000;      // после смены частоты — ещё 300 мс не судить
     if (!m_idleHz)
         return;
-    if (m_switch != Switch::Idle || m_requestHz.load()) {
+    const int64_t touchNs = m_touchBoostNs.load(std::memory_order_acquire);
+    if (touchNs > m_lastBusyNs)
+        m_lastBusyNs = touchNs;
+    if (m_switch != Switch::Idle || m_requestHz.load(std::memory_order_acquire)) {
         // идёт смена частоты: её проверочные кадры — не работа. И хвост после неё тоже: последний проверочный кадр
         // уже в очереди, когда замер сошёлся, — без запаса он через 15 мс возвращал 120 Гц (журнал 23 ноября 2026)
         m_graceUntilNs = nowNs + kGraceNs;
         m_busyStreak = 0;
         return;
     }
-    if (nowNs < m_graceUntilNs)
-        return;
-    const int user = m_userHz.load();
-    const int fast = user ? user : m_defaultHz;
+    const int user = m_userHz.load(std::memory_order_relaxed);
+    const int defHz = m_defaultHz.load(std::memory_order_relaxed);
+    const int fast = user ? user : defHz;
     if (fast <= m_idleHz)
         return;   // выбрана частота не выше покоя — менять нечего
-    const int current = m_targetHz ? m_targetHz : m_defaultHz;
+    const int current = m_targetHz ? m_targetHz : defHz;
+    if (touchNs > 0 && nowNs - touchNs < kRestAfterNs && current == m_idleHz) {
+        qCDebug(lcNaomiHwc, "касание в покое: мгновенный выход на %d Гц", fast);
+        m_requestHz = fast;
+        return;
+    }
+    if (nowNs < m_graceUntilNs)
+        return;
+    if (m_idleHold.load(std::memory_order_relaxed)) {
+        m_lastBusyNs = nowNs;
+        if (current == m_idleHz) {
+            qCDebug(lcNaomiHwc, "удержание рабочей частоты: %d Гц", fast);
+            m_requestHz = fast;
+        }
+        return;
+    }
     if (gap < kBusyGapNs) {
         m_lastBusyNs = nowNs;
-        if (++m_busyStreak >= 2 && current == m_idleHz) {
+        if (++m_busyStreak >= 1 && current == m_idleHz) {
             qCDebug(lcNaomiHwc, "покой кончился: %d Гц", fast);
             m_requestHz = fast;
         }
@@ -434,9 +678,7 @@ bool NaomiHwcIntegration::applyConfig(int hz)
 // задали до первого кадра). Тогда «толчок»: на несколько кадров другой режим и снова нужный.
 void NaomiHwcIntegration::driveRefresh()
 {
-    timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    const int64_t nowNs = int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+    const int64_t nowNs = monotonicNs();
     if (m_switch == Switch::Idle && m_recheckAt && nowNs >= m_recheckAt) {   // проверка заново: режим и замер
         m_recheckAt = 0;
         int pending = 0;
@@ -450,11 +692,16 @@ void NaomiHwcIntegration::driveRefresh()
         if (applyConfig(hz)) {
             m_switch = Switch::Settling;
             setMeasuredHz(hz);
+            m_activeHz.store(hz, std::memory_order_release);
         } else {
             m_switch = Switch::Idle;
             if (HWC2DisplayConfig *active = hwc2_compat_display_get_active_config(m_display)) {
-                if (active->vsyncPeriod > 0)
-                    setMeasuredHz(1e9 / active->vsyncPeriod);
+                if (active->vsyncPeriod > 0) {
+                    const double actualHz = 1e9 / active->vsyncPeriod;
+                    setMeasuredHz(actualHz);
+                    m_targetHz = qRound(actualHz);
+                    m_activeHz.store(m_targetHz, std::memory_order_release);
+                }
                 free(active);
             }
         }
@@ -506,6 +753,7 @@ void NaomiHwcIntegration::driveRefresh()
         qCWarning(lcNaomiHwc, "частота %d Гц не включилась: период %.2f мс%s", m_targetHz, panelMs,
                   m_rechecks < 3 ? " — проверю снова через 2 с" : "");
         setMeasuredHz(1000.0 / panelMs);
+        m_activeHz.store(qRound(1000.0 / panelMs), std::memory_order_release);
         m_switch = Switch::Idle;
         if (m_rechecks < 3) {
             ++m_rechecks;
@@ -537,6 +785,14 @@ QSurfaceFormat NaomiHwcIntegration::surfaceFormatFor(const QSurfaceFormat &input
 EGLNativeWindowType NaomiHwcIntegration::createNativeWindow(QPlatformWindow *, const QSize &,
                                                             const QSurfaceFormat &)
 {
+    if (m_eglDisplay != EGL_NO_DISPLAY && !m_eglPriorityChecked) {
+        m_eglPriorityChecked = true;
+        const char *exts = eglQueryString(m_eglDisplay, EGL_EXTENSIONS);
+        m_eglContextPrioritySupported = exts && std::strstr(exts, "EGL_IMG_context_priority") != nullptr;
+        qCInfo(lcNaomiHwc, "EGL_IMG_context_priority: %s",
+               m_eglContextPrioritySupported ? "поддерживается (доступен EGL_CONTEXT_PRIORITY_HIGH_IMG)"
+                                             : "не поддерживается");
+    }
     if (DeviceProfile::current().tablet)
         m_window = new PipaNativeWindow(m_size, &NaomiHwcIntegration::presentCallback, this);
     else
@@ -604,12 +860,17 @@ void NaomiHwcIntegration::presentBuffer(QPlatformSurface *)
 {
     QMetaObject::invokeMethod(&m_gui, [this] {
         frameSwapped();
-        if (m_idleHz > 0 && m_mode == NaomiDisplayOn) {
+        const int mode = m_modeAtomic.load(std::memory_order_acquire);
+        if (mode == NaomiDisplayOn)
+            scheduleVsyncIdleOff();
+        if (m_idleHz > 0 && mode == NaomiDisplayOn && !m_idleHold.load(std::memory_order_relaxed)) {
             if (!m_idleTimer) {
                 m_idleTimer = new QTimer(&m_gui);
                 m_idleTimer->setSingleShot(true);
                 QObject::connect(m_idleTimer, &QTimer::timeout, &m_gui, [this] {
-                    if (m_mode == NaomiDisplayOn && m_idleHz > 0 && m_targetHz != m_idleHz)
+                    if (m_modeAtomic.load(std::memory_order_acquire) == NaomiDisplayOn
+                        && m_idleHz > 0 && !m_idleHold.load(std::memory_order_relaxed)
+                        && m_activeHz.load(std::memory_order_acquire) != m_idleHz)
                         requestFullFrame();
                 });
             }
@@ -689,6 +950,9 @@ bool NaomiHwcIntegration::setDisplayMode(int mode)
     std::lock_guard<std::mutex> lock(m_hwcMutex);
     if (mode == m_mode)
         return true;
+    // Гарантированно выключаем HWC2 VSync до перевода панели в OFF/DOZE (иначе возможны зависания или пробуждения HAL).
+    if (mode != NaomiDisplayOn)
+        setVsyncEnabledLocked(false);
     const hwc2_power_mode_t hwcMode = mode == NaomiDisplayOn ? HWC2_POWER_MODE_ON
                                     : mode == NaomiDisplayDoze ? HWC2_POWER_MODE_DOZE : HWC2_POWER_MODE_OFF;
     const hwc2_error_t err = hwc2_compat_display_set_power_mode(m_display, hwcMode);
@@ -697,13 +961,27 @@ bool NaomiHwcIntegration::setDisplayMode(int mode)
         return false;
     }
     m_mode = mode;
+    m_modeAtomic.store(mode, std::memory_order_release);
     qCInfo(lcNaomiHwc, "дисплей %s", modeName(mode));
-    if (mode != NaomiDisplayOn && m_idleTimer)
-        QMetaObject::invokeMethod(&m_gui, [this] { if (m_idleTimer) m_idleTimer->stop(); }, Qt::QueuedConnection);
-    if (mode == NaomiDisplayOn) {  // панель может вернуться на 60 Гц — заново, с проверкой замером
+    if (mode != NaomiDisplayOn) {
+        if (mode == NaomiDisplayOff)
+            m_shown = nullptr;
+        QMetaObject::invokeMethod(&m_gui, [this] {
+            if (m_idleTimer)
+                m_idleTimer->stop();
+            if (m_vsyncIdleTimer)
+                m_vsyncIdleTimer->stop();
+        }, Qt::QueuedConnection);
+    } else {  // панель может вернуться на 60 Гц — заново, с проверкой замером
         // выбранная частота, а не текущая: экран гас в покое — m_targetHz там частота покоя
-        const int user = m_userHz.load();
-        m_requestHz = user ? user : m_defaultHz ? m_defaultHz : m_targetHz ? m_targetHz : int(m_refreshHz.load());
+        const int user = m_userHz.load(std::memory_order_relaxed);
+        const int defHz = m_defaultHz.load(std::memory_order_relaxed);
+        m_requestHz = user ? user : defHz ? defHz : m_targetHz ? m_targetHz : int(m_refreshHz.load());
+        const int64_t nowNs = monotonicNs();
+        m_lastActivityNs.store(nowNs, std::memory_order_release);
+        m_lastBusyNs = nowNs;
+        setVsyncEnabledLocked(true);
+        QMetaObject::invokeMethod(&m_gui, [this] { scheduleVsyncIdleOff(); }, Qt::QueuedConnection);
     }
     return true;
 }
@@ -746,8 +1024,10 @@ void NaomiHwcIntegration::present(ANativeWindowBuffer *buffer)
                    || buffer->stride < buffer->width || buffer->format != HAL_PIXEL_FORMAT_RGBA_8888))
         qFatal("naomi.hwc: неверный client target pipa: %dx%d, stride %d, format 0x%x",
                buffer->width, buffer->height, buffer->stride, buffer->format);
-    if (tablet && buffer == m_shown)
-        qFatal("naomi.hwc: pipa повторно выдала буфер, который composer ещё не освободил");
+    if (tablet && buffer == m_shown) {
+        qCWarning(lcNaomiHwc, "pipa повторно выдала буфер, который composer ещё не освободил — сбрасываем m_shown");
+        m_shown = nullptr;
+    }
     if (tablet && !m_presented)
         qCInfo(lcNaomiHwc, "client target pipa %dx%d, stride %d, RGBA8888, usage 0x%llx",
                buffer->width, buffer->height, buffer->stride, static_cast<unsigned long long>(buffer->usage));
@@ -775,6 +1055,7 @@ void NaomiHwcIntegration::present(ANativeWindowBuffer *buffer)
     hwc2_error_t err = hwc2_compat_display_validate(m_display, &types, &requests);
     if (err != HWC2_ERROR_NONE && err != HWC2_ERROR_HAS_CHANGES) {
         qCWarning(lcNaomiHwc, "validate: ошибка %d", err);
+        m_shown = nullptr;
         return;
     }
     // Отказ (хочет составлять сам): после перезагрузки телефона composer так отвечает, пока не покажет хоть один
@@ -803,16 +1084,21 @@ void NaomiHwcIntegration::present(ANativeWindowBuffer *buffer)
         err = hwc2_compat_display_accept_changes(m_display);
         if (err != HWC2_ERROR_NONE) {
             qCWarning(lcNaomiHwc, "acceptChanges: ошибка %d", err);
+            m_shown = nullptr;
             return;
         }
     }
     if (!m_deviceLayer && !submit([&](int fd) {
             return hwc2_compat_display_set_client_target(m_display, 0, buffer, fd, HAL_DATASPACE_UNKNOWN);
-        }))
+        })) {
+        m_shown = nullptr;
         return;
+    }
     if (refused && hwc2_compat_display_set_client_target(m_display, 0, m_blank, -1, HAL_DATASPACE_UNKNOWN)
-                       != HWC2_ERROR_NONE)
+                       != HWC2_ERROR_NONE) {
+        m_shown = nullptr;
         return;
+    }
     if (m_deviceLayer && !refused && std::exchange(m_refusing, false))
         qCInfo(lcNaomiHwc, "composer снова берёт слой с растяжением");
     int32_t presentFence = -1;
@@ -821,6 +1107,7 @@ void NaomiHwcIntegration::present(ANativeWindowBuffer *buffer)
         qCWarning(lcNaomiHwc, "present: ошибка %d", err);
         if (presentFence >= 0)
             close(presentFence);
+        m_shown = nullptr;
         return;
     }
     if (refused) {
@@ -873,14 +1160,15 @@ void NaomiHwcIntegration::present(ANativeWindowBuffer *buffer)
     ++m_presented;
     if (m_mode != NaomiDisplayOn)
         return;  // в малом питании частота — панели
+    const int64_t nowNs = monotonicNs();
+    m_lastActivityNs.store(nowNs, std::memory_order_release);
+    setVsyncEnabledLocked(true);
     if (m_presented >= 2) {
-        timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        driveIdle(int64_t(now.tv_sec) * 1000000000 + now.tv_nsec);
+        driveIdle(nowNs);
         driveRefresh();
         if (tablet && m_switch != Switch::Idle && m_framesSinceSwitch < kSettleFrames + kMeasureIntervals)
             requestFullFrame();
-    } else if (m_requestHz.load()) {
+    } else if (m_requestHz.load(std::memory_order_acquire)) {
         requestFullFrame();
     }
 }
@@ -899,6 +1187,12 @@ QFunctionPointer NaomiHwcIntegration::platformFunction(const QByteArray &functio
         return QFunctionPointer(&::setDisplayMode);
     if (function == kNaomiSetColorWarmth && m_setColorTransformSym)
         return QFunctionPointer(&::setColorWarmth);
+    if (function == kNaomiSetIdleHold)
+        return QFunctionPointer(&::setIdleHold);
+    if (function == kNaomiBoostFromTouch)
+        return QFunctionPointer(&::boostFromTouch);
+    if (function == kNaomiLastVsyncNs)
+        return QFunctionPointer(&::lastVsyncNs);
     return nullptr;
 }
 

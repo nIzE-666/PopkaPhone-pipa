@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.4.0-pipa — 2026-12-05
+
+Major tablet UX, touch/compositor architecture, PopkaLink second-display suite, streaming quality, and QA hardening release — verified live on Xiaomi Pad 6 (`pipa`, Snapdragon 870 / `SM8250`) and Windows 11.
+
+### Priliv Tablet Shell, Touch Pipeline & Compositor (`shell/touch/`, `shell/compositor/`, `shell/app/qml/tablet/`, `shell/ui/Popka/Ui/`)
+- **Android-Grade RT Touch Pipeline (`shell/touch/`):** `EvdevTouchReader` (`SCHED_FIFO 15`, `0.1 px` resolution, stylus disconnect handling, tap-to-wake with `EVIOCGRAB`), `PalmRejector`, VSync `TouchResampler`, `LSQ2` `VelocityTracker`, `SplineOverScroller`, edge/system `GestureRecognizer`, and `ClientTouchRouter` (true `24.8` subpixel `wl_pointer_send_axis` with decoupled `125 Hz` kinetic fling timer and clean long-press right-click).
+- **Priliv Tablet Shell & Modular Settings (`TabletShell.qml`, `TabletSettingsWindow.qml`, `Popka.Ui`):** dark twilight glass shell (`NAOMI_SHELL_MODE=tablet|legacy` rollback), floating dock, split-screen & floating PiP `TabletWindowManager` with per-app `cgroup.freeze`, RK4 interruptible `SpringEngine`, `RotationAnimator`, 7 modular Settings pages, async `SystemTools::refreshSystemInfo()`, Bluetooth PIN/passkey confirmation UI (`onBusSignal`), auto-brightness (`light` sensor), gamepad auto-launch/close, and offline RU+EN voice dictation + 3 tactile keyboard themes (`Amber` / `Neon` / `Stealth`).
+- **HWC2 VRR & SM8250 Tuning (`shell/display/naomi_hwc.cpp`, `device/shell-prepare`, `tools/pipa.py`):** 7-mode VRR (`30..144 Hz`) with touch boost & wake reset, `-O3 -mtune=cortex-a77` release builds, cpuset/IRQ affinity (`KGSL -> CPU1`, `MDSS -> CPU2`, `NVT-ts -> CPU3`), and `guard_not_pipa()` preventing CDC-NCM on `pipa`.
+
+### PopkaLink: Windows Second Display, Audio, Shared Input & PopkaTV (`shell/display_rx/`, `host/`, `chrome-cast/`, `mirror/`)
+- **Native Windows 11 Host (`host/`):** Parsec VDD virtual display (fixed big-endian `IOCTL_REMOVE` with zero ghost monitors), DXGI Desktop Duplication + GDI fallback, async Media Foundation hardware HEVC/H.264 encoder, WASAPI loopback audio (`WAVEFORMATEXTENSIBLE`) to the tablet's 4 speakers, decoupled LL mouse/keyboard edge-crossing + `Win+Alt+P`, X25519 + AES-256-GCM Auth v2 with mutual HMAC-SHA256, and local HTTP `CastServer` + YouTube `chrome-cast/` extension.
+- **On-Tablet Receiver (`shell/display_rx/`, `SecondDisplayView.qml`):** USB (`adb forward :47201`) + Wi-Fi UDP (`:47200`, NACK + X25519/AES-256-GCM) transport, Qualcomm GStreamer hardware HEVC/H.264 decoder (`amcviddec-omxqcomvideodecoderhevc`), PulseAudio receiver with dynamic sample-rate recovery, independent cursor overlay, and 1/2/3-finger touch gestures.
+
+### High-Quality Reverse Streaming `pipa → win-mirror` + Wi-Fi UDP NACK (`shell/stream/`, `mirror/`)
+- **2.8K / 120 Hz HQ Pipeline:** Kona Venus `2880×1800` / `2160×1350 @ 120 fps` / `1440×900`, Full Range, Catmull-Rom + FidelityFX CAS + IGN dither WebGL2 renderer with HiDPI 1:1 scaling and 10-bit HEVC (`RGBA16F`) probing.
+- **Optional Wi-Fi UDP (`:8480`) + Selective NACK:** `UdpAsk`/`UdpOffer` negotiation over authenticated SSH, 64-frame retransmit ring buffer, 12 ms selective NACK / 70 ms recovery, automatic fallback to SSH TCP, and home-LAN firewall rules in `device/pipa-mode` (UDP `8480` & `47200` in `home` mode only).
+- **Stability & QA Fixes:** eliminated cable IDR storm (`maxQueued=6`, preserve incoming IDR), drift-free `nextCaptureUs` frame pacing, non-blocking `SshInterface` lookup, `wl_keyboard` + `text-input-v3` for external Linux Wayland apps, clean `will-quit` host shutdown, `try/finally VideoFrame.close()`, WebGL context-loss recovery, and `Ctrl`+punctuation shortcuts.
+
+---
+
 ## v0.3.0-pipa — 2026-11-26
 
 Deep power, thermal, display, and standby optimization release — verified live on Xiaomi Pad 6 (`pipa`, Snapdragon 870 / `SM8250`) and architected with portable device capabilities & topology auto-discovery for other Halium 13 / ARM64 Linux tablets.

@@ -20,7 +20,7 @@ ShellCompositor {
         sizeFollowsWindow: !naomiTablet
         window: Window {
             visible: !naomiTablet
-            color: Theme.canvas
+            color: typeof naomiShellMode !== "undefined" && naomiShellMode === "tablet" ? "#0C1426" : Theme.canvas
             Loader {
                 id: shell
                 anchors.fill: parent

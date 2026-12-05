@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "PopkaTV — Прямой каст на pipa",
+  "version": "1.0.0",
+  "description": "Отправляет видео напрямую на аппаратный декодер Xiaomi Pad 6 (PopkaPhone) без перекодирования экрана ПК.",
+  "permissions": ["activeTab"],
+  "host_permissions": ["http://127.0.0.1:47205/*", "https://www.youtube.com/*"],
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*", "https://m.youtube.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

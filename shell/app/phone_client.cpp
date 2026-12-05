@@ -180,6 +180,8 @@ void PhoneClient::setEngine(QQmlEngine *engine)
 {
     for (BusMirror *m : mirrors())
         m->setEngine(engine);
+    if (m_system)
+        m_system->setEngine(engine);
 }
 
 void PhoneClient::setActive(bool on, bool dozing)

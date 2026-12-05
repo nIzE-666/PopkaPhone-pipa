@@ -121,6 +121,9 @@ public:
     Q_INVOKABLE void setLayout(const QString &layout);
     // ввод с экранной клавиатуры стола (планшет) — окну клиента Wayland (браузер, Waydroid) и элементам без IM
     void injectKey(bool down, int qtKey, int modifiers, const QString &text);
+    // общая мышь и прокрутка из PopkaLink (Windows -> нативный PopkaPhone OS при переходе за край экрана)
+    void injectPointer(int buttons, double x, double y);
+    void injectScroll(double x, double y, double dx, double dy);
     // «Тест» в «Настройках» → «Без дока»: стол уходит (как «закрыть сессию»), а приставка сразу делает с монитором то, что
     // без дела (сон или приглушение) — не ждать 10 минут. Только приставке (зритель с экраном без дока)
     Q_INVOKABLE void idleTest();
@@ -201,7 +204,9 @@ private:
     void updateCapture();   // звук стола: снимать, пока зритель его играет и звук идёт на «Монитор»
     void onStats(double fps, double mbps, double encodeMs);
     void requestFrame();
-    void holdGpu(bool on);   // видеочип не ниже 500 МГц (naomid HoldFast), пока зритель тактует стол
+    void holdGpu(bool on);   // видеочип не ниже 500/525 МГц (naomid HoldFast), пока идёт движение
+    void bumpGpu();          // поднять частоту видеочипа на 3 с при активной трансляции
+    void holdDisplayHz(bool on);   // удерживать рабочую частоту панели (120 Гц), пока открыт Mirror
 
     QPointer<QQuickWindow> m_window;
     StreamScreen *m_desktop = nullptr;

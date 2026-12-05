@@ -449,6 +449,14 @@ void Wifi::HoldAwake(bool on)
     applyPowerSave();
 }
 
+void Wifi::setPlugged(bool plugged)
+{
+    if (m_plugged == plugged)
+        return;
+    m_plugged = plugged;
+    applyPowerSave();
+}
+
 // Сбережение — через nl80211 (iw), как его ставит драйвер: настройка подключения в NetworkManager
 // (802-11-wireless.powersave) применяется только с переподключением. Проверено 13 ноября 2026: пинг с
 // телефона до роутера со сбережением — в среднем 18,5 мс (до 52), без него — 4 мс (до 9).
@@ -456,7 +464,7 @@ void Wifi::applyPowerSave()
 {
     if (m_iface.isEmpty())
         return;
-    const bool awake = !m_holders.isEmpty();
+    const bool awake = m_plugged || !m_holders.isEmpty();
     auto *p = new QProcess(this);
     connect(p, &QProcess::finished, this, [p, awake](int code) {
         if (code != 0)

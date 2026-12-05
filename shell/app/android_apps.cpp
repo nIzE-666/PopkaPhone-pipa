@@ -304,12 +304,12 @@ bool AndroidApps::filterGlobal(const wl_client *client, const wl_global *global,
     static const bool vsync = qEnvironmentVariable("NAOMI_ANDROID_VSYNC") != QLatin1String("0");
     if (!vsync)
         return output;
+    if (presentation)
+        return true;   // wp_presentation доступен всем Wayland-клиентам (Stream Tube, naomi-web, Qt6/GTK4, Waydroid)
     auto *self = static_cast<AndroidApps *>(data);
     pid_t pid = 0;
     wl_client_get_credentials(const_cast<wl_client *>(client), &pid, nullptr, nullptr);
     const bool android = self->isAndroid(pid);
-    if (presentation)
-        return android || !self->m_installed;   // без Android фильтра раньше не было вовсе — отметки видели все
     const void *which = wl_global_get_user_data(global);
     if (self->m_winOutput && self->m_winClient) {
         const bool win = self->m_winClient(pid);

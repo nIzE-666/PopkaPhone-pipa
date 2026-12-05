@@ -1,0 +1,594 @@
+#include "gesture_recognizer.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace naomi::touch {
+
+SystemGestureRecognizer::SystemGestureRecognizer(QObject *parent)
+    : QObject(parent)
+{
+    m_immersiveTimer.setSingleShot(true);
+    connect(&m_immersiveTimer, &QTimer::timeout, this, [this] {
+        m_immersiveArmed = false;
+        if (m_immersiveHintVisible) {
+            m_immersiveHintVisible = false;
+            m_immersiveHintEdge.clear();
+            emit immersiveChanged();
+        }
+    });
+}
+
+void SystemGestureRecognizer::setScreenSize(float widthDp, float heightDp)
+{
+    if (widthDp > 100.0f && heightDp > 100.0f) {
+        m_widthDp = widthDp;
+        m_heightDp = heightDp;
+    }
+}
+
+QString SystemGestureRecognizer::stateName() const
+{
+    switch (m_state) {
+    case State::Idle: return QStringLiteral("idle");
+    case State::EdgePending: return QStringLiteral("edgePending");
+    case State::HomeDrag: return QStringLiteral("homeDrag");
+    case State::RecentsHold: return QStringLiteral("recentsHold");
+    case State::QuickSwitchArc: return QStringLiteral("quickSwitch");
+    case State::BackDrag: return QStringLiteral("backDrag");
+    case State::ShadeLeft: return QStringLiteral("shadeLeft");
+    case State::ControlCenterRight: return QStringLiteral("controlCenterRight");
+    case State::ThreeFingerShot: return QStringLiteral("threeFingerShot");
+    case State::PassToClient: return QStringLiteral("passToClient");
+    case State::SpringSettle: return QStringLiteral("springSettle");
+    }
+    return QStringLiteral("idle");
+}
+
+bool SystemGestureRecognizer::isActive() const noexcept
+{
+    switch (m_state) {
+    case State::HomeDrag:
+    case State::RecentsHold:
+    case State::QuickSwitchArc:
+    case State::BackDrag:
+    case State::ShadeLeft:
+    case State::ControlCenterRight:
+    case State::ThreeFingerShot:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void SystemGestureRecognizer::setImmersiveMode(bool on)
+{
+    if (m_immersiveMode == on)
+        return;
+    m_immersiveMode = on;
+    if (!on) {
+        m_immersiveArmed = false;
+        m_immersiveHintVisible = false;
+        m_immersiveHintEdge.clear();
+        m_immersiveTimer.stop();
+    }
+    emit immersiveChanged();
+}
+
+void SystemGestureRecognizer::setHasActiveWindow(bool on)
+{
+    if (m_hasActiveWindow == on)
+        return;
+    m_hasActiveWindow = on;
+    emit contextChanged();
+}
+
+void SystemGestureRecognizer::setOverlayOpen(bool on)
+{
+    if (m_overlayOpen == on)
+        return;
+    m_overlayOpen = on;
+    emit contextChanged();
+}
+
+void SystemGestureRecognizer::setKeyboardVisible(bool on)
+{
+    if (m_keyboardVisible == on)
+        return;
+    m_keyboardVisible = on;
+    emit contextChanged();
+}
+
+void SystemGestureRecognizer::setRecentsOpen(bool on)
+{
+    if (m_recentsOpen == on)
+        return;
+    m_recentsOpen = on;
+    emit contextChanged();
+}
+
+void SystemGestureRecognizer::notifySettling(bool settling)
+{
+    if (settling) {
+        if (m_state == State::Idle)
+            setState(State::SpringSettle);
+    } else if (m_state == State::SpringSettle) {
+        setState(State::Idle);
+    }
+}
+
+void SystemGestureRecognizer::reset()
+{
+    m_primaryId = -1;
+    m_pendingZone = EdgeZone::None;
+    m_recentsLowSpeedSinceNs = 0;
+    m_threeFingerTracking = false;
+    m_velocity.clear();
+    clearBackVisual();
+    setState(State::Idle);
+}
+
+void SystemGestureRecognizer::setState(State next)
+{
+    if (m_state == next)
+        return;
+    const bool wasBack = (m_state == State::BackDrag);
+    m_state = next;
+    if (wasBack && next != State::BackDrag)
+        clearBackVisual();
+    emit stateChanged();
+}
+
+void SystemGestureRecognizer::clearBackVisual()
+{
+    if (m_backSide != 0 || m_backProgress > 0.0f || m_backTriggered) {
+        m_backSide = 0;
+        m_backY = 0.0f;
+        m_backProgress = 0.0f;
+        m_backTriggered = false;
+        m_backHapticSent = false;
+        emit backChanged();
+    }
+}
+
+SystemGestureRecognizer::EdgeZone SystemGestureRecognizer::classifyEdge(float x, float y) const noexcept
+{
+    // Bottom Home/Quick-Switch strip: active ONLY when an app, overlay, or recents is open
+    // so the Home screen FloatingDock and swipe-up drawer gesture never get intercepted.
+    if ((m_hasActiveWindow || m_overlayOpen || m_recentsOpen) && y >= (m_heightDp - kBottomZoneAppDp))
+        return EdgeZone::Bottom;
+
+    // Narrow top bezel strip (20 dp): downward drag opens Notifications (left) / Control Center (right),
+    // while quick taps on the 56 dp StatusBar buttons pass straight through with zero lag.
+    if (y <= kTopShadeZoneDp && !m_overlayOpen) {
+        return (x > m_widthDp * 0.5f) ? EdgeZone::TopRight : EdgeZone::TopLeft;
+    }
+
+    // Left / right edge back zone (18 dp), active when there is something to dismiss or navigate back from.
+    const bool canBack = m_hasActiveWindow || m_overlayOpen || m_keyboardVisible || m_recentsOpen;
+    if (canBack && y > 64.0f && y < (m_heightDp - 56.0f)) {
+        if (x <= kEdgeBackZoneDp)
+            return EdgeZone::Left;
+        if (x >= (m_widthDp - kEdgeBackZoneDp))
+            return EdgeZone::Right;
+    }
+
+    return EdgeZone::None;
+}
+
+bool SystemGestureRecognizer::checkImmersiveGuard(EdgeZone zone, int64_t nowNs)
+{
+    if (!m_immersiveMode || zone == EdgeZone::None)
+        return true;
+
+    if (m_immersiveArmed && nowNs <= m_immersiveArmUntilNs) {
+        m_immersiveArmed = false;
+        m_immersiveHintVisible = false;
+        m_immersiveHintEdge.clear();
+        m_immersiveTimer.stop();
+        emit immersiveChanged();
+        return true;
+    }
+
+    // First swipe in fullscreen immersive mode shows translucent guard pill for 2.0 s.
+    m_immersiveArmed = true;
+    m_immersiveArmUntilNs = nowNs + kImmersiveGuardNs;
+    m_immersiveHintVisible = true;
+    switch (zone) {
+    case EdgeZone::Bottom: m_immersiveHintEdge = QStringLiteral("bottom"); break;
+    case EdgeZone::Left: m_immersiveHintEdge = QStringLiteral("left"); break;
+    case EdgeZone::Right: m_immersiveHintEdge = QStringLiteral("right"); break;
+    case EdgeZone::TopLeft:
+    case EdgeZone::TopRight: m_immersiveHintEdge = QStringLiteral("top"); break;
+    default: m_immersiveHintEdge.clear(); break;
+    }
+    m_immersiveTimer.start(2000);
+    emit immersiveChanged();
+    emit hapticRequested(8);
+    return false;
+}
+
+void SystemGestureRecognizer::triggerSmartBack()
+{
+    // Ordered Android-grade SmartBackDispatcher:
+    // 1) Dismiss on-screen keyboard
+    // 2) Close active shade / drawer / overlay / recents
+    // 3) Forward semantic Back to active window (web history / Waydroid KEY_BACK / Escape)
+    // 4) Fall back to Home
+    if (m_keyboardVisible) {
+        emit smartBackHideKeyboard();
+        return;
+    }
+    if (m_overlayOpen || m_recentsOpen) {
+        emit smartBackCloseOverlay();
+        return;
+    }
+    if (m_hasActiveWindow) {
+        emit smartBackWindow();
+        return;
+    }
+    emit smartBackGoHome();
+}
+
+SystemGestureRecognizer::Decision SystemGestureRecognizer::processFrame(const TouchFrame &frame)
+{
+    // Count valid (non-rejected) active touches and find primary slot.
+    int validCount = 0;
+    const TouchSlot *primary = nullptr;
+    const TouchSlot *firstValid = nullptr;
+    float sumX = 0.0f;
+    float sumY = 0.0f;
+
+    for (const auto &s : frame.points) {
+        if (s.active && !s.rejected) {
+            ++validCount;
+            sumX += s.x;
+            sumY += s.y;
+            if (!firstValid)
+                firstValid = &s;
+            if (s.trackingId == m_primaryId)
+                primary = &s;
+        }
+        if (s.active && !s.rejected)
+            m_velocity.addMovement(s.trackingId, frame.timestampNs, s.x, s.y);
+    }
+
+    // 3-finger downward swipe for screenshot (can trigger even from PassToClient).
+    if (validCount == 3 && !isActive()) {
+        const float cx = sumX / 3.0f;
+        const float cy = sumY / 3.0f;
+        if (!m_threeFingerTracking) {
+            m_threeFingerTracking = true;
+            m_threeFingerStartX = cx;
+            m_threeFingerStartY = cy;
+        } else {
+            const float dy = cy - m_threeFingerStartY;
+            const float dx = std::fabs(cx - m_threeFingerStartX);
+            if (dy > kThreeFingerSwipeDp && dy > dx * 1.3f) {
+                m_threeFingerTracking = false;
+                setState(State::ThreeFingerShot);
+                emit hapticRequested(18);
+                emit threeFingerScreenshot();
+                return Decision::Consumed;
+            }
+        }
+    } else if (validCount < 3) {
+        m_threeFingerTracking = false;
+    }
+
+    // All fingers released.
+    if (validCount == 0) {
+        const State prevState = m_state;
+        TouchSlot releasedSlot {};
+        for (const auto &s : frame.points) {
+            if (s.up && (s.trackingId == m_primaryId || releasedSlot.trackingId < 0))
+                releasedSlot = s;
+        }
+        releasedSlot.x = m_lastX;
+        releasedSlot.y = m_lastY;
+        releasedSlot.trackingId = m_primaryId;
+
+        if (isActive()) {
+            finishActiveGesture(releasedSlot, frame.timestampNs);
+            m_primaryId = -1;
+            m_pendingZone = EdgeZone::None;
+            m_velocity.clear();
+            return Decision::Consumed;
+        }
+
+        m_primaryId = -1;
+        m_pendingZone = EdgeZone::None;
+        m_velocity.clear();
+        if (prevState == State::EdgePending) {
+            setState(State::Idle);
+            return Decision::PassToClient; // quick tap inside edge zone -> let client/UI handle tap
+        }
+        if (prevState != State::SpringSettle)
+            setState(State::Idle);
+        return Decision::PassToClient;
+    }
+
+    // Zero-Snap Interrupt: finger touches screen while spring is still settling!
+    if (m_state == State::SpringSettle && firstValid && firstValid->down) {
+        emit gestureInterrupted();
+        setState(State::Idle);
+    }
+
+    // New gesture starting from Idle.
+    if (m_state == State::Idle) {
+        if (!firstValid)
+            return Decision::PassToClient;
+
+        m_primaryId = firstValid->trackingId;
+        m_startX = m_lastX = firstValid->x;
+        m_startY = m_lastY = firstValid->y;
+        m_downTimeNs = m_lastMoveNs = frame.timestampNs;
+        m_recentsLowSpeedSinceNs = 0;
+
+        // Stylus bypasses finger edge gestures so drawing near edges works cleanly.
+        if (firstValid->isStylus) {
+            setState(State::PassToClient);
+            return Decision::PassToClient;
+        }
+
+        const EdgeZone zone = classifyEdge(firstValid->x, firstValid->y);
+        if (zone != EdgeZone::None && validCount == 1) {
+            m_pendingZone = zone;
+            setState(State::EdgePending);
+            return Decision::DeferPending;
+        }
+
+        setState(State::PassToClient);
+        return Decision::PassToClient;
+    }
+
+    if (m_state == State::ThreeFingerShot)
+        return Decision::Consumed;
+
+    if (m_state == State::PassToClient)
+        return Decision::PassToClient;
+
+    if (!primary)
+        primary = firstValid;
+
+    const float dx = primary->x - m_startX;
+    const float dy = primary->y - m_startY;
+    m_lastX = primary->x;
+    m_lastY = primary->y;
+    m_lastMoveNs = frame.timestampNs;
+
+    // Resolve EdgePending into concrete system gesture or release to client.
+    if (m_state == State::EdgePending) {
+        if (validCount > 1) {
+            m_pendingZone = EdgeZone::None;
+            setState(State::PassToClient);
+            return Decision::PassToClient;
+        }
+
+        const float absDx = std::fabs(dx);
+        const float absDy = std::fabs(dy);
+
+        if (m_pendingZone == EdgeZone::Bottom) {
+            if (dy < -kSlopDp && absDy >= absDx * 1.0f) {
+                if (!checkImmersiveGuard(EdgeZone::Bottom, frame.timestampNs)) {
+                    setState(State::ThreeFingerShot); // consume remainder of guarded swipe
+                    return Decision::Consumed;
+                }
+                setState(State::HomeDrag);
+                emit homeDragStarted();
+            } else if (m_hasActiveWindow && absDx > kQuickSwitchSlopDp && absDx > absDy * 1.3f) {
+                if (!checkImmersiveGuard(EdgeZone::Bottom, frame.timestampNs)) {
+                    setState(State::ThreeFingerShot);
+                    return Decision::Consumed;
+                }
+                setState(State::QuickSwitchArc);
+            } else if ((frame.timestampNs - m_downTimeNs) > kEdgePendingTimeoutNs || dy > kSlopDp) {
+                m_pendingZone = EdgeZone::None;
+                setState(State::PassToClient);
+                return Decision::PassToClient;
+            } else {
+                return Decision::DeferPending;
+            }
+        } else if (m_pendingZone == EdgeZone::Left || m_pendingZone == EdgeZone::Right) {
+            const float inward = (m_pendingZone == EdgeZone::Left) ? dx : -dx;
+            if (inward > kSlopDp && absDy < 0.75f * inward) {
+                if (!checkImmersiveGuard(m_pendingZone, frame.timestampNs)) {
+                    setState(State::ThreeFingerShot);
+                    return Decision::Consumed;
+                }
+                m_backSide = (m_pendingZone == EdgeZone::Left) ? -1 : +1;
+                m_backY = primary->y;
+                m_backProgress = 0.0f;
+                m_backTriggered = false;
+                m_backHapticSent = false;
+                setState(State::BackDrag);
+            } else if (absDy > kSlopDp * 1.15f || inward < -kSlopDp
+                       || (frame.timestampNs - m_downTimeNs) > kEdgePendingTimeoutNs) {
+                m_pendingZone = EdgeZone::None;
+                setState(State::PassToClient);
+                return Decision::PassToClient;
+            } else {
+                return Decision::DeferPending;
+            }
+        } else if (m_pendingZone == EdgeZone::TopLeft || m_pendingZone == EdgeZone::TopRight) {
+            if (dy > kSlopDp && absDy >= absDx * 1.15f) {
+                if (!checkImmersiveGuard(m_pendingZone, frame.timestampNs)) {
+                    setState(State::ThreeFingerShot);
+                    return Decision::Consumed;
+                }
+                const bool rightSide = (m_pendingZone == EdgeZone::TopRight);
+                setState(rightSide ? State::ControlCenterRight : State::ShadeLeft);
+                emit shadeStarted(rightSide ? QStringLiteral("right") : QStringLiteral("left"));
+            } else if (absDx > kSlopDp * 1.25f || dy < -kSlopDp
+                       || (frame.timestampNs - m_downTimeNs) > kEdgePendingTimeoutNs) {
+                m_pendingZone = EdgeZone::None;
+                setState(State::PassToClient);
+                return Decision::PassToClient;
+            } else {
+                return Decision::DeferPending;
+            }
+        }
+    }
+
+    // Active continuous gesture tracking (1:1 with finger).
+    switch (m_state) {
+    case State::HomeDrag:
+    case State::RecentsHold: {
+        const float lift = std::max(0.0f, -dy);
+        const float progress = std::clamp(lift / std::max(240.0f, m_heightDp * 0.42f), 0.0f, 1.0f);
+        const float scale = 1.0f - 0.42f * progress;
+        const float corner = 28.0f * std::min(1.0f, progress * 2.5f);
+
+        const auto vel = m_velocity.computeVelocity(m_primaryId);
+        const float speed = std::hypot(vel.vx, vel.vy);
+
+        if (m_state == State::HomeDrag) {
+            if (lift >= kRecentsLiftDp && speed < kRecentsLowSpeed) {
+                if (m_recentsLowSpeedSinceNs == 0) {
+                    m_recentsLowSpeedSinceNs = frame.timestampNs;
+                } else if ((frame.timestampNs - m_recentsLowSpeedSinceNs) >= kRecentsHoldNs) {
+                    setState(State::RecentsHold);
+                    emit hapticRequested(16);
+                    emit recentsHoldTriggered();
+                }
+            } else {
+                m_recentsLowSpeedSinceNs = 0;
+            }
+        }
+
+        emit homeDragUpdated(qreal(dx), qreal(dy), qreal(progress), qreal(corner), qreal(scale));
+        return Decision::Consumed;
+    }
+
+    case State::QuickSwitchArc: {
+        const float progress = std::clamp(dx / std::max(180.0f, m_widthDp * 0.25f), -1.0f, 1.0f);
+        emit quickSwitchUpdated(qreal(dx), qreal(progress));
+        return Decision::Consumed;
+    }
+
+    case State::BackDrag: {
+        const float inward = std::max(0.0f, m_backSide < 0 ? dx : -dx);
+        m_backY = primary->y;
+        m_backProgress = std::clamp(inward / 96.0f, 0.0f, 1.0f);
+        const bool nowTriggered = inward >= kBackTriggerDp;
+        if (nowTriggered && !m_backHapticSent) {
+            m_backHapticSent = true;
+            emit hapticRequested(12);
+        } else if (!nowTriggered && m_backHapticSent && inward < kBackTriggerDp * 0.65f) {
+            m_backHapticSent = false;
+        }
+        m_backTriggered = nowTriggered;
+        emit backChanged();
+        return Decision::Consumed;
+    }
+
+    case State::ShadeLeft:
+    case State::ControlCenterRight: {
+        const float pull = std::max(0.0f, dy);
+        const float progress = std::clamp(pull / 260.0f, 0.0f, 1.0f);
+        const QString side = (m_state == State::ControlCenterRight) ? QStringLiteral("right")
+                                                                    : QStringLiteral("left");
+        emit shadeUpdated(side, qreal(progress), qreal(pull));
+        return Decision::Consumed;
+    }
+
+    default:
+        break;
+    }
+
+    return Decision::PassToClient;
+}
+
+SystemGestureRecognizer::Decision SystemGestureRecognizer::tick(int64_t nowNs)
+{
+    if (m_state == State::EdgePending) {
+        if ((nowNs - m_downTimeNs) >= kEdgePendingTimeoutNs) {
+            m_pendingZone = EdgeZone::None;
+            setState(State::PassToClient);
+            return Decision::PassToClient;
+        }
+        return Decision::DeferPending;
+    }
+
+    if (m_state == State::HomeDrag) {
+        const float lift = std::max(0.0f, -(m_lastY - m_startY));
+        if (lift >= kRecentsLiftDp && (nowNs - m_lastMoveNs) >= kRecentsHoldNs) {
+            setState(State::RecentsHold);
+            emit hapticRequested(16);
+            emit recentsHoldTriggered();
+            return Decision::Consumed;
+        }
+    }
+
+    return isActive() ? Decision::Consumed : Decision::PassToClient;
+}
+
+void SystemGestureRecognizer::finishActiveGesture(const TouchSlot &primary, int64_t nowNs)
+{
+    (void)nowNs;
+    const auto vel = m_velocity.computeVelocity(primary.trackingId);
+    const float dx = primary.x - m_startX;
+    const float dy = primary.y - m_startY;
+
+    switch (m_state) {
+    case State::HomeDrag: {
+        const float lift = std::max(0.0f, -dy);
+        const bool fastUp = vel.vy < -550.0f;
+        const bool fastDown = vel.vy > 450.0f;
+        const bool toRecents = !fastUp && !fastDown && lift > kRecentsLiftDp && std::fabs(vel.vy) < kRecentsLowSpeed;
+        const bool toHome = !toRecents && !fastDown && (fastUp || lift > 110.0f);
+        setState(State::SpringSettle);
+        emit homeGestureFinished(toHome, toRecents, qreal(vel.vx), qreal(vel.vy));
+        break;
+    }
+    case State::RecentsHold:
+        setState(State::SpringSettle);
+        emit homeGestureFinished(false, true, qreal(vel.vx), qreal(vel.vy));
+        break;
+
+    case State::QuickSwitchArc: {
+        int dir = 0;
+        if (dx > 72.0f || vel.vx > 450.0f)
+            dir = -1; // swipe right -> previous MRU app
+        else if (dx < -72.0f || vel.vx < -450.0f)
+            dir = +1; // swipe left -> next MRU app
+        setState(State::SpringSettle);
+        emit quickSwitchFinished(dir, qreal(vel.vx));
+        break;
+    }
+
+    case State::BackDrag: {
+        const float inward = m_backSide < 0 ? dx : -dx;
+        const float inwardVel = m_backSide < 0 ? vel.vx : -vel.vx;
+        const bool commit = (inward >= kBackTriggerDp && inwardVel > -200.0f)
+                            || (inward >= 18.0f && inwardVel >= kBackVelocityTrigger);
+        setState(State::Idle);
+        if (commit) {
+            emit edgeBackCompleted();
+            triggerSmartBack();
+        }
+        break;
+    }
+
+    case State::ShadeLeft:
+    case State::ControlCenterRight: {
+        const QString side = (m_state == State::ControlCenterRight) ? QStringLiteral("right")
+                                                                    : QStringLiteral("left");
+        const float pull = std::max(0.0f, dy);
+        const bool open = (vel.vy > 420.0f) || (vel.vy > -300.0f && pull >= 90.0f);
+        setState(State::SpringSettle);
+        emit shadeFinished(side, open, qreal(vel.vy));
+        break;
+    }
+
+    case State::ThreeFingerShot:
+        setState(State::Idle);
+        break;
+
+    default:
+        setState(State::Idle);
+        break;
+    }
+}
+
+} // namespace naomi::touch

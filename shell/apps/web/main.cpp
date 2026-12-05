@@ -123,6 +123,10 @@ static int runApp(QGuiApplication &app, const QString &url, const QString &name)
 
 int main(int argc, char **argv)
 {
+    // naomi-web всегда использует встроенный статический плагин ввода «naomi» (D-Bus org.naomi.Input.p<pid>),
+    // даже когда запущен через обёртку (например, naomi-deepseek), унаследовавшую QT_IM_MODULE=wayland.
+    qputenv("QT_IM_MODULE", "naomi");
+    qunsetenv("QT_IM_MODULES");
     if (!qEnvironmentVariableIsSet("QTWEBENGINE_CHROMIUM_FLAGS"))
         qputenv("QTWEBENGINE_CHROMIUM_FLAGS",
                 "--enable-gpu-rasterization --enable-smooth-scrolling --ignore-gpu-blocklist");

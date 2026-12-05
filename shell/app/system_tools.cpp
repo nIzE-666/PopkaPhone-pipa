@@ -19,12 +19,14 @@
 #include <QLoggingCategory>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
 #include <QStandardPaths>
 #include <QStorageInfo>
 #include <QSysInfo>
+#include <QThreadPool>
 #include <QTimeZone>
 #include <QUrl>
 
@@ -452,109 +454,141 @@ QString readLocalIp()
 
 void SystemTools::refreshSystemInfo()
 {
-    const QDBusMessage profReply = QDBusConnection::systemBus().call(
-        QDBusMessage::createMethodCall(QStringLiteral("org.naomi.Phone"),
-                                       QStringLiteral("/org/naomi/Phone/Perf"),
-                                       QStringLiteral("org.freedesktop.DBus.Properties"),
-                                       QStringLiteral("Get"))
-            << QStringLiteral("org.naomi.Phone.Perf") << QStringLiteral("Profile"),
-        QDBus::Block, 600);
-    if (profReply.type() == QDBusMessage::ReplyMessage && !profReply.arguments().isEmpty()) {
-        m_powerProfile = profReply.arguments().first().value<QDBusVariant>().variant().toString();
+    if (m_sysRefreshing) {
+        m_sysRefreshQueued = true;
+        return;
     }
-    if (m_powerProfile.isEmpty())
-        m_powerProfile = QStringLiteral("balanced");
+    m_sysRefreshing = true;
 
-    // Temperatures (CPU prime cluster + battery + skin quiet_therm/skin-therm)
-    double cpuC = 0.0, batC = 0.0, skinC = 0.0;
-    const QDir thermal(QStringLiteral("/sys/class/thermal"));
-    for (const QString &z : thermal.entryList({QStringLiteral("thermal_zone*")}, QDir::Dirs)) {
-        const QString type = readTrimmedFile(thermal.filePath(z + QStringLiteral("/type")));
-        if (type == QLatin1String("cpu-1-7-usr") || type == QLatin1String("cpu-1-3-usr")) {
-            const double t = readTrimmedFile(thermal.filePath(z + QStringLiteral("/temp"))).toDouble() / 1000.0;
-            if (t > cpuC)
-                cpuC = t;
-        } else if (type == QLatin1String("battery")) {
-            batC = readTrimmedFile(thermal.filePath(z + QStringLiteral("/temp"))).toDouble() / 1000.0;
-        } else if (type == QLatin1String("quiet_therm") || (type == QLatin1String("skin-therm") && skinC == 0.0)) {
-            skinC = readTrimmedFile(thermal.filePath(z + QStringLiteral("/temp"))).toDouble() / 1000.0;
+    // 1) Асинхронный запрос профиля питания через D-Bus (без блокировки GUI-потока).
+    QDBusMessage profCall = QDBusMessage::createMethodCall(
+        QStringLiteral("org.naomi.Phone"),
+        QStringLiteral("/org/naomi/Phone/Perf"),
+        QStringLiteral("org.freedesktop.DBus.Properties"),
+        QStringLiteral("Get"));
+    profCall << QStringLiteral("org.naomi.Phone.Perf") << QStringLiteral("Profile");
+    auto *profWatcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(profCall, 600), this);
+    connect(profWatcher, &QDBusPendingCallWatcher::finished, this, [this, profWatcher] {
+        profWatcher->deleteLater();
+        const QDBusMessage profReply = profWatcher->reply();
+        QString nextProfile;
+        if (profReply.type() == QDBusMessage::ReplyMessage && !profReply.arguments().isEmpty())
+            nextProfile = profReply.arguments().first().value<QDBusVariant>().variant().toString();
+        if (nextProfile.isEmpty())
+            nextProfile = QStringLiteral("balanced");
+        if (nextProfile != m_powerProfile) {
+            m_powerProfile = nextProfile;
+            emit systemChanged();
         }
-    }
+    });
 
-    // ZRAM usage
-    qint64 zramUsedMb = 0, zramTotalMb = 0;
-    const QString mmStat = readTrimmedFile(QStringLiteral("/sys/block/zram0/mm_stat"));
-    if (!mmStat.isEmpty()) {
-        const QStringList parts = mmStat.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
-        if (!parts.isEmpty())
-            zramUsedMb = parts.at(0).toLongLong() / (1024 * 1024);
-    }
-    const qint64 diskSz = readTrimmedFile(QStringLiteral("/sys/block/zram0/disksize")).toLongLong();
-    if (diskSz > 0)
-        zramTotalMb = diskSz / (1024 * 1024);
+    // 2) Тяжёлые чтения sysfs, QStorageInfo, hostname -I и 5x systemctl is-active — в фоновом пуле потоков.
+    QPointer<SystemTools> guard(this);
+    QThreadPool::globalInstance()->start([guard] {
+        double cpuC = 0.0, batC = 0.0, skinC = 0.0;
+        const QDir thermal(QStringLiteral("/sys/class/thermal"));
+        for (const QString &z : thermal.entryList({QStringLiteral("thermal_zone*")}, QDir::Dirs)) {
+            const QString type = readTrimmedFile(thermal.filePath(z + QStringLiteral("/type")));
+            if (type == QLatin1String("cpu-1-7-usr") || type == QLatin1String("cpu-1-3-usr")) {
+                const double t = readTrimmedFile(thermal.filePath(z + QStringLiteral("/temp"))).toDouble() / 1000.0;
+                if (t > cpuC)
+                    cpuC = t;
+            } else if (type == QLatin1String("battery")) {
+                batC = readTrimmedFile(thermal.filePath(z + QStringLiteral("/temp"))).toDouble() / 1000.0;
+            } else if (type == QLatin1String("quiet_therm") || (type == QLatin1String("skin-therm") && skinC == 0.0)) {
+                skinC = readTrimmedFile(thermal.filePath(z + QStringLiteral("/temp"))).toDouble() / 1000.0;
+            }
+        }
 
-    // Storage
-    const QStorageInfo dataStore(QStringLiteral("/userdata"));
-    const QStorageInfo rootStore(QStringLiteral("/"));
-    const QStorageInfo &store = dataStore.isValid() && dataStore.bytesTotal() > 0 ? dataStore : rootStore;
-    const double freeGb = store.bytesAvailable() / (1024.0 * 1024.0 * 1024.0);
-    const double totalGb = store.bytesTotal() / (1024.0 * 1024.0 * 1024.0);
+        qint64 zramUsedMb = 0, zramTotalMb = 0;
+        const QString mmStat = readTrimmedFile(QStringLiteral("/sys/block/zram0/mm_stat"));
+        if (!mmStat.isEmpty()) {
+            const QStringList parts = mmStat.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+            if (!parts.isEmpty())
+                zramUsedMb = parts.at(0).toLongLong() / (1024 * 1024);
+        }
+        const qint64 diskSz = readTrimmedFile(QStringLiteral("/sys/block/zram0/disksize")).toLongLong();
+        if (diskSz > 0)
+            zramTotalMb = diskSz / (1024 * 1024);
 
-    QString tz = readTrimmedFile(QStringLiteral("/etc/timezone"));
-    if (tz.isEmpty())
-        tz = QString::fromUtf8(QTimeZone::systemTimeZoneId());
+        const QStorageInfo dataStore(QStringLiteral("/userdata"));
+        const QStorageInfo rootStore(QStringLiteral("/"));
+        const QStorageInfo &store = dataStore.isValid() && dataStore.bytesTotal() > 0 ? dataStore : rootStore;
+        const double freeGb = store.bytesAvailable() / (1024.0 * 1024.0 * 1024.0);
+        const double totalGb = store.bytesTotal() / (1024.0 * 1024.0 * 1024.0);
 
-    m_sysInfo = QVariantMap{
-        {QStringLiteral("cpuTemp"), QString::number(cpuC, 'f', 1)},
-        {QStringLiteral("batTemp"), QString::number(batC, 'f', 1)},
-        {QStringLiteral("skinTemp"), QString::number(skinC, 'f', 1)},
-        {QStringLiteral("zramUsedMb"), zramUsedMb},
-        {QStringLiteral("zramTotalMb"), zramTotalMb},
-        {QStringLiteral("diskFreeGb"), QString::number(freeGb, 'f', 1)},
-        {QStringLiteral("diskTotalGb"), QString::number(totalGb, 'f', 1)},
-        {QStringLiteral("timezone"), tz},
-        {QStringLiteral("ip"), readLocalIp()},
-        {QStringLiteral("kernel"), QSysInfo::kernelVersion()},
-    };
+        QString tz = readTrimmedFile(QStringLiteral("/etc/timezone"));
+        if (tz.isEmpty())
+            tz = QString::fromUtf8(QTimeZone::systemTimeZoneId());
 
-    m_services = QVariantList{
-        QVariantMap{
-            {QStringLiteral("id"), QStringLiteral("tg-bot")},
-            {QStringLiteral("name"), QStringLiteral("Telegram-бот")},
-            {QStringLiteral("desc"), QStringLiteral("@your_pipa_bot (управление планшетом, ПК и ТВ)")},
-            {QStringLiteral("active"), queryServiceActive(QStringLiteral("pipa-tg-bot.service"), true)},
-            {QStringLiteral("controllable"), true},
-        },
-        QVariantMap{
-            {QStringLiteral("id"), QStringLiteral("camera")},
-            {QStringLiteral("name"), QStringLiteral("Служба камер")},
-            {QStringLiteral("desc"), QStringLiteral("Доступ к задней (13 МП) и фронтальной (8 МП) камерам")},
-            {QStringLiteral("active"), queryServiceActive(QStringLiteral("cameraservice-trust-stored.service"), true)},
-            {QStringLiteral("controllable"), true},
-        },
-        QVariantMap{
-            {QStringLiteral("id"), QStringLiteral("waydroid")},
-            {QStringLiteral("name"), QStringLiteral("Waydroid (Android)")},
-            {QStringLiteral("desc"), QStringLiteral("Контейнер Android-приложений (автостоп через 10 мин простоя)")},
-            {QStringLiteral("active"), queryServiceActive(QStringLiteral("waydroid-container.service"), false)},
-            {QStringLiteral("controllable"), true},
-        },
-        QVariantMap{
-            {QStringLiteral("id"), QStringLiteral("desktop-commander")},
-            {QStringLiteral("name"), QStringLiteral("Desktop Commander")},
-            {QStringLiteral("desc"), QStringLiteral("Внешний удалённый доступ (выключен по умолчанию)")},
-            {QStringLiteral("active"), queryServiceActive(QStringLiteral("desktop-commander.service"), true)},
-            {QStringLiteral("controllable"), true},
-        },
-        QVariantMap{
-            {QStringLiteral("id"), QStringLiteral("ssh")},
-            {QStringLiteral("name"), QStringLiteral("SSH-сервер")},
-            {QStringLiteral("desc"), QStringLiteral("Удалённый вход с ПК по Wi-Fi")},
-            {QStringLiteral("active"), queryServiceActive(QStringLiteral("ssh.service"), false)},
-            {QStringLiteral("controllable"), false},
-        },
-    };
-    emit systemChanged();
+        QVariantMap sysInfo{
+            {QStringLiteral("cpuTemp"), QString::number(cpuC, 'f', 1)},
+            {QStringLiteral("batTemp"), QString::number(batC, 'f', 1)},
+            {QStringLiteral("skinTemp"), QString::number(skinC, 'f', 1)},
+            {QStringLiteral("zramUsedMb"), zramUsedMb},
+            {QStringLiteral("zramTotalMb"), zramTotalMb},
+            {QStringLiteral("diskFreeGb"), QString::number(freeGb, 'f', 1)},
+            {QStringLiteral("diskTotalGb"), QString::number(totalGb, 'f', 1)},
+            {QStringLiteral("timezone"), tz},
+            {QStringLiteral("ip"), readLocalIp()},
+            {QStringLiteral("kernel"), QSysInfo::kernelVersion()},
+        };
+
+        QVariantList services{
+            QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("tg-bot")},
+                {QStringLiteral("name"), QStringLiteral("Telegram-бот")},
+                {QStringLiteral("desc"), QStringLiteral("@your_pipa_bot (управление планшетом, ПК и ТВ)")},
+                {QStringLiteral("active"), queryServiceActive(QStringLiteral("pipa-tg-bot.service"), true)},
+                {QStringLiteral("controllable"), true},
+            },
+            QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("camera")},
+                {QStringLiteral("name"), QStringLiteral("Служба камер")},
+                {QStringLiteral("desc"), QStringLiteral("Доступ к задней (13 МП) и фронтальной (8 МП) камерам")},
+                {QStringLiteral("active"), queryServiceActive(QStringLiteral("cameraservice-trust-stored.service"), true)},
+                {QStringLiteral("controllable"), true},
+            },
+            QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("waydroid")},
+                {QStringLiteral("name"), QStringLiteral("Waydroid (Android)")},
+                {QStringLiteral("desc"), QStringLiteral("Контейнер Android-приложений (автостоп через 10 мин простоя)")},
+                {QStringLiteral("active"), queryServiceActive(QStringLiteral("waydroid-container.service"), false)},
+                {QStringLiteral("controllable"), true},
+            },
+            QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("desktop-commander")},
+                {QStringLiteral("name"), QStringLiteral("Desktop Commander")},
+                {QStringLiteral("desc"), QStringLiteral("Внешний удалённый доступ (выключен по умолчанию)")},
+                {QStringLiteral("active"), queryServiceActive(QStringLiteral("desktop-commander.service"), true)},
+                {QStringLiteral("controllable"), true},
+            },
+            QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("ssh")},
+                {QStringLiteral("name"), QStringLiteral("SSH-сервер")},
+                {QStringLiteral("desc"), QStringLiteral("Удалённый вход с ПК по Wi-Fi")},
+                {QStringLiteral("active"), queryServiceActive(QStringLiteral("ssh.service"), false)},
+                {QStringLiteral("controllable"), false},
+            },
+        };
+
+        if (!guard)
+            return;
+        QMetaObject::invokeMethod(guard, [guard, sysInfo = std::move(sysInfo), services = std::move(services)]() mutable {
+            if (!guard)
+                return;
+            if (guard->m_powerProfile.isEmpty())
+                guard->m_powerProfile = QStringLiteral("balanced");
+            guard->m_sysInfo = std::move(sysInfo);
+            guard->m_services = std::move(services);
+            guard->m_sysRefreshing = false;
+            emit guard->systemChanged();
+            if (guard->m_sysRefreshQueued) {
+                guard->m_sysRefreshQueued = false;
+                guard->refreshSystemInfo();
+            }
+        }, Qt::QueuedConnection);
+    });
 }
 
 void SystemTools::runSystemCommand(const QString &program, const QStringList &arguments,

@@ -275,6 +275,14 @@ class WebGoogleAuthTest(unittest.TestCase):
         self.assertIn("QtWebEngine\\/", app_qml)
         self.assertIn("profile.clientHints", app_qml)
         self.assertIn("settings.javascriptCanAccessClipboard: true", app_qml)
+        self.assertIn("focus: true", app_qml)
+
+        web_main = (ROOT / "shell/apps/web/main.cpp").read_text(encoding="utf-8")
+        self.assertIn('qputenv("QT_IM_MODULE", "naomi")', web_main)
+        self.assertIn('qunsetenv("QT_IM_MODULES")', web_main)
+
+        launcher = (ROOT / "shell/app/app_launcher.cpp").read_text(encoding="utf-8")
+        self.assertIn('app == QLatin1String("deepseek")', launcher)
 
         web_filter = (ROOT / "shell/apps/web/web_filter.cpp").read_text(encoding="utf-8")
         self.assertIn('#include "google_auth.h"', web_filter)

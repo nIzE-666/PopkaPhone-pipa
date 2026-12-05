@@ -14,6 +14,7 @@
 // ходит стрелками — шаг на каждые 9 точек пальца.
 #pragma once
 
+#include <QByteArray>
 #include <QPointer>
 #include <QPointF>
 #include <QRectF>
@@ -24,14 +25,25 @@
 #include <functional>
 #include <utility>
 
+class QSocketNotifier;
+class QTimer;
+
 class KeyboardContext : public QPlatformInputContext
 {
     Q_OBJECT
     Q_PROPERTY(bool visible READ isInputPanelVisible NOTIFY visibleChanged)
+    Q_PROPERTY(bool autoShow READ autoShow WRITE setAutoShow NOTIFY autoShowChanged)
+    Q_PROPERTY(bool suppressAutoShow READ suppressAutoShow WRITE setSuppressAutoShow NOTIFY suppressAutoShowChanged)
+    Q_PROPERTY(qreal insetHeight READ insetHeight NOTIFY insetHeightChanged)
+    Q_PROPERTY(QRectF cursorRect READ cursorRect NOTIFY cursorRectChanged)
     Q_PROPERTY(bool tracking READ tracking NOTIFY trackingChanged)
     Q_PROPERTY(QPointF trackPoint READ trackPoint NOTIFY trackPointChanged)
     Q_PROPERTY(QString layout READ layout WRITE setLayout NOTIFY layoutChanged)
     Q_PROPERTY(bool inputEnabled READ inputEnabled NOTIFY focusObjectChanged)
+    Q_PROPERTY(QString voiceState READ voiceState NOTIFY voiceStateChanged)
+    Q_PROPERTY(qreal voiceLevel READ voiceLevel NOTIFY voiceLevelChanged)
+    Q_PROPERTY(QString voiceStatus READ voiceStatus NOTIFY voiceStatusChanged)
+    Q_PROPERTY(bool canUndoVoice READ canUndoVoice NOTIFY canUndoVoiceChanged)
 public:
     using KeyFallback = std::function<void(bool down, int qtKey, int modifiers, const QString &text)>;
 
@@ -43,8 +55,16 @@ public:
     bool isValid() const override { return true; }
     void showInputPanel() override;
     void hideInputPanel() override;
-    void setManualOnly(bool enabled) { m_manualOnly = enabled; }
+    void setManualOnly(bool enabled);
     bool isManualOnly() const { return m_manualOnly; }
+    bool autoShow() const { return !m_manualOnly; }
+    Q_INVOKABLE void setAutoShow(bool enabled);
+    void initAutoShow(bool defaultEnabled);
+    bool suppressAutoShow() const { return m_suppressAutoShow; }
+    void setSuppressAutoShow(bool suppress);
+    qreal insetHeight() const { return m_insetHeight; }
+    Q_INVOKABLE void setInsetHeight(qreal height);
+    QRectF cursorRect() const { return m_cursorRect; }
     void setDismissOnFocusLoss(bool enabled) { m_dismissOnFocusLoss = enabled; }
     void setKeyFallback(KeyFallback fallback) { m_keyFallback = std::move(fallback); }
     bool isInputPanelVisible() const override { return m_visible; }
@@ -78,29 +98,68 @@ public:
     Q_INVOKABLE void trackMove(qreal dx, qreal dy);   // сдвиг пальца, точки
     Q_INVOKABLE void trackEnd();
 
+    QString voiceState() const { return m_voiceState; }
+    qreal voiceLevel() const { return m_voiceLevel; }
+    QString voiceStatus() const { return m_voiceStatus; }
+    bool canUndoVoice() const { return m_lastVoiceChars > 0; }
+    Q_INVOKABLE void toggleVoice();
+    Q_INVOKABLE void stopVoice();
+    Q_INVOKABLE void cancelVoice();
+    Q_INVOKABLE void undoVoice();
+    Q_INVOKABLE void pasteClipboard();
+
 signals:
     void visibleChanged();
+    void autoShowChanged();
+    void suppressAutoShowChanged();
+    void insetHeightChanged();
+    void cursorRectChanged();
     void trackingChanged();
     void trackPointChanged();
     void layoutChanged();
     void focusObjectChanged();
+    void voiceStateChanged();
+    void voiceLevelChanged();
+    void voiceStatusChanged();
+    void canUndoVoiceChanged();
 
 private:
     QVariant query(Qt::InputMethodQuery q) const;
     bool usesDirectInput(QObject *focus) const;
     void setVisible(bool visible);
+    void updateCursorRect();
+    void setVoiceState(const QString &state, const QString &status = QString());
+    void setVoiceLevel(qreal level);
+    void clearVoiceUndo();
+    bool ensureVoiceSocket();
+    void closeVoiceSocket();
+    bool sendVoiceCommand(const char *cmd);
+    void onVoiceSocketReady();
+    void handleVoiceMessage(const QByteArray &line);
 
     bool m_visible = false;
     bool m_manual = false;
     bool m_manualOnly = false;
+    bool m_suppressAutoShow = false;
+    bool m_lastWaylandImEnabled = false;
     bool m_dismissOnFocusLoss = false;
     QString m_layout = QStringLiteral("EN");
     KeyFallback m_keyFallback;
     QRectF m_rect;
+    qreal m_insetHeight = 0.0;
+    QRectF m_cursorRect;
     bool m_tracking = false;
     QPointer<QObject> m_trackItem;
     QPointF m_trackPoint;
     qreal m_arrowCarry = 0;   // поле без positionAt: накопленный сдвиг до следующей стрелки
+    QString m_voiceState = QStringLiteral("idle");
+    qreal m_voiceLevel = 0.0;
+    QString m_voiceStatus;
+    int m_lastVoiceChars = 0;
+    int m_voiceFd = -1;
+    QSocketNotifier *m_voiceNotifier = nullptr;
+    QTimer *m_voiceErrorTimer = nullptr;
+    QByteArray m_voiceReadBuf;
     static inline bool s_realKeys = false;
 };
 

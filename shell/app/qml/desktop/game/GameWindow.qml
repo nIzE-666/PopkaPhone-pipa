@@ -128,6 +128,7 @@ Item {
 
     // ---------- фон (полоса) ----------
     Shape {
+        visible: !win.panelMode
         preferredRendererType: Shape.CurveRenderer
         ShapePath {
             fillColor: DeskStyle.bg
@@ -143,7 +144,13 @@ Item {
         width: win.width
         height: win.height - win.barH
         clip: true   // чёрное поле — контур всего окна, от полосы вниз
+        Rectangle {
+            anchors.fill: parent
+            color: "black"
+            visible: win.e <= 0
+        }
         Shape {
+            visible: win.e > 0
             y: -win.barH
             preferredRendererType: Shape.CurveRenderer
             ShapePath {
@@ -324,6 +331,7 @@ Item {
 
     // ---------- рамка ----------
     Shape {
+        visible: !win.panelMode
         z: 999
         preferredRendererType: Shape.CurveRenderer
         ShapePath {

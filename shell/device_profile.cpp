@@ -12,8 +12,8 @@ namespace {
 const DeviceProfile redfin{"redfin", false, true, 2.75, 432, 0, 90, {{60, 0}, {90, 1}},
                            {{{0, 6, 1363200}, {6, 1, 1478400}, {7, 1, 1766400}}},
                            true, true, true, true, 0};
-const DeviceProfile pipa{"pipa", true, false, 2.0, 309, 90, 60,
-                         {},
+const DeviceProfile pipa{"pipa", true, false, 2.0, 309, 90, 120,
+                         {{30, 6}, {48, 5}, {50, 4}, {60, 3}, {90, 2}, {120, 0}, {144, 1}},
                          {{{0, 4, 0}, {4, 3, 0}, {7, 1, 0}}},
                          false, false, true, true, 30};
 const DeviceProfile unknown{"unknown", false, false, redfin.density, redfin.panelDpi, 0, 60, {},

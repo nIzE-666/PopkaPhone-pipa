@@ -4,6 +4,7 @@
 #include "stream_screen.h"
 
 #include <QDBusConnection>
+#include <QDBusConnectionInterface>
 #include <QDBusMessage>
 #include <QElapsedTimer>
 #include <QtGui/private/qeventpoint_p.h>
@@ -86,9 +87,12 @@ void StreamInput::setDesktop(StreamScreen *desktop)
 {
     if (desktop == m_desktop)
         return;
-    if (m_desktop && m_buttons)
-        pointer(0, m_pointerAt.x() / m_desktop->logicalSize().width(),
-                m_pointerAt.y() / m_desktop->logicalSize().height());   // отпустить кнопки на прежнем
+    if (m_desktop && m_buttons) {
+        const QSize l = m_desktop->logicalSize();
+        if (l.width() > 0 && l.height() > 0)
+            pointer(0, m_pointerAt.x() / l.width(),
+                    m_pointerAt.y() / l.height());   // отпустить кнопки на прежнем
+    }
     m_desktop = desktop;
     m_buttons = 0;
 }
@@ -237,7 +241,7 @@ void StreamInput::sendTouch(int id, int state, QPointF pos)
         tp.state = s;
         tp.area = QRectF(0, 0, 8, 8);
         tp.area.moveCenter(p);
-        tp.normalPosition = QPointF(p.x() / g.width(), p.y() / g.height());
+        tp.normalPosition = (g.width() > 0 && g.height() > 0) ? QPointF(p.x() / g.width(), p.y() / g.height()) : QPointF();
         tp.pressure = s == QEventPoint::State::Released ? 0 : 1;
         points.append(tp);
     };
@@ -395,10 +399,11 @@ void StreamInput::key(bool down, int qtKey, int modifiers, const QString &text)
         // физической клавиатуры в самом Android
         // окно игры (docs/GAMES.md; свойство gameKeys) — тоже клавишами Wayland, но по месту клавиши и без
         // модификаторов: кнопкам геймпада раскладка и Shift не важны
-        bool android = false, game = false;
-        for (QQuickItem *i = app; i && !android && !game; i = i->parentItem()) {
-            android = i->property("androidKeys").toBool();
-            game = i->property("gameKeys").toBool();
+        bool android = false, game = false, hasNaomiIm = false;
+        for (QQuickItem *i = app; i; i = i->parentItem()) {
+            if (!android) android = i->property("androidKeys").toBool();
+            if (!game) game = i->property("gameKeys").toBool();
+            if (!hasNaomiIm) hasNaomiIm = i->property("naomiInput").toBool();
         }
         if (android) {
             keyToAndroid(app, down, qtKey, modifiers, text);
@@ -409,7 +414,28 @@ void StreamInput::key(bool down, int qtKey, int modifiers, const QString &text)
             return;
         }
         const qint64 pid = app->surface()->client()->processId();
-        QDBusMessage m = QDBusMessage::createMethodCall(QStringLiteral("org.naomi.Input.p%1").arg(pid),
+        const QString imService = QStringLiteral("org.naomi.Input.p%1").arg(pid);
+        if (!hasNaomiIm) {
+            const ulong nowMs = eventTime();
+            bool registered = false;
+            auto it = m_naomiImCache.constFind(pid);
+            if (it != m_naomiImCache.constEnd() && (nowMs - it->second) < 2000) {
+                registered = it->first;
+            } else {
+                auto *busIface = QDBusConnection::sessionBus().interface();
+                registered = busIface && busIface->isServiceRegistered(imService);
+                if (m_naomiImCache.size() > 64)
+                    m_naomiImCache.clear();
+                m_naomiImCache.insert(pid, {registered, nowMs});
+            }
+            if (!registered) {
+                // Внешние Linux/Wayland-приложения (Telegram, Stream Tube, GTK, Electron)
+                // используют стандартный wl_keyboard + text-input-v3, а не D-Bus org.naomi.Input.
+                keyToAndroid(app, down, qtKey, modifiers, text, true);
+                return;
+            }
+        }
+        QDBusMessage m = QDBusMessage::createMethodCall(imService,
                                                         QStringLiteral("/input"), QStringLiteral("org.naomi.Input"),
                                                         QStringLiteral("key"));
         m << down << qtKey << modifiers << text;
@@ -541,7 +567,8 @@ static int linuxKey(int qtKey)
 // своя раскладка Android, русские на правом Alt (wayland_keyboard.kcm, tools/naomi android tune), — так раскладку в
 // Android переключать не нужно; сочетания и особые клавиши (Ctrl+C, Enter, стрелки) — событием Qt элементу окна
 // (Qt Wayland найдёт код по клавише Qt), а их Shift, Ctrl, Alt, Win — нажатиями их клавиш, как держат у зрителя.
-void StreamInput::keyToAndroid(QWaylandQuickItem *app, bool down, int qtKey, int modifiers, const QString &text)
+void StreamInput::keyToAndroid(QWaylandQuickItem *app, bool down, int qtKey, int modifiers, const QString &text,
+                               bool linuxWayland)
 {
     QWaylandSeat *seat = app->compositor() ? app->compositor()->defaultSeat() : nullptr;
     QWaylandKeyboard *keyboard = seat ? seat->keyboard() : nullptr;
@@ -552,12 +579,12 @@ void StreamInput::keyToAndroid(QWaylandQuickItem *app, bool down, int qtKey, int
     static const struct { Qt::KeyboardModifier mod; int key; uint code; } kMods[] = {
         {Qt::ShiftModifier, Qt::Key_Shift, 42 + 8}, {Qt::ControlModifier, Qt::Key_Control, 29 + 8},
         {Qt::AltModifier, Qt::Key_Alt, 56 + 8}, {Qt::MetaModifier, Qt::Key_Meta, 125 + 8}};
-    // Программа Linux (свойство textCommit — окно Claude, docs/CLAUDE.md): модификаторы она знает только по
+    // Программа Linux (свойство textCommit или внешний Wayland-клиент): модификаторы она знает только по
     // wl_keyboard.modifiers, а sendKeyPressEvent их не шлёт (см. holdModifiers) — Shift к ней не доходил
     // («Test» печаталось «test»). Ей — и состояние модификаторов. Своей русской раскладки у неё нет (раскладка
     // композитора — английская): буква не с английской клавиатуры — текстом, QInputMethodEvent окну, Qt отдаёт его
     // программе по text-input-v3 (Main.qml, TextInputManagerV3)
-    bool commit = false;
+    bool commit = linuxWayland;
     for (QQuickItem *i = app; i && !commit; i = i->parentItem())
         commit = i->property("textCommit").toBool();
     auto hold = [&](const auto &m, bool on) {
@@ -568,6 +595,13 @@ void StreamInput::keyToAndroid(QWaylandQuickItem *app, bool down, int qtKey, int
             QWaylandKeyboardPrivate::get(keyboard)->updateModifierState(
                 m.code, on ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
         m_androidMods.setFlag(m.mod, on);
+        if (m_androidMods) {
+            m_androidSeat = seat;
+            m_androidCommit = commit;
+        } else {
+            m_androidSeat = nullptr;
+            m_androidCommit = false;
+        }
     };
     for (const auto &m : kMods) {
         if (qtKey == m.key) {   // сам модификатор (окно Mac шлёт и их)
@@ -676,6 +710,31 @@ void StreamInput::releaseAll()
     m_gestureTimer.stop();
     if (m_scrolling)
         scroll(0, 0, 0, 0, stream::ScrollEnd);
+    if (m_desktop && m_buttons) {
+        const QSize l = m_desktop->logicalSize();
+        if (l.width() > 0 && l.height() > 0)
+            pointer(0, m_pointerAt.x() / l.width(), m_pointerAt.y() / l.height());
+        else
+            m_buttons = 0;
+    }
+    releaseModifiers();
+    if (m_androidMods && m_androidSeat && m_androidSeat->keyboard()) {
+        auto *kb = m_androidSeat->keyboard();
+        static const struct { Qt::KeyboardModifier mod; uint code; } kMods[] = {
+            {Qt::ShiftModifier, 42 + 8}, {Qt::ControlModifier, 29 + 8},
+            {Qt::AltModifier, 56 + 8}, {Qt::MetaModifier, 125 + 8}};
+        for (const auto &m : kMods) {
+            if (m_androidMods & m.mod) {
+                kb->sendKeyReleaseEvent(m.code);
+                if (m_androidCommit)
+                    QWaylandKeyboardPrivate::get(kb)->updateModifierState(m.code, WL_KEYBOARD_KEY_STATE_RELEASED);
+            }
+        }
+    }
+    m_androidMods = Qt::NoModifier;
+    m_androidSeat = nullptr;
+    m_androidCommit = false;
     m_shotKeys.clear();
+    m_onceKeys.clear();
     m_cmdKeys.clear();
 }
