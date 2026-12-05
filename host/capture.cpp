@@ -39,6 +39,7 @@ void DxgiCapture::shutdown() {
     if (m_device) { m_device->Release(); m_device = nullptr; }
     m_width.store(0, std::memory_order_relaxed);
     m_height.store(0, std::memory_order_relaxed);
+    m_deviceName.clear();
     m_lastHotX = 0;
     m_lastHotY = 0;
 }
@@ -103,6 +104,7 @@ bool DxgiCapture::init(const std::wstring &deviceName) {
     }
 
     m_desktopRect = foundDesc.DesktopCoordinates;
+    m_deviceName = foundDesc.DeviceName;
     int w = int(m_desktopRect.right - m_desktopRect.left) & ~1;
     int h = int(m_desktopRect.bottom - m_desktopRect.top) & ~1;
     m_width.store(w, std::memory_order_relaxed);
@@ -200,11 +202,20 @@ void DxgiCapture::convertPointerShape(const DXGI_OUTDUPL_POINTER_SHAPE_INFO &inf
             const uint8_t *src = raw.data() + size_t(y) * info.Pitch;
             uint8_t *dst = out.shapeBgra.data() + size_t(y) * size_t(w) * 4;
             for (int x = 0; x < w; ++x) {
-                uint8_t a = src[x * 4 + 3];
-                dst[x * 4 + 0] = src[x * 4 + 0];
-                dst[x * 4 + 1] = src[x * 4 + 1];
-                dst[x * 4 + 2] = src[x * 4 + 2];
-                dst[x * 4 + 3] = (a == 0xFF) ? 0x00 : 0xFF;
+                const uint8_t b = src[x * 4 + 0];
+                const uint8_t g = src[x * 4 + 1];
+                const uint8_t r = src[x * 4 + 2];
+                const uint8_t a = src[x * 4 + 3];
+                if (a == 0xFF) {
+                    if (r == 0 && g == 0 && b == 0) {
+                        dst[x * 4 + 0] = 0; dst[x * 4 + 1] = 0; dst[x * 4 + 2] = 0; dst[x * 4 + 3] = 0;
+                    } else {
+                        // XOR-пиксель (например I-beam): делаем видимым контрастным
+                        dst[x * 4 + 0] = 240; dst[x * 4 + 1] = 240; dst[x * 4 + 2] = 255; dst[x * 4 + 3] = 220;
+                    }
+                } else {
+                    dst[x * 4 + 0] = b; dst[x * 4 + 1] = g; dst[x * 4 + 2] = r; dst[x * 4 + 3] = 0xFF;
+                }
             }
         }
     } else if (info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
@@ -291,6 +302,15 @@ bool DxgiCapture::acquire(uint32_t timeoutMs, CapturedFrame &out, bool fullRange
     if (m_gdiMode) {
         if (!m_screenDc || !m_memDc || !m_dibBits)
             return false;
+        // Проверяем, не изменилось ли разрешение монитора (смена режима / пробуждение после сна ПК).
+        if (!m_deviceName.empty()) {
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(m_deviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
+                if (int(dm.dmPelsWidth) != curW || int(dm.dmPelsHeight) != curH)
+                    return false;
+            }
+        }
         Sleep(std::max<uint32_t>(4, timeoutMs));
         if (BitBlt(m_memDc, 0, 0, curW, curH, m_screenDc,
                    m_desktopRect.left, m_desktopRect.top, SRCCOPY)) {

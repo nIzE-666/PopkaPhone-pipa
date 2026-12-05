@@ -14,6 +14,10 @@
 #include <QJsonObject>
 #include <QLoggingCategory>
 #include <QProcess>
+#include <QRegularExpression>
+#include <QTimer>
+
+#include <memory>
 
 Q_LOGGING_CATEGORY(lcTabletBridge, "naomi.tablet.bridge")
 
@@ -327,21 +331,38 @@ QString TabletStatusBridge::modeLabel() const
 
 void TabletStatusBridge::parsePipaModeOutput(const QString &text)
 {
-    const QString low = text.toLower();
-    if (low.contains(QLatin1String("auto")))
-        m_modeSelected = QStringLiteral("auto");
-    else if (low.contains(QLatin1String("home")))
-        m_modeSelected = QStringLiteral("home");
-    else if (low.contains(QLatin1String("away")))
-        m_modeSelected = QStringLiteral("away");
+    // Строгий разбор формата `Active: home (configured: auto) | SSID: ...` без ложных срабатываний на имя SSID.
+    static const QRegularExpression activeCfgRe(
+        QStringLiteral(R"(active\s*:\s*(home|away|auto)(?:\s*\(\s*configured\s*:\s*(home|away|auto)\s*\))?)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression cfgOnlyRe(
+        QStringLiteral(R"((?:configured|mode)\s*:\s*(home|away|auto))"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression effOnlyRe(
+        QStringLiteral(R"(effective\s*:\s*(home|away))"),
+        QRegularExpression::CaseInsensitiveOption);
 
-    if (low.contains(QLatin1String("effective: home")) || low.contains(QLatin1String("active: home"))
-        || (m_modeSelected == QLatin1String("home"))) {
-        m_modeEffective = QStringLiteral("home");
-    } else if (low.contains(QLatin1String("effective: away")) || low.contains(QLatin1String("active: away"))
-               || (m_modeSelected == QLatin1String("away"))) {
-        m_modeEffective = QStringLiteral("away");
+    const auto m = activeCfgRe.match(text);
+    if (m.hasMatch()) {
+        const QString act = m.captured(1).toLower();
+        const QString cfg = m.captured(2).toLower();
+        if (!cfg.isEmpty())
+            m_modeSelected = cfg;
+        else if (act == QLatin1String("auto") || act == QLatin1String("home") || act == QLatin1String("away"))
+            m_modeSelected = act;
+        if (act == QLatin1String("home") || act == QLatin1String("away"))
+            m_modeEffective = act;
+        return;
     }
+
+    const auto mc = cfgOnlyRe.match(text);
+    if (mc.hasMatch())
+        m_modeSelected = mc.captured(1).toLower();
+    const auto me = effOnlyRe.match(text);
+    if (me.hasMatch())
+        m_modeEffective = me.captured(1).toLower();
+    else if (m_modeSelected == QLatin1String("home") || m_modeSelected == QLatin1String("away"))
+        m_modeEffective = m_modeSelected;
 }
 
 void TabletStatusBridge::refreshMode()
@@ -366,20 +387,34 @@ void TabletStatusBridge::refreshMode()
 
     auto *proc = new QProcess(this);
     proc->setStandardInputFile(QProcess::nullDevice());
-    connect(proc, &QProcess::finished, this, [this, proc](int code, QProcess::ExitStatus st) {
-        proc->deleteLater();
-        if (st == QProcess::NormalExit && code == 0) {
+    auto *timer = new QTimer(proc);
+    timer->setSingleShot(true);
+    auto done = std::make_shared<bool>(false);
+    auto finish = [this, proc, timer, done](bool ok) {
+        if (*done)
+            return;
+        *done = true;
+        timer->stop();
+        if (ok) {
             parsePipaModeOutput(QString::fromUtf8(proc->readAllStandardOutput()));
             m_modeError.clear();
         }
+        proc->deleteLater();
         emit modeChanged();
+    };
+    connect(timer, &QTimer::timeout, this, [proc, finish] {
+        if (proc->state() != QProcess::NotRunning)
+            proc->kill();
+        finish(false);
     });
-    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
-        if (err == QProcess::FailedToStart) {
-            proc->deleteLater();
-            emit modeChanged();
-        }
+    connect(proc, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus st) {
+        finish(st == QProcess::NormalExit && code == 0);
     });
+    connect(proc, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart)
+            finish(false);
+    });
+    timer->start(10000);
     proc->start(kPipaModeBin, {QStringLiteral("status")});
 }
 
@@ -397,26 +432,39 @@ void TabletStatusBridge::setSecurityMode(const QString &mode)
 
     auto *proc = new QProcess(this);
     proc->setStandardInputFile(QProcess::nullDevice());
-    connect(proc, &QProcess::finished, this, [this, proc, norm](int code, QProcess::ExitStatus st) {
+    auto *timer = new QTimer(proc);
+    timer->setSingleShot(true);
+    auto done = std::make_shared<bool>(false);
+    auto finish = [this, proc, timer, done, norm](bool ok, const QString &errMsg) {
+        if (*done)
+            return;
+        *done = true;
+        timer->stop();
+        const QString out = ok ? QString::fromUtf8(proc->readAllStandardOutput()) : QString();
         proc->deleteLater();
         m_modeBusy = false;
-        if (st == QProcess::NormalExit && code == 0) {
+        if (ok) {
             m_modeSelected = norm;
-            parsePipaModeOutput(QString::fromUtf8(proc->readAllStandardOutput()));
+            parsePipaModeOutput(out);
             refreshMode();
         } else {
-            m_modeError = QStringLiteral("Нет прав для pipa-mode");
+            m_modeError = errMsg;
             emit modeChanged();
         }
+    };
+    connect(timer, &QTimer::timeout, this, [proc, finish] {
+        if (proc->state() != QProcess::NotRunning)
+            proc->kill();
+        finish(false, QStringLiteral("Таймаут pipa-mode"));
     });
-    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
-        if (err == QProcess::FailedToStart) {
-            proc->deleteLater();
-            m_modeBusy = false;
-            m_modeError = QStringLiteral("Не удалось запустить pipa-mode");
-            emit modeChanged();
-        }
+    connect(proc, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus st) {
+        finish(st == QProcess::NormalExit && code == 0, QStringLiteral("Нет прав для pipa-mode"));
     });
+    connect(proc, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart)
+            finish(false, QStringLiteral("Не удалось запустить pipa-mode"));
+    });
+    timer->start(15000);
     proc->start(QStringLiteral("/usr/bin/sudo"), {QStringLiteral("-n"), kPipaModeBin, norm});
 }
 
@@ -436,29 +484,45 @@ void TabletStatusBridge::refreshTgProxy()
 {
     auto *proc = new QProcess(this);
     proc->setStandardInputFile(QProcess::nullDevice());
-    connect(proc, &QProcess::finished, this, [this, proc](int, QProcess::ExitStatus) {
+    auto *timer = new QTimer(proc);
+    timer->setSingleShot(true);
+    auto done = std::make_shared<bool>(false);
+    auto finish = [this, proc, timer, done](bool ok) {
+        if (*done)
+            return;
+        *done = true;
+        timer->stop();
+        if (ok) {
+            const QStringList lines = QString::fromUtf8(proc->readAllStandardOutput()).trimmed().split(u'\n');
+            QString loadState;
+            QString activeState;
+            for (const QString &line : lines) {
+                if (line.startsWith(QLatin1String("LoadState=")))
+                    loadState = line.mid(10).trimmed();
+                else if (line.startsWith(QLatin1String("ActiveState=")))
+                    activeState = line.mid(12).trimmed();
+            }
+            const bool avail = !loadState.isEmpty() && loadState != QLatin1String("not-found");
+            const bool active = avail && (activeState == QLatin1String("active"));
+            if (avail != m_tgProxyAvailable || active != m_tgProxyActive) {
+                m_tgProxyAvailable = avail;
+                m_tgProxyActive = active;
+                emit tgProxyChanged();
+            }
+        }
         proc->deleteLater();
-        const QStringList lines = QString::fromUtf8(proc->readAllStandardOutput()).trimmed().split(u'\n');
-        QString loadState;
-        QString activeState;
-        for (const QString &line : lines) {
-            if (line.startsWith(QLatin1String("LoadState=")))
-                loadState = line.mid(10).trimmed();
-            else if (line.startsWith(QLatin1String("ActiveState=")))
-                activeState = line.mid(12).trimmed();
-        }
-        const bool avail = !loadState.isEmpty() && loadState != QLatin1String("not-found");
-        const bool active = avail && (activeState == QLatin1String("active"));
-        if (avail != m_tgProxyAvailable || active != m_tgProxyActive) {
-            m_tgProxyAvailable = avail;
-            m_tgProxyActive = active;
-            emit tgProxyChanged();
-        }
+    };
+    connect(timer, &QTimer::timeout, this, [proc, finish] {
+        if (proc->state() != QProcess::NotRunning)
+            proc->kill();
+        finish(false);
     });
-    connect(proc, &QProcess::errorOccurred, this, [proc](QProcess::ProcessError err) {
+    connect(proc, &QProcess::finished, this, [finish](int, QProcess::ExitStatus) { finish(true); });
+    connect(proc, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError err) {
         if (err == QProcess::FailedToStart)
-            proc->deleteLater();
+            finish(false);
     });
+    timer->start(10000);
     proc->start(QStringLiteral("systemctl"),
                 {QStringLiteral("show"), QStringLiteral("-p"), QStringLiteral("LoadState"),
                  QStringLiteral("-p"), QStringLiteral("ActiveState"), kTgProxyUnit});
@@ -475,22 +539,35 @@ void TabletStatusBridge::toggleTgProxy()
     const QString action = m_tgProxyActive ? QStringLiteral("stop") : QStringLiteral("start");
     auto *proc = new QProcess(this);
     proc->setStandardInputFile(QProcess::nullDevice());
-    connect(proc, &QProcess::finished, this, [this, proc](int code, QProcess::ExitStatus st) {
+    auto *timer = new QTimer(proc);
+    timer->setSingleShot(true);
+    auto done = std::make_shared<bool>(false);
+    auto finish = [this, proc, timer, done](bool ok, const QString &errMsg, bool refresh) {
+        if (*done)
+            return;
+        *done = true;
+        timer->stop();
         proc->deleteLater();
         m_tgProxyBusy = false;
-        if (st != QProcess::NormalExit || code != 0)
-            m_tgProxyError = QStringLiteral("Нет прав sudo для pipa-tg-proxy");
-        refreshTgProxy();
+        if (!ok)
+            m_tgProxyError = errMsg;
+        if (refresh)
+            refreshTgProxy();
         emit tgProxyChanged();
+    };
+    connect(timer, &QTimer::timeout, this, [proc, finish] {
+        if (proc->state() != QProcess::NotRunning)
+            proc->kill();
+        finish(false, QStringLiteral("Таймаут управления pipa-tg-proxy"), true);
     });
-    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
-        if (err == QProcess::FailedToStart) {
-            proc->deleteLater();
-            m_tgProxyBusy = false;
-            m_tgProxyError = QStringLiteral("systemctl недоступен");
-            emit tgProxyChanged();
-        }
+    connect(proc, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus st) {
+        finish(st == QProcess::NormalExit && code == 0, QStringLiteral("Нет прав sudo для pipa-tg-proxy"), true);
     });
+    connect(proc, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart)
+            finish(false, QStringLiteral("systemctl недоступен"), false);
+    });
+    timer->start(15000);
     proc->start(QStringLiteral("/usr/bin/sudo"),
                 {QStringLiteral("-n"), QStringLiteral("systemctl"), action, kTgProxyUnit});
 }

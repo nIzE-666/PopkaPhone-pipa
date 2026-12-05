@@ -152,7 +152,8 @@ bool TouchResampler::sampleAt(int64_t sampleTimeNs, TouchFrame &out) const noexc
         return false;
 
     out = m_latest;
-    out.timestampNs = std::max(m_latest.timestampNs, sampleTimeNs);
+    const int64_t aheadNs = sampleTimeNs - m_latest.timestampNs;
+    out.timestampNs = (aheadNs > 0 && aheadNs <= kMaxExtrapolationNs) ? sampleTimeNs : m_latest.timestampNs;
 
     for (int i = 0; i < kMaxTouchSlots; ++i) {
         auto &slot = out.points[size_t(i)];

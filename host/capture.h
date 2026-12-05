@@ -72,6 +72,7 @@ private:
 
     std::atomic<int> m_width{0};
     std::atomic<int> m_height{0};
+    std::wstring m_deviceName;
     RECT m_desktopRect{};
     uint64_t m_lastShapeId = 0;
     int16_t m_lastHotX = 0;

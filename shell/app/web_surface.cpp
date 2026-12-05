@@ -172,11 +172,7 @@ void WebSurface::syncRouterMode()
     using Mode = naomi::touch::ClientTouchRouter::Mode;
     if (m_touchMode == QLatin1String("native"))
         m_touchRouter->setMode(Mode::NativeWaylandTouch);
-    else if (m_touchMode == QLatin1String("pointer"))
-        m_touchRouter->setMode(Mode::KineticPointerShim);
-    else if (m_touchMode == QLatin1String("auto"))
-        m_touchRouter->setMode(Mode::Auto);
-    else if (m_touchToPointer)
+    else if (m_touchMode == QLatin1String("pointer") || m_touchToPointer)
         m_touchRouter->setMode(Mode::KineticPointerShim);
     else
         m_touchRouter->setMode(Mode::Auto);

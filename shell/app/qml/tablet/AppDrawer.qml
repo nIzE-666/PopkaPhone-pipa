@@ -90,21 +90,29 @@ Item {
 
         if ((drawer.category === "all" || drawer.category === "android") && naomiAndroid.installed) {
             const aApps = naomiAndroid.apps || []
+            const seenPkgs = {}
             for (const a of aApps) {
-                if (match(a.name || a.pkg, a.pkg || "")) {
+                const pkg = String(a.pkg || "")
+                if (!pkg || seenPkgs[pkg])
+                    continue
+                seenPkgs[pkg] = true
+                // В «Все» не дублируем Android Telegram поверх встроенного Telegram
+                if (drawer.category === "all" && !q && pkg.indexOf("org.telegram.messenger") === 0)
+                    continue
+                if (match(a.name || pkg, pkg)) {
                     list.push({
-                        key: "android:" + a.pkg,
+                        key: "android:" + pkg,
                         type: "android",
-                        pkg: a.pkg,
+                        pkg: pkg,
                         category: "android",
-                        title: a.name || a.pkg,
+                        title: a.name || pkg,
                         icon: "android",
                         image: a.icon ? String(a.icon) : "",
                         tint: "#7DE0B7"
                     })
                 }
             }
-            if (match("Google Play", "com.android.vending")) {
+            if (!seenPkgs["com.android.vending"] && match("Google Play", "com.android.vending")) {
                 list.push({
                     key: "android:com.android.vending",
                     type: "android",
@@ -116,7 +124,7 @@ Item {
                     tint: "#7DE0B7"
                 })
             }
-            if (match("Настройки Android", "com.android.settings")) {
+            if (!seenPkgs["com.android.settings"] && match("Настройки Android", "com.android.settings")) {
                 list.push({
                     key: "android:com.android.settings",
                     type: "android",
@@ -221,8 +229,8 @@ Item {
                     id: searchInput
                     anchors.left: searchIcon.right
                     anchors.leftMargin: 10
-                    anchors.right: clearBtn.visible ? clearBtn.left : parent.right
-                    anchors.rightMargin: 12
+                    anchors.right: clearBtn.visible ? clearBtn.left : kbdSearchBtn.left
+                    anchors.rightMargin: 8
                     anchors.top: parent.top
                     anchors.bottom: parent.bottom
                     verticalAlignment: TextInput.AlignVCenter
@@ -246,8 +254,8 @@ Item {
                 Rectangle {
                     id: clearBtn
                     visible: searchInput.text !== ""
-                    anchors.right: parent.right
-                    anchors.rightMargin: 6
+                    anchors.right: kbdSearchBtn.left
+                    anchors.rightMargin: 4
                     anchors.verticalCenter: parent.verticalCenter
                     width: 40; height: 40; radius: 14
                     color: clearTap.pressed ? ThemePriliv.surfacePressed : "transparent"
@@ -263,6 +271,35 @@ Item {
                         onTapped: {
                             searchInput.text = ""
                             drawer.query = ""
+                        }
+                    }
+                }
+
+                Rectangle {
+                    id: kbdSearchBtn
+                    anchors.right: parent.right
+                    anchors.rightMargin: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 40; height: 40; radius: 14
+                    color: kbdSearchTap.pressed ? ThemePriliv.surfacePressed
+                         : (typeof naomiKeyboard !== "undefined" && naomiKeyboard && naomiKeyboard.visible)
+                           ? ThemePriliv.accentSoft : "transparent"
+                    Text {
+                        anchors.centerIn: parent
+                        text: "keyboard"
+                        font.family: ThemePriliv.fontIcons
+                        font.pixelSize: 20
+                        color: (typeof naomiKeyboard !== "undefined" && naomiKeyboard && naomiKeyboard.visible)
+                               ? ThemePriliv.accent : ThemePriliv.focus
+                    }
+                    TapHandler {
+                        id: kbdSearchTap
+                        onTapped: {
+                            searchInput.forceActiveFocus()
+                            if (typeof naomiKeyboard !== "undefined" && naomiKeyboard)
+                                naomiKeyboard.toggle()
+                            else
+                                Qt.inputMethod.show()
                         }
                     }
                 }

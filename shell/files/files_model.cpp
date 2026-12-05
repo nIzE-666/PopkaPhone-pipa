@@ -322,9 +322,33 @@ void FilesModel::apply(QList<Item> items, bool reset)
                 }
                 continue;
             }
+            // Если элемент уже есть ниже (смена порядка при сортировке по дате/размеру) — перемещаем, а не дублируем!
+            int existing = -1;
+            for (int j = i + 1; j < m_items.size(); ++j) {
+                if (m_items[j].path == items[i].path) {
+                    existing = j;
+                    break;
+                }
+            }
+            if (existing >= 0) {
+                beginMoveRows({}, existing, existing, {}, i);
+                m_items.move(existing, i);
+                endMoveRows();
+                const Item &o = m_items[i], &n = items[i];
+                if (o.size != n.size || o.date != n.date || o.name != n.name) {
+                    m_items[i] = n;
+                    emit dataChanged(index(i), index(i));
+                }
+                continue;
+            }
             beginInsertRows({}, i, i);
             m_items.insert(i, items[i]);
             endInsertRows();
+        }
+        if (m_items.size() > items.size()) {
+            beginRemoveRows({}, int(items.size()), int(m_items.size()) - 1);
+            m_items.resize(items.size());
+            endRemoveRows();
         }
     }
     if (int(m_items.size()) != before || reset)

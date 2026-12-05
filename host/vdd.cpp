@@ -122,6 +122,8 @@ void VirtualDisplay::detach() {
             inBuf[0] = uint8_t((m_displayIdx >> 8) & 0xFF);
             inBuf[1] = uint8_t(m_displayIdx & 0xFF);
             ioctl(kIoctlRemove, inBuf, sizeof(inBuf), nullptr, 0);
+            uint8_t ping[32] = {};
+            ioctl(kIoctlUpdate, ping, sizeof(ping), nullptr, 0);
             m_displayIdx = -1;
         }
         CloseHandle(m_handle);
@@ -152,15 +154,21 @@ bool VirtualDisplay::setMode(int width, int height, int hz, int rotationDeg) {
     else if (rotationDeg == 180) orient = DMDO_180;
     else if (rotationDeg == 270) orient = DMDO_270;
 
-    // Подбираем ближайший поддерживаемый драйвером режим (или запрашиваем напрямую)
+    // Подбираем ближайший поддерживаемый драйвером режим (учитывая, что Parsec VDD перечисляет режимы
+    // в альбомном виде W>H, а в портрете ширина и высота меняются местами).
+    const int reqLong = std::max(width, height);
+    const int reqShort = std::min(width, height);
     DEVMODEW best{};
     bool foundBest = false;
     int bestScore = 1 << 30;
     DEVMODEW cand{};
     cand.dmSize = sizeof(cand);
     for (DWORD i = 0; EnumDisplaySettingsW(m_monitor.deviceName.c_str(), i, &cand); ++i) {
-        int score = std::abs(int(cand.dmPelsWidth) - width) * 4
-                  + std::abs(int(cand.dmPelsHeight) - height) * 4
+        const int cw = int(cand.dmPelsWidth);
+        const int ch = int(cand.dmPelsHeight);
+        const int directErr = std::abs(cw - width) + std::abs(ch - height);
+        const int swappedErr = std::abs(std::max(cw, ch) - reqLong) + std::abs(std::min(cw, ch) - reqShort);
+        int score = std::min(directErr, swappedErr) * 4
                   + std::abs(int(cand.dmDisplayFrequency) - hz) * 20;
         if (score < bestScore) {
             bestScore = score;

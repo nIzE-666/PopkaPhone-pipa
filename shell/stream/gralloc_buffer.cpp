@@ -50,9 +50,10 @@ bool grallocAllocate(GrallocBuffer &b, int width, int height, int format, int us
         grallocFree(b, EGL_NO_DISPLAY);
         return false;
     }
+    // eglHybrisSerializeNativeBuffer performs a raw memcpy of borrowed native_handle_t fds (verified via
+    // objdump on pipa libhybris-eglplatformcommon.so.1 — no dup()); closing fds[1..] would close live
+    // Qualcomm ION metadata fds owned by b.buffer! Keep b.fd borrowed and do not close any serialized fd.
     b.fd = fds[0];
-    for (int i = 1; i < numFds; ++i)
-        if (fds[i] >= 0) ::close(fds[i]);
     b.stride = stride;
     const off_t end = lseek(b.fd, 0, SEEK_END);
     lseek(b.fd, 0, SEEK_SET);

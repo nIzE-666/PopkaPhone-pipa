@@ -26,7 +26,7 @@ const { ipcRenderer } = require('electron');
 const { connectionOptions, sshArguments } = require('./connection');
 const {
   message, input, readMessages,
-  parseUdpOffer, buildUdpHello, buildUdpNack, parseUdpVideoPacket, UdpReassembler,
+  parseUdpOffer, buildUdpAuthHello, buildUdpNack, parseUdpVideoPacket, UdpReassembler,
 } = require('./protocol');
 const {
   HEVC10_CODEC, annexBCodec, checkHevc10Support, decoderConfig, isHevc, isHevc10, windowsCodec,
@@ -383,7 +383,11 @@ function setMode(m) {
   send(T.MODE, Buffer.from([m === 'desktop' ? 1 : 0]));
 }
 ipcRenderer.on('mode', (_e, m) => setMode(m));
-ipcRenderer.on('toggle-hud', () => document.body.classList.toggle('hud'));
+const setHud = (on) => {
+  document.body.classList.toggle('hud', !!on);
+  ipcRenderer.send('hud-state', document.body.classList.contains('hud'));
+};
+ipcRenderer.on('toggle-hud', () => setHud(!document.body.classList.contains('hud')));
 
 // Форма стола — под окно (docs/DESKTOP.md, «Форма стола»): ширина стола та же (1280 точек, кадр 1920), высота — по
 // окну, от 16:9 до 4:3, кратная 4. Окно поменяли (тянут край, полный экран) — через 250 мс после последнего
@@ -519,6 +523,23 @@ splash(true, 0, 0);
 
 // ---------- связь ----------
 
+let lastAdbRefreshAt = 0;
+function refreshAdbForward() {
+  if (!IS_WINDOWS || !CONNECTION.usbPort) return;
+  const now = Date.now();
+  if (now - lastAdbRefreshAt < 3000) return;
+  lastAdbRefreshAt = now;
+  const adbExe = process.env.NAOMI_ADB || 'adb';
+  const serial = process.env.NAOMI_ADB_SERIAL || '';
+  const args = [];
+  if (serial) args.push('-s', serial);
+  args.push('forward', `tcp:${CONNECTION.usbPort}`, `tcp:${CONNECTION.port}`);
+  try {
+    const p = spawn(adbExe, args, { windowsHide: true, stdio: 'ignore' });
+    p.on('error', () => {});
+  } catch {}
+}
+
 function cableUp() {
   if (CONNECTION.usbPort) return Promise.resolve(true);
   return new Promise((done) => {
@@ -650,8 +671,11 @@ function open(way, use) {
     me.closeUdp();
     if (paths.get(way) !== me) return;
     paths.delete(way);
-    if (direct && !me.ready && (!active || active === me) && !failures.has(way)) {
-      failures.set(way, 'ADB: служба трансляции не отвечает');
+    if (direct && !me.ready) {
+      refreshAdbForward();
+      if ((!active || active === me) && !failures.has(way)) {
+        failures.set(way, 'ADB: служба трансляции не отвечает');
+      }
     }
     const delay = me.ready ? 1500 : backoffMs[way];
     if (!me.ready) backoffMs[way] = Math.min(15000, backoffMs[way] * 2);
@@ -958,15 +982,17 @@ function maybeAskUdp(me) {
 }
 
 function startUdpOnPath(me, offer) {
-  if (!CONNECTION.udpMedia || off || me.direct || paths.get(me.way) !== me) return;
+  if (!CONNECTION.udpMedia || off || me.direct || me.udpBlocked || paths.get(me.way) !== me) return;
   me.closeUdp();
   const sock = dgram.createSocket('udp4');
   const reasm = new UdpReassembler({ nackAfterMs: 12, nackRepeatMs: 15, maxNacks: 3, dropAfterMs: 70 });
   me.udpSock = sock;
   me.udpReasm = reasm;
-  const helloPkt = buildUdpHello(offer.token);
+  me.udpStartedAt = Date.now();
+  me.udpLastRxAt = 0;
   const sendHello = () => {
     if (me.udpSock !== sock) return;
+    const helloPkt = buildUdpAuthHello(offer.token);
     sock.send(helloPkt, offer.port, offer.ip, () => {});
   };
   const sendNack = (frameId, missing) => {
@@ -982,17 +1008,37 @@ function startUdpOnPath(me, offer) {
     if (me.udpSock !== sock || paths.get(me.way) !== me) return;
     const pkt = parseUdpVideoPacket(msg, offer.token);
     if (!pkt) return;
-    me.lastData = Date.now();
+    const nowWall = Date.now();
+    me.lastData = nowWall;
+    me.udpLastRxAt = nowWall;
     me.udpRx = true;
-    const assembled = reasm.onPacket(pkt, performance.now());
-    if (assembled) deliverVideo(me, assembled.body);
+    const now = performance.now();
+    const assembled = reasm.onPacket(pkt, now, sendNack, () => send(T.KEYFRAME));
+    if (assembled) {
+      deliverVideo(me, assembled.body);
+      for (const next of reasm.drainReady(now, () => send(T.KEYFRAME))) {
+        deliverVideo(me, next.body);
+      }
+    }
   });
   sock.bind(0, () => {
     if (me.udpSock !== sock) return;
     try { sock.setRecvBufferSize(1024 * 1024); } catch {}
     sendHello();
     me.udpBurstTimer = setTimeout(sendHello, 50);
-    me.udpKeepTimer = setInterval(sendHello, 1500);
+    me.udpKeepTimer = setInterval(() => {
+      if (me.udpSock !== sock || paths.get(me.way) !== me) return;
+      // Watchdog от асимметричного чёрного экрана (входящий UDP заблокирован фаерволом Windows):
+      // если за 2.5 с после старта не пришёл ни один UDP-пакет, закрываем UDP — планшет вернёт видео в SSH TCP.
+      if (!me.udpRx && Date.now() - me.udpStartedAt >= 2500) {
+        console.warn('Wi-Fi UDP: нет входящих пакетов за 2.5 с — откат на SSH TCP');
+        me.udpBlocked = true;
+        me.closeUdp();
+        send(T.KEYFRAME);
+        return;
+      }
+      sendHello();
+    }, 1500);
     me.udpTickTimer = setInterval(() => {
       if (me.udpSock !== sock || paths.get(me.way) !== me) return;
       reasm.tick(performance.now(), sendNack, () => send(T.KEYFRAME));
@@ -1592,7 +1638,7 @@ function onMacKey(e, down) {
     else if (e.code === 'Digit2') setMode('phone');
     else if (e.code === 'ArrowUp' && !desktop()) nav(NAV.HOME);
     else if (e.code === 'ArrowDown' && !desktop()) nav(NAV.SHADE);
-    else if (e.code === 'KeyI') document.body.classList.toggle('hud');
+    else if (e.code === 'KeyI') setHud(!document.body.classList.contains('hud'));
     else if (e.code === 'KeyV') paste();
     else if (desktop() && DESK_CMD[e.code]) {
       // сочетания Finder — клавишами «Файлов» НаомиОС: ⌘⌫ в корзину, ⌘↑ наверх, ⌘↓ открыть, ⌘[ ⌘] назад/вперёд,
@@ -1620,7 +1666,7 @@ const heldKeys = new Map();   // отпускание с тем же кодом 
 const windowActions = {
   desktop: () => setMode('desktop'),
   phone: () => setMode('phone'),
-  hud: () => document.body.classList.toggle('hud'),
+  hud: () => setHud(!document.body.classList.contains('hud')),
 };
 const deviceActions = { paste, back: () => nav(NAV.BACK), home: () => nav(NAV.HOME), shade: () => nav(NAV.SHADE) };
 function onDesktopKey(e, down) {
@@ -1672,7 +1718,7 @@ const onKey = IS_MAC ? onMacKey : onDesktopKey;
 window.addEventListener('keydown', (e) => onKey(e, true));
 window.addEventListener('keyup', (e) => onKey(e, false));
 
-if (process.env.NAOMI_MIRROR_HUD) document.body.classList.add('hud');
+if (process.env.NAOMI_MIRROR_HUD) setHud(true);
 async function start() {
   if (IS_WINDOWS) {
     wantedCodec = await windowsCodec(globalThis.VideoDecoder);

@@ -172,8 +172,14 @@ void ClientTouchRouter::sendScrollDelta(QWaylandSeat *seat, const QPointF &delta
     if (steps.isNull())
         return;
 
-    if (seat->mouseFocus() != m_item->view())
+    if (seat->mouseFocus() != m_item->view()) {
+        if (fromFling) {
+            // Do not steal pointer focus from another Split-Screen pane during inertia fling.
+            stopFling(false);
+            return;
+        }
         seat->sendMouseMoveEvent(m_item->view(), m_item->mapToSurface(m_startLocal), m_startScene);
+    }
 
     auto *pointer = static_cast<QWaylandPointerPrivate *>(QObjectPrivate::get(seat->pointer()));
     const auto resources = pointer->resourceMap().values(m_item->surface()->client()->client());
@@ -324,6 +330,9 @@ bool ClientTouchRouter::handleTouchEvent(QTouchEvent *event)
 
     const auto &points = event->points();
     const int64_t nowNs = monotonicNowNs();
+    const int64_t sampleNs = (event->timestamp() > 0)
+        ? (int64_t(event->timestamp()) * 1'000'000LL)
+        : nowNs;
 
     // 2-finger pinch zoom -> Ctrl + vertical axis scroll.
     int activePointsCount = 0;
@@ -412,7 +421,7 @@ bool ClientTouchRouter::handleTouchEvent(QTouchEvent *event)
         m_startLocal = m_lastLocal = primary.position();
         m_startScene = m_lastScene = m_item->mapToScene(m_startLocal);
 
-        m_velocity.addMovement(m_primaryId, nowNs, float(m_startLocal.x()), float(m_startLocal.y()));
+        m_velocity.addMovement(m_primaryId, sampleNs, float(m_startLocal.x()), float(m_startLocal.y()));
         seat->sendMouseMoveEvent(m_item->view(), m_item->mapToSurface(m_startLocal), m_startScene);
         sendPointerFrameForSeat(seat);
 
@@ -445,7 +454,7 @@ bool ClientTouchRouter::handleTouchEvent(QTouchEvent *event)
 
     const bool isRelease = (type == QEvent::TouchEnd || primaryIt->state() == QEventPoint::State::Released);
     if (!isRelease)
-        m_velocity.addMovement(m_primaryId, nowNs, float(posLocal.x()), float(posLocal.y()));
+        m_velocity.addMovement(m_primaryId, sampleNs, float(posLocal.x()), float(posLocal.y()));
 
     // Long-press: drag after moving past slop presses LMB; stationary release fires pure Right Click.
     if (m_longPressActive) {

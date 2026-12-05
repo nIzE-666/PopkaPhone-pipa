@@ -83,6 +83,7 @@ void TouchPipeline::attach(QQuickWindow *window, int panelWidth, int panelHeight
     // Dynamically query platform functions exported by shell/display/naomi_hwc.cpp (safe nullptr fallback).
     auto boostFn = reinterpret_cast<BoostFromTouchFn>(QGuiApplication::platformFunction(kBoostFromTouchFnName));
     auto vsyncFn = reinterpret_cast<LastVsyncNsFn>(QGuiApplication::platformFunction(kLastVsyncNsFnName));
+    m_boostFn = boostFn;
     m_reader.setBoostCallback(boostFn);
     m_resampler.setVsyncCallback(vsyncFn);
     m_resampler.setFallbackRefreshHz(refreshHz > 15.0 ? refreshHz : 120.0);
@@ -213,6 +214,9 @@ void TouchPipeline::setDisplayOn(bool on)
         m_palm.reset();
         m_resampler.reset();
         m_gesture.reset();
+    } else if (m_suppressUntilAllUp && !m_reader.hasActiveContacts()) {
+        // User lifted finger during synchronous HWC2_POWER_MODE_ON; do not swallow the next gesture.
+        m_suppressUntilAllUp = false;
     }
 }
 
@@ -273,7 +277,7 @@ void TouchPipeline::drainEvdevRing(bool fromVsync)
             continue;
         }
         const bool newlyRejected = m_palm.filter(raw);
-        if (newlyRejected && m_qtTouchesActive && raw.activeCount == 0)
+        if (newlyRejected && m_qtTouchesActive)
             cancelQtTouches();
 
         const bool stylusNow = raw.stylusHover || raw.stylusDown;
@@ -301,6 +305,7 @@ void TouchPipeline::drainEvdevRing(bool fromVsync)
         }
 
         m_resampler.addFrame(raw);
+        m_gesture.recordVelocity(raw);
         lastActiveCount = raw.activeCount;
 
         if (isTransition) {
@@ -319,8 +324,11 @@ void TouchPipeline::drainEvdevRing(bool fromVsync)
         }
     }
 
-    if (drainedAny)
+    if (drainedAny) {
+        if (m_boostFn)
+            m_boostFn(); // GUI thread: updates idle/vsync timers & kicks frame without blocking RT thread
         emit touchActivity();
+    }
 
     const int64_t nowNs = monotonicNowNs();
     // Deliver VSync-resampled continuous motion on every VSync tick, plus a 12 ms fallback
@@ -355,8 +363,10 @@ void TouchPipeline::drainEvdevRing(bool fromVsync)
 
 void TouchPipeline::processEvdevFrame(const TouchFrame &frame, bool isResampled)
 {
+    // Raw 240 Hz monotonic samples are already recorded in drainEvdevRing() via m_gesture.recordVelocity(raw);
+    // never overwrite Lsq2VelocityTracker with resampled/extrapolated future timestamps!
     (void)isResampled;
-    const auto decision = m_gesture.processFrame(frame);
+    const auto decision = m_gesture.processFrame(frame, false);
 
     if (decision == SystemGestureRecognizer::Decision::Consumed) {
         if (m_qtTouchesActive)

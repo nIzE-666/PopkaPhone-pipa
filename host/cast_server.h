@@ -6,7 +6,9 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -51,8 +53,14 @@ private:
     std::thread m_apiThread;
     std::thread m_mediaThread;
 
+    struct MediaWorker {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+
     std::mutex m_workersMutex;
-    std::vector<std::thread> m_mediaWorkers;
+    std::vector<MediaWorker> m_mediaWorkers;
+    std::set<uintptr_t> m_activeMediaSocks;
 
     std::mutex m_fileMutex;
     std::string m_currentFilePath;

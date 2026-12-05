@@ -132,7 +132,7 @@ bool PalmRejector::filter(TouchFrame &frame) noexcept
             h.movedOutOfGrip = false;
             h.rejected = false;
 
-            if (stylusPriority || frame.palmSensorActive)
+            if (stylusPriority || frame.palmSensorActive || slot.touchMajor > m_cfg.maxTouchMajor)
                 h.rejected = true;
         }
 

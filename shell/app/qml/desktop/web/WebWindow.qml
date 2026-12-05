@@ -33,7 +33,7 @@ Item {
     signal starClicked(real x, real y)    // где звезда — в координатах стола (список «Избранного» под ней)
     signal downloadActivated(var info)
 
-    readonly property real k: 1.5         // пикселей кадра в точке стола
+    readonly property real k: (typeof naomiDesk !== "undefined" && naomiDesk && naomiDesk.scale > 0) ? naomiDesk.scale : 1.5
     readonly property bool fullscreen: naomiWeb.fullscreen
     readonly property bool barShown: !panelMode && !fullscreen
     readonly property real barH: barShown ? DeskStyle.webBarH : 0
@@ -140,11 +140,15 @@ Item {
             property bool dragging: false
             onPressed: (m) => {
                 win.activate()
+                if (win.tabletHosted)
+                    return
                 start = mapToItem(win.area, m.x, m.y)
                 from = win.box
                 dragging = !win.maximized
             }
             onPositionChanged: (m) => {
+                if (win.tabletHosted)
+                    return
                 const p = mapToItem(win.area, m.x, m.y)
                 if (!dragging) {
                     if (Math.hypot(p.x - start.x, p.y - start.y) < 5)
@@ -161,6 +165,8 @@ Item {
             }
             onReleased: if (dragging) win.saveRequested()
             onDoubleClicked: {
+                if (win.tabletHosted)
+                    return
                 win.maximized = !win.maximized
                 win.saveRequested()
             }
@@ -265,7 +271,7 @@ Item {
     signal saveRequested()
     component Edge: EdgeGrip {
         inner: 0
-        visible: win.barShown && !win.maximized
+        visible: win.barShown && !win.maximized && !win.tabletHosted
         property point start
         property rect from
         onPressed: (m) => {

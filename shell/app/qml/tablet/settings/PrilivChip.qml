@@ -9,12 +9,16 @@ Item {
     property bool active: false
     property bool danger: false
     property bool disabled: false
-    property bool fillWidth: false
     signal clicked()
 
     implicitWidth: Math.max(92, row.implicitWidth + 32)
     implicitHeight: ThemePriliv.tapMin
     opacity: disabled ? 0.48 : 1.0
+    scale: area.pressed ? 0.97 : 1.0
+    Behavior on scale {
+        enabled: !ThemePriliv.reducedMotion
+        NumberAnimation { duration: 100; easing.type: Easing.OutCubic }
+    }
 
     Rectangle {
         anchors.fill: parent
@@ -28,11 +32,6 @@ Item {
         border.color: chip.danger ? ThemePriliv.statusDanger
                     : chip.active ? "#D4CAFF"
                     : ThemePriliv.rimColor
-        scale: area.pressed ? 0.97 : 1.0
-        Behavior on scale {
-            enabled: !ThemePriliv.reducedMotion
-            NumberAnimation { duration: 100; easing.type: Easing.OutCubic }
-        }
     }
 
     Row {
@@ -51,6 +50,9 @@ Item {
         }
         Text {
             anchors.verticalCenter: parent.verticalCenter
+            width: Math.min(implicitWidth, Math.max(24, chip.width - (chip.icon !== "" ? 56 : 28)))
+            elide: Text.ElideRight
+            horizontalAlignment: Text.AlignHCenter
             text: chip.text
             font.family: ThemePriliv.fontBody
             font.pixelSize: 14
@@ -64,7 +66,6 @@ Item {
         id: area
         anchors.fill: parent
         enabled: !chip.disabled
-        preventStealing: true
         onClicked: {
             if (typeof naomiHaptics !== "undefined" && naomiHaptics)
                 naomiHaptics.tap(10)

@@ -152,6 +152,9 @@ def run(args):
             env["NAOMI_MIRROR_HOST"] = host
         if local_port is not None:
             env["NAOMI_MIRROR_USB_PORT"] = str(local_port)
+            env["NAOMI_ADB"] = executable
+            if serial:
+                env["NAOMI_ADB_SERIAL"] = serial
         return subprocess.run(command, cwd=MIRROR, env=env, check=False).returncode
     finally:
         if local_port is not None:

@@ -37,6 +37,7 @@ WORD qtKeyToVk(uint32_t qk) {
     case 0x01000004: case 0x01000005: return VK_RETURN;
     case 0x01000006: return VK_INSERT;
     case 0x01000007: return VK_DELETE;
+    case 0x01000009: return VK_SNAPSHOT;
     case 0x01000010: return VK_HOME;
     case 0x01000011: return VK_END;
     case 0x01000012: return VK_LEFT;
@@ -49,10 +50,36 @@ WORD qtKeyToVk(uint32_t qk) {
     case 0x01000021: return VK_CONTROL;
     case 0x01000022: return VK_LWIN;
     case 0x01000023: return VK_MENU;
+    case 0x01000024: return VK_CAPITAL;
+    case 0x01000025: return VK_NUMLOCK;
+    case 0x01000026: return VK_SCROLL;
+    case ';': case ':': return VK_OEM_1;
+    case '=': case '+': return VK_OEM_PLUS;
+    case ',': case '<': return VK_OEM_COMMA;
+    case '-': case '_': return VK_OEM_MINUS;
+    case '.': case '>': return VK_OEM_PERIOD;
+    case '/': case '?': return VK_OEM_2;
+    case '`': case '~': return VK_OEM_3;
+    case '[': case '{': return VK_OEM_4;
+    case '\\': case '|': return VK_OEM_5;
+    case ']': case '}': return VK_OEM_6;
+    case '\'': case '"': return VK_OEM_7;
     default:
         if (qk >= 0x01000030 && qk <= 0x0100003B)
             return WORD(VK_F1 + (qk - 0x01000030));
         return 0;
+    }
+}
+
+bool isExtendedVk(WORD vk) {
+    switch (vk) {
+    case VK_INSERT: case VK_DELETE: case VK_HOME: case VK_END:
+    case VK_PRIOR: case VK_NEXT: case VK_LEFT: case VK_UP:
+    case VK_RIGHT: case VK_DOWN: case VK_LWIN: case VK_RWIN:
+    case VK_DIVIDE:
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -61,6 +88,7 @@ WORD qtKeyToVk(uint32_t qk) {
 uint32_t WinInputEngine::vkToQtKey(DWORD vk) {
     if (vk >= 'A' && vk <= 'Z') return vk;
     if (vk >= '0' && vk <= '9') return vk;
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return '0' + (vk - VK_NUMPAD0);
     if (vk == VK_SPACE) return 0x20;
     switch (vk) {
     case VK_ESCAPE: return 0x01000000;
@@ -69,6 +97,7 @@ uint32_t WinInputEngine::vkToQtKey(DWORD vk) {
     case VK_RETURN: return 0x01000004;
     case VK_INSERT: return 0x01000006;
     case VK_DELETE: return 0x01000007;
+    case VK_SNAPSHOT: return 0x01000009;
     case VK_HOME:   return 0x01000010;
     case VK_END:    return 0x01000011;
     case VK_LEFT:   return 0x01000012;
@@ -79,7 +108,27 @@ uint32_t WinInputEngine::vkToQtKey(DWORD vk) {
     case VK_NEXT:   return 0x01000017;
     case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT: return 0x01000020;
     case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL: return 0x01000021;
+    case VK_LWIN: case VK_RWIN: return 0x01000022;
     case VK_MENU: case VK_LMENU: case VK_RMENU: return 0x01000023;
+    case VK_CAPITAL: return 0x01000024;
+    case VK_NUMLOCK: return 0x01000025;
+    case VK_SCROLL:  return 0x01000026;
+    case VK_OEM_1:      return ';';
+    case VK_OEM_PLUS:   return '=';
+    case VK_OEM_COMMA:  return ',';
+    case VK_OEM_MINUS:  return '-';
+    case VK_OEM_PERIOD: return '.';
+    case VK_OEM_2:      return '/';
+    case VK_OEM_3:      return '`';
+    case VK_OEM_4:      return '[';
+    case VK_OEM_5:      return '\\';
+    case VK_OEM_6:      return ']';
+    case VK_OEM_7:      return '\'';
+    case VK_MULTIPLY:   return '*';
+    case VK_ADD:        return '+';
+    case VK_SUBTRACT:   return '-';
+    case VK_DECIMAL:    return '.';
+    case VK_DIVIDE:     return '/';
     default:
         if (vk >= VK_F1 && vk <= VK_F12)
             return 0x01000030 + (vk - VK_F1);
@@ -108,8 +157,45 @@ void WinInputEngine::enqueueEvent(HookEvent ev) {
     m_evCv.notify_one();
 }
 
+static constexpr UINT kMsgReleaseCapture = WM_APP + 1;
+
+void WinInputEngine::resetTrackedMods() {
+    m_modLShift = m_modRShift = false;
+    m_modLCtrl = m_modRCtrl = false;
+    m_modLAlt = m_modRAlt = false;
+    m_modLWin = m_modRWin = false;
+}
+
+void WinInputEngine::updateTrackedMod(DWORD vk, bool down) {
+    switch (vk) {
+    case VK_LSHIFT:   m_modLShift = down; break;
+    case VK_RSHIFT:   m_modRShift = down; break;
+    case VK_SHIFT:    m_modLShift = down; break;
+    case VK_LCONTROL: m_modLCtrl = down; break;
+    case VK_RCONTROL: m_modRCtrl = down; break;
+    case VK_CONTROL:  m_modLCtrl = down; break;
+    case VK_LMENU:    m_modLAlt = down; break;
+    case VK_RMENU:    m_modRAlt = down; break;
+    case VK_MENU:     m_modLAlt = down; break;
+    case VK_LWIN:     m_modLWin = down; break;
+    case VK_RWIN:     m_modRWin = down; break;
+    default: break;
+    }
+}
+
+void WinInputEngine::requestReleaseCapture() {
+    DWORD tid = m_hookThreadId.load(std::memory_order_acquire);
+    if (tid != 0 && tid != GetCurrentThreadId()) {
+        if (!PostThreadMessageW(tid, kMsgReleaseCapture, 0, 0))
+            m_sharedCaptured.store(false, std::memory_order_release);
+    } else if (m_sharedCaptured.load(std::memory_order_acquire)) {
+        releaseCapturedState();
+    }
+}
+
 void WinInputEngine::releaseCapturedState() {
     m_sharedCaptured.store(false, std::memory_order_release);
+    resetTrackedMods();
     if (m_tabletButtons != 0) {
         m_tabletButtons = 0;
         HookEvent m;
@@ -138,7 +224,26 @@ void WinInputEngine::setEdgeCrossing(Edge edge, bool enabled) {
     m_edge.store(int(edge), std::memory_order_relaxed);
     m_sharedEnabled.store(enabled, std::memory_order_relaxed);
     if (!enabled && m_sharedCaptured.load(std::memory_order_acquire))
-        releaseCapturedState();
+        requestReleaseCapture();
+}
+
+void WinInputEngine::onDisconnected() {
+    if (m_sharedCaptured.load(std::memory_order_acquire))
+        requestReleaseCapture();
+    bool needUp = false;
+    {
+        std::lock_guard<std::mutex> g(m_touchMutex);
+        if (m_touchDown) {
+            m_touchDown = false;
+            needUp = true;
+        }
+    }
+    if (needUp) {
+        INPUT inp{};
+        inp.type = INPUT_MOUSE;
+        inp.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        SendInput(1, &inp, sizeof(inp));
+    }
 }
 
 void WinInputEngine::startHooks(Callbacks cb) {
@@ -224,6 +329,11 @@ void WinInputEngine::hookThreadLoop() {
 
     MSG msg;
     while (m_running.load(std::memory_order_relaxed) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == kMsgReleaseCapture) {
+            if (m_sharedCaptured.load(std::memory_order_acquire))
+                releaseCapturedState();
+            continue;
+        }
         if (msg.message == WM_HOTKEY && msg.wParam == 1) {
             if (m_sharedCaptured.load(std::memory_order_acquire))
                 releaseCapturedState();
@@ -260,11 +370,25 @@ LRESULT CALLBACK WinInputEngine::mouseHookProc(int code, WPARAM wParam, LPARAM l
 
                 if (crossed && wParam == WM_MOUSEMOVE) {
                     self->m_tabletButtons = 0;
+                    // Снимаем начальное состояние модификаторов ДО включения поглощения в keyHookProc.
+                    self->m_modLShift = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0;
+                    self->m_modRShift = (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
+                    self->m_modLCtrl  = (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
+                    self->m_modRCtrl  = (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0;
+                    self->m_modLAlt   = (GetAsyncKeyState(VK_LMENU) & 0x8000) != 0;
+                    self->m_modRAlt   = (GetAsyncKeyState(VK_RMENU) & 0x8000) != 0;
+                    self->m_modLWin   = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0;
+                    self->m_modRWin   = (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
                     self->m_sharedCaptured.store(true, std::memory_order_release);
                     self->m_anchorPt = {vx + vw / 2, vy + vh / 2};
                     self->m_tabletX = (edge == Edge::Right) ? 0.02f : (edge == Edge::Left ? 0.98f : float(ms->pt.x - vx) / vw);
                     self->m_tabletY = std::clamp(float(ms->pt.y - vy) / vh, 0.02f, 0.98f);
-                    SetCursorPos(self->m_anchorPt.x, self->m_anchorPt.y);
+                    if (!SetCursorPos(self->m_anchorPt.x, self->m_anchorPt.y)) {
+                        // Elevated UIPI foreground window blocked SetCursorPos: anchor to actual cursor point.
+                        POINT actual{};
+                        if (GetCursorPos(&actual))
+                            self->m_anchorPt = actual;
+                    }
                     HookEvent f; f.kind = HookEvent::Focus; f.flag = true;
                     self->enqueueEvent(std::move(f));
                     HookEvent m; m.kind = HookEvent::Mouse; m.mouseKind = 0; m.buttons = 0; m.x = self->m_tabletX; m.y = self->m_tabletY;
@@ -274,8 +398,15 @@ LRESULT CALLBACK WinInputEngine::mouseHookProc(int code, WPARAM wParam, LPARAM l
             } else {
                 // В режиме общей мыши на PopkaPhone OS: перехватываем дельту и ставим в асинхронную очередь (без блокировки LL-хука!)
                 if (wParam == WM_MOUSEMOVE) {
-                    float dx = float(ms->pt.x - self->m_anchorPt.x) / 1440.0f;
-                    float dy = float(ms->pt.y - self->m_anchorPt.y) / 900.0f;
+                    const LONG rawDx = ms->pt.x - self->m_anchorPt.x;
+                    const LONG rawDy = ms->pt.y - self->m_anchorPt.y;
+                    // Guard against UIPI / display-change cursor jump outliers.
+                    if (std::abs(rawDx) > vw / 4 || std::abs(rawDy) > vh / 4) {
+                        self->m_anchorPt = ms->pt;
+                        return 1;
+                    }
+                    float dx = float(rawDx) / 1440.0f;
+                    float dy = float(rawDy) / 900.0f;
                     float nx = self->m_tabletX + dx;
                     float ny = self->m_tabletY + dy;
 
@@ -329,11 +460,16 @@ LRESULT CALLBACK WinInputEngine::keyHookProc(int code, WPARAM wParam, LPARAM lPa
     WinInputEngine *self = s_instance;
     if (code >= 0 && self && self->m_sharedCaptured.load(std::memory_order_relaxed)) {
         const auto *ks = reinterpret_cast<const KBDLLHOOKSTRUCT *>(lParam);
+        if ((ks->flags & LLKHF_INJECTED) != 0)
+            return CallNextHookEx(nullptr, code, wParam, lParam);
+
         const bool down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
-        const bool winDown = ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
-        const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-        const bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        // Поглощение клавиш (return 1) не даёт Windows обновлять GetAsyncKeyState — ведём свой трекер модификаторов!
+        self->updateTrackedMod(ks->vkCode, down);
+        const bool winDown   = self->m_modLWin || self->m_modRWin;
+        const bool altDown   = self->m_modLAlt || self->m_modRAlt;
+        const bool ctrlDown  = self->m_modLCtrl || self->m_modRCtrl;
+        const bool shiftDown = self->m_modLShift || self->m_modRShift;
 
         // Прямая обработка Win+Alt+P внутри LL-хука (иначе хук проглатывал клавиши до RegisterHotKey!)
         if (down && ks->vkCode == 'P' && winDown && altDown) {
@@ -356,11 +492,22 @@ LRESULT CALLBACK WinInputEngine::keyHookProc(int code, WPARAM wParam, LPARAM lPa
 
         std::string utf8;
         if (down) {
-            // В потоке LL-хука GetKeyboardState() возвращает нули — заполняем модификаторы через GetAsyncKeyState.
             BYTE kbState[256] = {};
-            if (shiftDown) kbState[VK_SHIFT] = 0x80;
-            if (ctrlDown)  kbState[VK_CONTROL] = 0x80;
-            if (altDown)   kbState[VK_MENU] = 0x80;
+            if (shiftDown) {
+                kbState[VK_SHIFT] = 0x80;
+                if (self->m_modLShift) kbState[VK_LSHIFT] = 0x80;
+                if (self->m_modRShift) kbState[VK_RSHIFT] = 0x80;
+            }
+            if (ctrlDown) {
+                kbState[VK_CONTROL] = 0x80;
+                if (self->m_modLCtrl) kbState[VK_LCONTROL] = 0x80;
+                if (self->m_modRCtrl) kbState[VK_RCONTROL] = 0x80;
+            }
+            if (altDown) {
+                kbState[VK_MENU] = 0x80;
+                if (self->m_modLAlt) kbState[VK_LMENU] = 0x80;
+                if (self->m_modRAlt) kbState[VK_RMENU] = 0x80;
+            }
             if (GetKeyState(VK_CAPITAL) & 1) kbState[VK_CAPITAL] = 0x01;
             WCHAR wbuf[8] = {};
             int n = ToUnicode(ks->vkCode, ks->scanCode, kbState, wbuf, 8, 4 /* preserve dead keys */);
@@ -383,6 +530,7 @@ LRESULT CALLBACK WinInputEngine::keyHookProc(int code, WPARAM wParam, LPARAM lPa
 }
 
 void WinInputEngine::injectTouch(uint8_t phase, float normX, float normY, float dx, float dy) {
+    std::lock_guard<std::mutex> touchLock(m_touchMutex);
     RECT r;
     {
         std::lock_guard<std::mutex> g(m_rectMutex);
@@ -466,8 +614,14 @@ void WinInputEngine::injectKeyFromQt(bool down, uint32_t qtKey, uint32_t qtMods,
     const bool hasAlt  = (qtMods & 0x08000000u) != 0;
     const bool hasShift = (qtMods & 0x02000000u) != 0;
     WORD vk = qtKeyToVk(qtKey);
+    const bool isControlSpecial = (vk == VK_RETURN || vk == VK_BACK || vk == VK_TAB || vk == VK_ESCAPE || vk == VK_DELETE);
+    const bool isUnicodePrintable = !hasCtrl && !hasAlt && !utf8Text.empty() && !isControlSpecial
+                                 && !(utf8Text.size() == 1 && uint8_t(utf8Text[0]) < 0x20);
     // Для печатных символов без Ctrl/Alt (кириллица, заглавные, знаки) используем KEYEVENTF_UNICODE.
-    if (!hasCtrl && !hasAlt && down && !utf8Text.empty() && vk != VK_RETURN && vk != VK_BACK && vk != VK_TAB && vk != VK_ESCAPE) {
+    // При отпускании (down == false) не шлём лишний VK KEYUP, т.к. UNICODE уже послал DOWN+UP.
+    if (isUnicodePrintable) {
+        if (!down)
+            return;
         int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8Text.data(), int(utf8Text.size()), nullptr, 0);
         if (wlen > 0) {
             std::wstring ws(size_t(wlen), L'\0');
@@ -489,18 +643,23 @@ void WinInputEngine::injectKeyFromQt(bool down, uint32_t qtKey, uint32_t qtMods,
             INPUT inp{};
             inp.type = INPUT_KEYBOARD;
             inp.ki.wVk = k;
-            inp.ki.dwFlags = isDown ? 0 : KEYEVENTF_KEYUP;
+            inp.ki.wScan = WORD(MapVirtualKeyW(k, MAPVK_VK_TO_VSC));
+            inp.ki.dwFlags = (isDown ? 0 : KEYEVENTF_KEYUP) | (isExtendedVk(k) ? KEYEVENTF_EXTENDEDKEY : 0);
             seq.push_back(inp);
         };
         const bool isModKey = (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN);
         if (down && !isModKey) {
-            if (hasCtrl)  pushKey(VK_CONTROL, true);
-            if (hasAlt)   pushKey(VK_MENU, true);
-            if (hasShift) pushKey(VK_SHIFT, true);
+            // Синтезируем модификатор только если он ещё не зажат (чтобы не ломать Alt+Tab и Ctrl+C/V!).
+            const bool synthCtrl  = hasCtrl  && (GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0;
+            const bool synthAlt   = hasAlt   && (GetAsyncKeyState(VK_MENU)    & 0x8000) == 0;
+            const bool synthShift = hasShift && (GetAsyncKeyState(VK_SHIFT)   & 0x8000) == 0;
+            if (synthCtrl)  pushKey(VK_CONTROL, true);
+            if (synthAlt)   pushKey(VK_MENU, true);
+            if (synthShift) pushKey(VK_SHIFT, true);
             pushKey(vk, true);
-            if (hasShift) pushKey(VK_SHIFT, false);
-            if (hasAlt)   pushKey(VK_MENU, false);
-            if (hasCtrl)  pushKey(VK_CONTROL, false);
+            if (synthShift) pushKey(VK_SHIFT, false);
+            if (synthAlt)   pushKey(VK_MENU, false);
+            if (synthCtrl)  pushKey(VK_CONTROL, false);
         } else {
             pushKey(vk, down);
         }

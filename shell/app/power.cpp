@@ -93,6 +93,16 @@ public:
         }
         m_wake.notify_one();
     }
+    void setSync(int value)
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_value = value;
+        const uint64_t targetGen = m_gen + 1;
+        m_wake.notify_one();
+        m_done.wait_for(lock, std::chrono::milliseconds(80), [this, targetGen] {
+            return m_quit || (m_value < 0 && m_gen >= targetGen);
+        });
+    }
 
 private:
     void run()
@@ -108,13 +118,17 @@ private:
             if (!f.open(QIODevice::WriteOnly | QIODevice::Unbuffered) || f.write(value) != value.size())
                 qCWarning(lcPower, "нет доступа к яркости %s", qPrintable(m_path));
             lock.lock();
+            ++m_gen;
+            m_done.notify_all();
         }
     }
 
     const QString m_path;
     std::mutex m_mutex;
     std::condition_variable m_wake;
+    std::condition_variable m_done;
     int m_value = -1;
+    uint64_t m_gen = 0;
     bool m_quit = false;
     std::thread m_thread;
 };
@@ -327,9 +341,9 @@ void Power::setScreen(Screen screen)
     const bool tablet = profile.tablet;
     const bool lit = screen != Screen::Off;   // AOD — та же включённая панель (малое питание — enterDeep)
     const bool hwOff = profile.displayPowerOff && qgetenv("NAOMI_DISPLAY_POWER_OFF") != "0";
-    // Гасим подсветку до HWC2_POWER_MODE_OFF, чтобы на LCD не было вспышки при снятии питания DSI.
+    // Гасим подсветку синхронно до HWC2_POWER_MODE_OFF, чтобы на LCD не было вспышки при снятии питания DSI.
     if (tablet && !lit && m_backlight)
-        m_backlight->set(0);
+        m_backlight->setSync(0);
     if ((hwOff || !tablet) && (m_deep || (m_screen != Screen::Off) != lit) && m_setMode) {
         if (!m_setMode(lit ? NaomiDisplayOn : NaomiDisplayOff)) {
             if (!tablet)

@@ -622,14 +622,34 @@ DeskWindow {
         else
             cursor = row
     }
+    function itemContextMenu(row, p) {
+        if (row < 0 || row >= files.count)
+            return
+        keys.forceActiveFocus()
+        keyNav = false
+        pressRow = -1
+        dragging = false
+        const path = files.pathAt(row)
+        if (!sel[path])
+            selectOnly(row)
+        const q = menu.mapFromItem(desk, p.x, p.y)
+        itemMenu(q.x, q.y)
+    }
     function itemMove(p) {
         if (pressRow < 0)
             return
-        if (!dragging && !files.trash && Math.hypot(p.x - pressAt.x, p.y - pressAt.y) > 6 && desk) {
-            if (!sel[files.pathAt(pressRow)])
-                selectOnly(pressRow)
-            dragging = true
-            desk.dragStart(fw, selectedPaths(), files.get(pressRow))
+        const dx = p.x - pressAt.x
+        const dy = p.y - pressAt.y
+        if (!dragging && !files.trash && desk) {
+            const startDrag = DeskStyle.tablet
+                ? (Math.abs(dx) > 20 && Math.abs(dx) > Math.abs(dy) * 1.5)
+                : (Math.hypot(dx, dy) > 6)
+            if (startDrag) {
+                if (!sel[files.pathAt(pressRow)])
+                    selectOnly(pressRow)
+                dragging = true
+                desk.dragStart(fw, selectedPaths(), files.get(pressRow))
+            }
         }
         if (dragging)
             desk.dragMove(p)
@@ -1026,6 +1046,11 @@ DeskWindow {
                     onPressed: (m) => fw.itemPress(tile.index, m, mapToItem(fw.desk, m.x, m.y))
                     onPositionChanged: (m) => { if (pressed) fw.itemMove(mapToItem(fw.desk, m.x, m.y)) }
                     onReleased: (m) => fw.itemRelease(tile.index, m, mapToItem(fw.desk, m.x, m.y))
+                    onCanceled: { fw.pressRow = -1 }
+                    onPressAndHold: (m) => {
+                        if (m.button === Qt.LeftButton && !fw.dragging)
+                            fw.itemContextMenu(tile.index, mapToItem(fw.desk, m.x, m.y))
+                    }
                     onDoubleClicked: (m) => { if (m.button === Qt.LeftButton) fw.openRow(tile.index) }
                 }
                 Loader {
@@ -1046,14 +1071,13 @@ DeskWindow {
             width: parent.width - 32
             height: parent.height
             readonly property real starW: files.trash ? 0 : 52
-            readonly property real nameW: width - 170 - 170 - 110 - starW
-            // Столбцы: ширина имени — от окна, остальные постоянные (ТИП 170, СОЗДАН 170, РАЗМЕР 110). Модель шапки —
-            // постоянный список, место — от nameW: было — массив объектов от ширины, и при каждом шаге растягивания
-            // окна Repeater шапки пересоздавал все 4 столбца (со значком-фигурой), а строки пересчитывали привязки к
-            // новому массиву (прогон стола 19 ноября 2026, docs/FILES.md, «Растягивание»)
+            readonly property real typeW: width >= 720 ? 150 : 0
+            readonly property real dateW: width >= 540 ? 155 : 0
+            readonly property real sizeW: width >= 360 ? 96 : 0
+            readonly property real nameW: Math.max(140, width - typeW - dateW - sizeW - starW)
             readonly property var colKeys: ["name", "type", "date", "size"]
-            readonly property var colW: [0, 170, 170, 110]   // [0] — имя, его ширина — nameW
-            readonly property var colOff: [0, 0, 170, 340]   // от nameW
+            readonly property var colW: [0, typeW, dateW, sizeW]
+            readonly property var colOff: [0, 0, typeW, typeW + dateW]
             Item {
                 id: header
                 width: parent.width
@@ -1066,6 +1090,7 @@ DeskWindow {
                         required property int index
                         readonly property string title: index === 0 ? "ИМЯ" : index === 1 ? "ТИП"
                                                       : index === 2 ? (files.trash ? "УДАЛЁН" : "СОЗДАН") : "РАЗМЕР"
+                        visible: index === 0 || listBox.colW[index] > 0
                         x: index === 0 ? 0 : listBox.nameW + listBox.colOff[index]
                         y: 6
                         width: index === 0 ? listBox.nameW : listBox.colW[index]
@@ -1153,6 +1178,11 @@ DeskWindow {
                         onPressed: (m) => fw.itemPress(row.index, m, mapToItem(fw.desk, m.x, m.y))
                         onPositionChanged: (m) => { if (pressed) fw.itemMove(mapToItem(fw.desk, m.x, m.y)) }
                         onReleased: (m) => fw.itemRelease(row.index, m, mapToItem(fw.desk, m.x, m.y))
+                        onCanceled: { fw.pressRow = -1 }
+                        onPressAndHold: (m) => {
+                            if (m.button === Qt.LeftButton && !fw.dragging)
+                                fw.itemContextMenu(row.index, mapToItem(fw.desk, m.x, m.y))
+                        }
                         onDoubleClicked: (m) => { if (m.button === Qt.LeftButton) fw.openRow(row.index) }
                     }
                     FileIcon {
@@ -1186,8 +1216,9 @@ DeskWindow {
                     // ТИП, СОЗДАН, РАЗМЕР — три текста, а не Repeater по массиву: строку переиспользуют для другого
                     // файла, и Repeater с новым массивом пересоздавал бы свои тексты (папка — 30 мс, выборки стека)
                     Text {
+                        visible: listBox.colW[1] > 0
                         x: listBox.nameW + listBox.colOff[1] + 12
-                        width: listBox.colW[1] - 24
+                        width: Math.max(0, listBox.colW[1] - 24)
                         anchors.verticalCenter: parent.verticalCenter
                         text: row.type
                         elide: Text.ElideRight
@@ -1196,8 +1227,9 @@ DeskWindow {
                         color: DeskStyle.muted
                     }
                     Text {
+                        visible: listBox.colW[2] > 0
                         x: listBox.nameW + listBox.colOff[2] + 12
-                        width: listBox.colW[2] - 24
+                        width: Math.max(0, listBox.colW[2] - 24)
                         anchors.verticalCenter: parent.verticalCenter
                         text: row.dateText
                         elide: Text.ElideRight
@@ -1206,8 +1238,9 @@ DeskWindow {
                         color: DeskStyle.muted
                     }
                     Text {
+                        visible: listBox.colW[3] > 0
                         x: listBox.nameW + listBox.colOff[3] + 12
-                        width: listBox.colW[3] - 24
+                        width: Math.max(0, listBox.colW[3] - 24)
                         anchors.verticalCenter: parent.verticalCenter
                         text: row.sizeText
                         elide: Text.ElideRight

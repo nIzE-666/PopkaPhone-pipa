@@ -103,5 +103,5 @@ if (-not $NoStart) {
 }
 
 Write-Host ""
-Write-Host "Copy this line into ~/.config/pipa-bot/bot.env on Xiaomi Pad 6:"
-Write-Host "PC_AGENT_TOKEN=$Token"
+Write-Host "Copy the secret from '$TokenPath' into ~/.config/pipa-bot/bot.env on Xiaomi Pad 6 as:"
+Write-Host "PC_AGENT_TOKEN=<contents of $TokenPath>"

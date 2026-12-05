@@ -36,6 +36,27 @@ DisplayRxService::DisplayRxService(QObject *parent)
     connect(&m_udpSocket, &QUdpSocket::readyRead, this, &DisplayRxService::onUdpReadyRead);
 
     connect(&m_decoder, &DisplayDecoder::formatChanged, this, &DisplayRxService::statsChanged);
+    connect(&m_decoder, &DisplayDecoder::decoderError, this, [this](const QString &err) {
+        qCWarning(lcDisplayRx, "ошибка декодера: %s", qPrintable(err));
+        if (m_movieActive) {
+            m_movieActive = false;
+            m_streamConfigured = false;
+            emit stateChanged();
+            return;
+        }
+        m_streamConfigured = false;
+        const uint64_t now = nowMs();
+        if (connected() && (now - m_lastDecoderRestartMs >= 1000)) {
+            m_lastDecoderRestartMs = now;
+            QTimer::singleShot(200, this, [this] {
+                if (!m_active || m_movieActive || !connected())
+                    return;
+                resetStreamCounters();
+                m_streamConfigured = m_decoder.startStream(m_streamHevc, m_streamFullRange);
+                sendRecover(true);
+            });
+        }
+    });
     connect(&m_decoder, &DisplayDecoder::movieStateChanged, this, [this](int state, qint64 mediaUs, const QString &text) {
         QByteArray b;
         const QByteArray u8 = text.toUtf8();
@@ -61,15 +82,28 @@ DisplayRxService::DisplayRxService(QObject *parent)
         m_chunksRecv = 0;
         m_chunksNacked = 0;
 
-        if (m_udpConnected && (nowMs() - m_lastRxMs > 5000)) {
+        if (m_udpConnected && (nowMs() - m_lastUdpRxMs > 5000)) {
             m_udpConnected = false;
+            m_crypto.resetSession();
             m_statusText = m_usbClient ? QStringLiteral("Подключено по USB (adb)") : QStringLiteral("Ожидание ПК…");
+            if (!connected()) {
+                m_decoder.stop();
+                m_streamConfigured = false;
+                resetStreamCounters();
+            }
             emit stateChanged();
         }
-        if (connected()) {
+        // Шлём Ping отдельно по КАЖДОМУ активному маршруту (USB и Wi-Fi), чтобы в режиме USB+Wi-Fi
+        // Wi-Fi keepalive не умирал по 6-секундному таймауту хоста.
+        if (m_usbClient && m_usbClient->state() == QAbstractSocket::ConnectedState) {
             QByteArray b(8, Qt::Uninitialized);
             wr64(reinterpret_cast<uint8_t *>(b.data()), nowNs());
-            sendPacket(Ping, b);
+            sendPacket(Ping, b, true);
+        }
+        if (m_udpConnected) {
+            QByteArray b(8, Qt::Uninitialized);
+            wr64(reinterpret_cast<uint8_t *>(b.data()), nowNs());
+            sendPacket(Ping, b, false);
         }
         emit statsChanged();
     });
@@ -112,6 +146,8 @@ void DisplayRxService::resetStreamCounters()
 {
     m_lastDecodedFrameId = 0;
     m_confirmedLtrId = 0;
+    m_waitingKey = false;
+    m_lastRecoverMs = 0;
     m_assemblies.clear();
 }
 
@@ -213,7 +249,7 @@ void DisplayRxService::onUsbNewConnection()
         resetStreamCounters();
         connect(m_usbClient, &QTcpSocket::readyRead, this, &DisplayRxService::onUsbReadyRead);
         connect(m_usbClient, &QTcpSocket::disconnected, this, &DisplayRxService::onUsbDisconnected);
-        m_lastRxMs = nowMs();
+        m_lastUsbRxMs = nowMs();
         m_statusText = QStringLiteral("Подключено по USB (adb)");
         qCInfo(lcDisplayRx, "USB-хост подключился по 127.0.0.1:%u", kUsbPort);
         sendHelloReply();
@@ -249,7 +285,7 @@ void DisplayRxService::onUsbReadyRead()
     if (!m_usbClient)
         return;
     m_usbRxBuf.append(m_usbClient->readAll());
-    m_lastRxMs = nowMs();
+    m_lastUsbRxMs = nowMs();
 
     // Фрейминг: [u32 len LE][u8 type][body...]
     while (m_usbRxBuf.size() >= 4) {
@@ -288,7 +324,7 @@ void DisplayRxService::onUdpReadyRead()
                 continue;
             m_udpPeerAddr = sender;
             m_udpPeerPort = port;
-            m_lastRxMs = nowMs();
+            m_lastUdpRxMs = nowMs();
             if (!m_udpConnected) {
                 m_udpConnected = true;
                 m_statusText = m_usbClient ? QStringLiteral("USB + Wi-Fi (AES-256-GCM)")
@@ -321,10 +357,11 @@ void DisplayRxService::confirmPairing(bool accept)
             m_udpPeerAddr = m_pendingPeerAddr;
             m_udpPeerPort = m_pendingPeerPort;
             m_udpConnected = true;
-            m_lastRxMs = nowMs();
+            m_lastUdpRxMs = nowMs();
             resetStreamCounters();
             m_statusText = QStringLiteral("Wi-Fi сопряжён · ") + m_pairingPeerName;
             const QByteArray mac = m_crypto.computePairDoneMac(m_pendingPeerStatic, m_pendingPeerEph, m_pendingPairCommit);
+            m_crypto.clearEphemeral();
             QByteArray donePkt(1, char(1));
             donePkt.append(mac);
             sendUdpPlain(PairDone, donePkt, m_pendingPeerAddr, m_pendingPeerPort);
@@ -353,6 +390,12 @@ void DisplayRxService::handleMessage(uint8_t type, const uint8_t *body, size_t l
     switch (type) {
     case PairStart: {
         if (len < 64) return;
+        const uint64_t now = nowMs();
+        // Защита от TOCTOU-подмены во время открытого диалога сопряжения.
+        if (!m_pairingCode.isEmpty() && (now - m_pairingStartedMs < 30000) && udpSender != m_pendingPeerAddr) {
+            qCWarning(lcDisplayRx, "игнорируем сторонний PairStart пока активен диалог сопряжения");
+            return;
+        }
         m_pendingPeerStatic = QByteArray(reinterpret_cast<const char *>(body), 32);
         m_pendingPeerEph = QByteArray(reinterpret_cast<const char *>(body + 32), 32);
         m_pairingPeerName = len > 64 ? QString::fromUtf8(reinterpret_cast<const char *>(body + 64), int(len - 64))
@@ -365,6 +408,7 @@ void DisplayRxService::handleMessage(uint8_t type, const uint8_t *body, size_t l
         const QByteArray myEph = m_crypto.beginPairing(m_pendingPeerStatic, m_pendingPeerEph, &code, &commit);
         if (myEph.size() == 32 && commit.size() == 32) {
             m_pairingCode = code;
+            m_pairingStartedMs = now;
             m_pendingPairCommit = commit;
             QByteArray out = m_crypto.staticPublicKey() + myEph + commit;
             sendUdpPlain(PairCommit, out, udpSender, udpPort);
@@ -391,15 +435,32 @@ void DisplayRxService::handleMessage(uint8_t type, const uint8_t *body, size_t l
             qCWarning(lcDisplayRx, "поддельный MAC в AuthHello — сессия не сброшена");
             return;
         }
+        // Защита от replay-атаки AuthHello: отклоняем повторно присланный peerEph и не сбрасываем
+        // живую Wi-Fi сессию пакетом с чужого IP, пока она активно получает валидный трафик.
+        if (m_seenAuthEphs.contains(peerEph)) {
+            qCWarning(lcDisplayRx, "отклонён повторный AuthHello (replay peerEph)");
+            return;
+        }
+        const uint64_t now = nowMs();
+        if (m_udpConnected && (now - m_lastUdpRxMs < 5000) && udpSender != m_udpPeerAddr) {
+            qCWarning(lcDisplayRx, "отклонён AuthHello с чужого IP при живой Wi-Fi сессии");
+            return;
+        }
+        m_seenAuthEphs.append(peerEph);
+        while (m_seenAuthEphs.size() > 64)
+            m_seenAuthEphs.removeFirst();
+
         QByteArray myEph;
         m_crypto.resetSession();
         if (m_crypto.finalizeSession(peerStatic, peerEph, false, &myEph)) {
             m_udpPeerAddr = udpSender;
             m_udpPeerPort = udpPort;
             m_udpConnected = true;
-            m_lastRxMs = nowMs();
-            resetStreamCounters();
+            m_lastUdpRxMs = now;
+            if (!m_usbClient)
+                resetStreamCounters();
             const QByteArray tag = m_crypto.computeAuthReplyMac(peerStatic, peerEph, myEph);
+            m_crypto.clearEphemeral();
             sendUdpPlain(AuthReply, m_crypto.staticPublicKey() + myEph + tag, udpSender, udpPort);
             m_statusText = m_usbClient ? QStringLiteral("USB + Wi-Fi (AES-256-GCM)")
                                        : QStringLiteral("Wi-Fi UDP (AES-256-GCM)");
@@ -415,7 +476,8 @@ void DisplayRxService::handleMessage(uint8_t type, const uint8_t *body, size_t l
         const bool fullRange = obj.value(QStringLiteral("fullRange")).toBool(false);
         const int w = obj.value(QStringLiteral("width")).toInt(0);
         const int h = obj.value(QStringLiteral("height")).toInt(0);
-        if (w > 0 && h > 0 && (!m_streamConfigured || m_streamHevc != hevc || m_streamFullRange != fullRange)) {
+        if (!m_movieActive && w > 0 && h > 0
+            && (!m_streamConfigured || m_streamHevc != hevc || m_streamFullRange != fullRange)) {
             m_streamHevc = hevc;
             m_streamFullRange = fullRange;
             m_streamConfigured = m_decoder.startStream(hevc, fullRange);
@@ -530,11 +592,16 @@ void DisplayRxService::handleMessage(uint8_t type, const uint8_t *body, size_t l
         if (len < 25) return;
         m_movieSid = rd32(body + 0);
         const int64_t mediaUs = int64_t(rd64(body + 4));
+        const int32_t rateMilli = int32_t(rd32(body + 12));
         const bool localAudio = body[24] != 0;
         const QString url = QString::fromUtf8(reinterpret_cast<const char *>(body + 25), int(len - 25));
+        m_streamConfigured = false; // startMovieUrl() stops the live stream pipeline even if it returns false
         m_movieActive = m_decoder.startMovieUrl(url, localAudio, mediaUs);
-        if (m_movieActive)
+        if (m_movieActive) {
+            if (rateMilli == 0)
+                m_decoder.setMovieTimeline(mediaUs, 0);
             emit switchModeRequested(1);
+        }
         emit stateChanged();
         return;
     }
@@ -572,7 +639,7 @@ void DisplayRxService::handleVideoChunk(const uint8_t *body, size_t len, bool vi
     const uint8_t *payload = body + 17;
     const size_t payloadLen = len - 17;
 
-    if (cnt == 0 || idx >= cnt || payloadLen == 0)
+    if (cnt == 0 || cnt > 2048 || idx >= cnt || payloadLen == 0)
         return;
     // Если хост перезапустился (IDR с frameId <= 2), сбрасываем счётчик новой сессии!
     if ((flags & VideoKeyFrame) && frameId <= 2 && m_lastDecodedFrameId > 2)
@@ -581,12 +648,76 @@ void DisplayRxService::handleVideoChunk(const uint8_t *body, size_t len, bool vi
         return; // дубль по второму маршруту (USB + Wi-Fi одновременно)
 
     ++m_chunksRecv;
+    const bool isKey = (flags & VideoKeyFrame) != 0;
 
-    // Быстрый путь для 1-чанковых кадров (или USB TCP, где весь кадр приходит целиком)
+    // Быстрый путь для USB TCP (надёжный упорядоченный транспорт) или keyframe из 1 чанка.
     if (cnt == 1) {
         QByteArray au(reinterpret_cast<const char *>(payload), int(payloadLen));
+        if (viaUsb || isKey) {
+            if (isKey) m_waitingKey = false;
+            deliverFrame(frameId, capUs, flags, au);
+            drainBufferedFrames();
+            return;
+        }
+        if (m_waitingKey) {
+            const uint64_t now = nowMs();
+            if (now - m_lastRecoverMs >= 250) {
+                m_lastRecoverMs = now;
+                sendRecover(true);
+            }
+            return;
+        }
+        // На Wi-Fi UDP проверяем, нет ли незавершённого более раннего кадра.
+        sendGapNacksBefore(frameId);
+        bool hasOlderIncomplete = false;
+        for (auto it = m_assemblies.cbegin(); it != m_assemblies.cend(); ++it) {
+            if (it.key() < frameId && !it.value().complete) {
+                hasOlderIncomplete = true;
+                break;
+            }
+        }
+        if (hasOlderIncomplete) {
+            if (m_assemblies.size() < 32) {
+                auto &a = m_assemblies[frameId];
+                a.frameId = frameId;
+                a.chunkCount = 1;
+                a.received = 1;
+                a.captureUs = capUs;
+                a.firstSeenMs = nowMs();
+                a.flags = flags;
+                a.complete = true;
+                a.assembled = std::move(au);
+            }
+            return;
+        }
+        if (m_lastDecodedFrameId > 0 && frameId > m_lastDecodedFrameId + 1) {
+            // Предыдущий кадр пропал целиком (не дошёл ни один фрагмент) — не скармливаем битый P-кадр!
+            m_waitingKey = true;
+            m_assemblies.clear();
+            const uint64_t now = nowMs();
+            if (now - m_lastRecoverMs >= 250) {
+                m_lastRecoverMs = now;
+                sendRecover(true);
+            }
+            return;
+        }
         deliverFrame(frameId, capUs, flags, au);
+        drainBufferedFrames();
         return;
+    }
+
+    if (!viaUsb)
+        sendGapNacksBefore(frameId);
+
+    if (!m_assemblies.contains(frameId) && m_assemblies.size() >= 32) {
+        // Вытесняем самый старый незавершённый кадр и запрашиваем IDR.
+        m_assemblies.erase(m_assemblies.begin());
+        m_waitingKey = true;
+        const uint64_t now = nowMs();
+        if (now - m_lastRecoverMs >= 250) {
+            m_lastRecoverMs = now;
+            sendRecover(true);
+        }
     }
 
     auto &a = m_assemblies[frameId];
@@ -599,7 +730,7 @@ void DisplayRxService::handleVideoChunk(const uint8_t *body, size_t len, bool vi
         a.chunks.resize(cnt);
         a.have.assign(cnt, false);
     }
-    if (a.chunkCount != cnt || a.have[idx])
+    if (a.complete || a.chunkCount != cnt || a.have[idx])
         return;
 
     a.chunks[idx] = QByteArray(reinterpret_cast<const char *>(payload), int(payloadLen));
@@ -614,10 +745,100 @@ void DisplayRxService::handleVideoChunk(const uint8_t *body, size_t len, bool vi
         for (const auto &c : a.chunks) au.append(c);
         const uint64_t ts = a.captureUs;
         const uint8_t fl = a.flags;
-        m_assemblies.remove(frameId);
-        deliverFrame(frameId, ts, fl, au);
+        a.chunks.clear();
+        a.have.clear();
+        a.complete = true;
+        a.assembled = std::move(au);
+
+        if (viaUsb || isKey) {
+            if (isKey) m_waitingKey = false;
+            QByteArray ready = std::move(a.assembled);
+            m_assemblies.remove(frameId);
+            deliverFrame(frameId, ts, fl, ready);
+            drainBufferedFrames();
+            return;
+        }
+        if (m_waitingKey) {
+            m_assemblies.remove(frameId);
+            const uint64_t now = nowMs();
+            if (now - m_lastRecoverMs >= 250) {
+                m_lastRecoverMs = now;
+                sendRecover(true);
+            }
+            return;
+        }
+        drainBufferedFrames();
     } else if (!viaUsb && m_assemblies.size() > 16) {
         checkStalledFrames();
+    }
+}
+
+void DisplayRxService::sendGapNacksBefore(uint32_t newerFrameId)
+{
+    const uint64_t now = nowMs();
+    for (auto it = m_assemblies.begin(); it != m_assemblies.end(); ++it) {
+        if (it.key() >= newerFrameId)
+            break;
+        auto &a = it.value();
+        if (a.complete || a.nackCount >= 3)
+            continue;
+        if (a.lastNackMs != 0 && (now - a.lastNackMs) < 12)
+            continue;
+        std::vector<std::pair<uint16_t, uint16_t>> ranges;
+        uint16_t i = 0;
+        while (i < a.chunkCount && ranges.size() < 64) {
+            if (!a.have[i]) {
+                const uint16_t start = i;
+                while (i < a.chunkCount && !a.have[i]) ++i;
+                ranges.emplace_back(start, uint16_t(i - start));
+                m_chunksNacked += uint64_t(i - start);
+            } else {
+                ++i;
+            }
+        }
+        if (!ranges.empty()) {
+            sendNack(a.frameId, ranges);
+            a.lastNackMs = now;
+            ++a.nackCount;
+        }
+    }
+}
+
+void DisplayRxService::drainBufferedFrames()
+{
+    while (!m_assemblies.isEmpty()) {
+        auto it = m_assemblies.begin();
+        const uint32_t fid = it.key();
+        auto &a = it.value();
+        if (fid <= m_lastDecodedFrameId && (m_lastDecodedFrameId - fid) < 100000) {
+            m_assemblies.erase(it);
+            continue;
+        }
+        if (!a.complete)
+            break; // ждём NACK для самого раннего неполного кадра!
+        const bool isKey = (a.flags & VideoKeyFrame) != 0;
+        if (!isKey && m_waitingKey) {
+            m_assemblies.erase(it);
+            continue;
+        }
+        if (!isKey && m_lastDecodedFrameId > 0 && fid > m_lastDecodedFrameId + 1) {
+            // Полный пропуск кадра между m_lastDecodedFrameId и fid — не скармливаем P-кадр без опоры.
+            m_waitingKey = true;
+            m_assemblies.erase(it);
+            const uint64_t now = nowMs();
+            if (now - m_lastRecoverMs >= 250) {
+                m_lastRecoverMs = now;
+                sendRecover(true);
+            }
+            continue;
+        }
+        if (isKey)
+            m_waitingKey = false;
+        const uint64_t ts = a.captureUs;
+        const uint8_t fl = a.flags;
+        QByteArray au = std::move(a.assembled);
+        m_assemblies.erase(it);
+        deliverFrame(fid, ts, fl, au);
     }
 }
 
@@ -646,7 +867,11 @@ void DisplayRxService::deliverFrame(uint32_t frameId, uint64_t captureUs, uint8_
             if (it.key() <= frameId) it = m_assemblies.erase(it);
             else ++it;
         }
-        sendReport(frameId, pushUs);
+        const uint64_t now = nowMs();
+        if (key || now - m_lastReportMs >= 250) {
+            m_lastReportMs = now;
+            sendReport(frameId, pushUs);
+        }
     }
 }
 
@@ -659,8 +884,17 @@ void DisplayRxService::checkStalledFrames()
 
     for (auto it = m_assemblies.begin(); it != m_assemblies.end();) {
         auto &a = it.value();
+        if (a.complete) {
+            ++it;
+            continue;
+        }
         const uint64_t age = now >= a.firstSeenMs ? (now - a.firstSeenMs) : 0;
-        if (age >= 12 && !a.nackSent) {
+        if (age >= 55) {
+            // Кадр невосстановимо потерян — переходим в ожидание IDR, не скармливая битые P-кадры!
+            it = m_assemblies.erase(it);
+            m_waitingKey = true;
+            needRecover = true;
+        } else if (age >= 12 && a.nackCount < 3 && (a.lastNackMs == 0 || (now - a.lastNackMs) >= 15)) {
             std::vector<std::pair<uint16_t, uint16_t>> ranges;
             uint16_t i = 0;
             while (i < a.chunkCount && ranges.size() < 64) {
@@ -675,19 +909,28 @@ void DisplayRxService::checkStalledFrames()
             }
             if (!ranges.empty()) {
                 sendNack(a.frameId, ranges);
-                a.nackSent = true;
+                a.lastNackMs = now;
+                ++a.nackCount;
             }
             ++it;
-        } else if (age >= 65) {
-            // Кадр невосстановимо потерян — удаляем и просим LTR-дельту/IDR
-            it = m_assemblies.erase(it);
-            needRecover = true;
         } else {
             ++it;
         }
     }
-    if (needRecover)
-        sendRecover(m_confirmedLtrId == 0);
+    if (needRecover) {
+        // Удаляем зависимые P-кадры, буферизованные после потерянного кадра; keyframe (если успел прийти) сохраняем.
+        for (auto it = m_assemblies.begin(); it != m_assemblies.end();) {
+            if (it.value().complete && !(it.value().flags & VideoKeyFrame))
+                it = m_assemblies.erase(it);
+            else
+                ++it;
+        }
+        drainBufferedFrames();
+        if (m_waitingKey && (now - m_lastRecoverMs >= 200)) {
+            m_lastRecoverMs = now;
+            sendRecover(true);
+        }
+    }
 }
 
 void DisplayRxService::sendPacket(uint8_t type, const QByteArray &body, bool preferUsb)

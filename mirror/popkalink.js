@@ -10,6 +10,7 @@ class PopkaLinkController extends EventEmitter {
   constructor() {
     super();
     this.proc = null;
+    this._stoppingPromise = null;
     this.buf = '';
     this.sharedOnly = false;
     this._ready = false;
@@ -30,6 +31,7 @@ class PopkaLinkController extends EventEmitter {
       height: 1350,
       hz: 60,
       pairCode: '',
+      brightness: null,
       telemetry: null,
     };
   }
@@ -60,7 +62,12 @@ class PopkaLinkController extends EventEmitter {
   }
 
   start(opts = {}) {
-    if (this.proc || !this.available()) return false;
+    if (!this.available()) return false;
+    if (this._stoppingPromise) {
+      this._stoppingPromise.then(() => this.start(opts));
+      return true;
+    }
+    if (this.proc) return false;
     const wifi = opts.wifiHost || this.defaultWifiHost();
     const args = ['--wifi', wifi];
     if (process.env.NAOMI_ADB) args.push('--adb', process.env.NAOMI_ADB);
@@ -121,6 +128,7 @@ class PopkaLinkController extends EventEmitter {
   }
 
   stop() {
+    if (this._stoppingPromise) return this._stoppingPromise;
     const p = this.proc;
     if (!p) return Promise.resolve();
     this.proc = null;
@@ -135,7 +143,7 @@ class PopkaLinkController extends EventEmitter {
     this.state.route = 'disconnected';
     this.emit('change', this.state);
 
-    return new Promise((resolve) => {
+    const stopPromise = new Promise((resolve) => {
       let done = false;
       const finish = () => {
         if (done) return;
@@ -155,7 +163,11 @@ class PopkaLinkController extends EventEmitter {
           p.stdin.end();
         }
       } catch {}
+    }).finally(() => {
+      if (this._stoppingPromise === stopPromise) this._stoppingPromise = null;
     });
+    this._stoppingPromise = stopPromise;
+    return stopPromise;
   }
 
   sendCmd(cmd) {
@@ -210,7 +222,10 @@ class PopkaLinkController extends EventEmitter {
   }
 
   setBrightness(pct) {
-    if (this.proc) this.sendCmd('brightness:' + Math.max(1, Math.min(100, Math.round(pct))));
+    const clamped = Math.max(1, Math.min(100, Math.round(pct)));
+    this.state.brightness = clamped;
+    if (this.proc) this.sendCmd('brightness:' + clamped);
+    this.emit('change', this.state);
   }
 
   castFile(filePath) {

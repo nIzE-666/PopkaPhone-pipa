@@ -183,6 +183,17 @@ Item {
         height: stage.height
     }
 
+    // Нижняя тёмная подложка под полосу жеста (чтобы обои не просвечивали зелёной полосой под окнами)
+    Rectangle {
+        visible: stage.mainVisible && !stage.immersive && stage.stageOpacity > 0.01 && stage.gestureScale > 0.98
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        height: stage.bottomInset
+        color: ThemePriliv.bgNight
+        opacity: stage.stageOpacity
+    }
+
     // ---------- Основная сцена (Fullscreen / Split-Screen) ----------
     Item {
         id: stageBody

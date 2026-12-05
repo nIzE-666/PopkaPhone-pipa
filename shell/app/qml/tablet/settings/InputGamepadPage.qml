@@ -9,6 +9,8 @@ Column {
     spacing: 18
 
     readonly property var cfg: sw.cfg
+    readonly property var touchCfg: sw.touch
+    readonly property var screenCfg: sw.screen
     readonly property var pad: sw.pad
     readonly property var pads: naomiGames.gamepads || []
     readonly property var games: naomiGames.games || []
@@ -74,6 +76,12 @@ Column {
                     active: page.currentPreset() === modelData.id
                     onClicked: page.applyPreset(modelData)
                 }
+            }
+            PrilivChip {
+                visible: page.currentPreset() === "svoe"
+                text: "Свой режим"
+                active: true
+                enabled: false
             }
         }
 
@@ -165,6 +173,73 @@ Column {
             PrilivSwitch {
                 checked: page.cfg.wheelAccel
                 onToggled: (v) => { page.cfg.wheelAccel = v }
+            }
+        }
+    }
+
+    // ---------- 2.5. Тачскрин и трекпад ----------
+    SettingsCard {
+        visible: page.touchCfg !== null && page.touchCfg !== undefined
+        width: page.width
+        icon: "touch_app"
+        iconColor: ThemePriliv.focus
+        title: "Тачскрин и трекпад"
+        subtitle: "Кинетическая прокрутка пальцем в веб-приложениях и жесты трекпада"
+
+        SettingsRow {
+            visible: page.screenCfg !== null && page.screenCfg !== undefined
+            width: parent.width
+            title: "Скорость прокрутки пальцем"
+            subtitle: "Чувствительность свайпа в браузере, Telegram и DeepSeek"
+            PrilivStepper {
+                value: page.screenCfg ? page.screenCfg.touchScrollSpeed : 35
+                from: 10; to: 100; step: 5; unit: "%"
+                onMoved: (v) => { if (page.screenCfg) page.screenCfg.touchScrollSpeed = v }
+            }
+        }
+
+        SettingsRow {
+            divider: true
+            width: parent.width
+            title: "Скорость трекпада"
+            subtitle: "Чувствительность курсора при работе с трекпадом"
+            PrilivStepper {
+                value: page.touchCfg ? page.touchCfg.speed : 50
+                from: 10; to: 100; step: 5; unit: "%"
+                onMoved: (v) => { if (page.touchCfg) page.touchCfg.speed = v }
+            }
+        }
+
+        SettingsRow {
+            divider: true
+            width: parent.width
+            title: "Нажатие касанием (Tap-to-click)"
+            subtitle: "Лёгкое касание трекпада вместо физического щелчка"
+            PrilivSwitch {
+                checked: page.touchCfg ? page.touchCfg.tap : true
+                onToggled: (v) => { if (page.touchCfg) page.touchCfg.tap = v }
+            }
+        }
+
+        SettingsRow {
+            divider: true
+            width: parent.width
+            title: "Защита от случайных касаний ладонью"
+            subtitle: "Игнорирует край ладони при наборе текста и скролле"
+            PrilivSwitch {
+                checked: page.touchCfg ? page.touchCfg.palm : true
+                onToggled: (v) => { if (page.touchCfg) page.touchCfg.palm = v }
+            }
+        }
+
+        SettingsRow {
+            divider: true
+            width: parent.width
+            title: "Масштабирование щипком (Pinch-to-zoom)"
+            subtitle: "Двухпальцевый зум на трекпаде и в веб-приложениях"
+            PrilivSwitch {
+                checked: page.touchCfg ? page.touchCfg.pinch : true
+                onToggled: (v) => { if (page.touchCfg) page.touchCfg.pinch = v }
             }
         }
     }

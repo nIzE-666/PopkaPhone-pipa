@@ -3,6 +3,7 @@
 #include "stream_protocol.h"
 #include "stream_screen.h"
 
+#include <QClipboard>
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDBusMessage>
@@ -199,10 +200,16 @@ void StreamInput::holdModifiers(Qt::KeyboardModifiers mods)
     if (!app || !app->surface() || !app->compositor() || !app->compositor()->defaultSeat()->keyboard())
         return;
     m_heldSeat = app->compositor()->defaultSeat();
-    if (mods & Qt::ControlModifier)
+    const bool skipCtrl = (m_androidSeat == m_heldSeat && m_androidCommit && (m_androidMods & Qt::ControlModifier));
+    const bool skipShift = (m_androidSeat == m_heldSeat && m_androidCommit && (m_androidMods & Qt::ShiftModifier));
+    if ((mods & Qt::ControlModifier) && !skipCtrl)
         m_held << 37;
-    if (mods & Qt::ShiftModifier)
+    if ((mods & Qt::ShiftModifier) && !skipShift)
         m_held << 50;
+    if (m_held.isEmpty()) {
+        m_heldSeat = nullptr;
+        return;
+    }
     auto *keyboard = QWaylandKeyboardPrivate::get(m_heldSeat->keyboard());
     for (uint code : std::as_const(m_held))
         keyboard->updateModifierState(code, WL_KEYBOARD_KEY_STATE_PRESSED);
@@ -406,6 +413,10 @@ void StreamInput::key(bool down, int qtKey, int modifiers, const QString &text)
             if (!hasNaomiIm) hasNaomiIm = i->property("naomiInput").toBool();
         }
         if (android) {
+            if (down && qtKey == Qt::Key_V && (modifiers & Qt::ControlModifier) && !text.isEmpty()) {
+                if (QClipboard *cb = QGuiApplication::clipboard())
+                    cb->setText(text);
+            }
             keyToAndroid(app, down, qtKey, modifiers, text);
             return;
         }
@@ -431,6 +442,10 @@ void StreamInput::key(bool down, int qtKey, int modifiers, const QString &text)
             if (!registered) {
                 // Внешние Linux/Wayland-приложения (Telegram, Stream Tube, GTK, Electron)
                 // используют стандартный wl_keyboard + text-input-v3, а не D-Bus org.naomi.Input.
+                if (down && qtKey == Qt::Key_V && (modifiers & Qt::ControlModifier) && !text.isEmpty()) {
+                    if (QClipboard *cb = QGuiApplication::clipboard())
+                        cb->setText(text);
+                }
                 keyToAndroid(app, down, qtKey, modifiers, text, true);
                 return;
             }
@@ -603,6 +618,22 @@ void StreamInput::keyToAndroid(QWaylandQuickItem *app, bool down, int qtKey, int
             m_androidCommit = false;
         }
     };
+    if (!m_held.isEmpty() && m_heldSeat == seat)
+        releaseModifiers();
+    if (m_androidSeat && m_androidSeat != seat) {
+        if (m_androidSeat->keyboard()) {
+            for (const auto &m : kMods) {
+                if (m_androidMods & m.mod) {
+                    m_androidSeat->keyboard()->sendKeyReleaseEvent(m.code);
+                    if (m_androidCommit)
+                        QWaylandKeyboardPrivate::get(m_androidSeat->keyboard())->updateModifierState(m.code, WL_KEYBOARD_KEY_STATE_RELEASED);
+                }
+            }
+        }
+        m_androidMods = {};
+        m_androidSeat = nullptr;
+        m_androidCommit = false;
+    }
     for (const auto &m : kMods) {
         if (qtKey == m.key) {   // сам модификатор (окно Mac шлёт и их)
             hold(m, down);
@@ -656,10 +687,20 @@ void StreamInput::keyToAndroid(QWaylandQuickItem *app, bool down, int qtKey, int
     if (commit) {
         if (const int code = linuxKey(qtKey))
             down ? keyboard->sendKeyPressEvent(code + 8) : keyboard->sendKeyReleaseEvent(code + 8);
+        if (!down && combo) {
+            for (const auto &m : kMods)
+                if (modifiers & m.mod)
+                    hold(m, false);
+        }
         return;
     }
     QKeyEvent e(down ? QEvent::KeyPress : QEvent::KeyRelease, qtKey, Qt::KeyboardModifiers(modifiers), text);
     QCoreApplication::sendEvent(app, &e);
+    if (!down && combo) {
+        for (const auto &m : kMods)
+            if (modifiers & m.mod)
+                hold(m, false);
+    }
 }
 
 bool StreamInput::acceptsText(QObject *focus)

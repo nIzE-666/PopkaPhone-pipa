@@ -36,7 +36,7 @@ Item {
     readonly property real barH: barShown ? DeskStyle.webBarH : 0
     readonly property bool hwKeyboard: typeof naomiSystemTools !== "undefined" && naomiSystemTools !== null && naomiSystemTools.hardwareKeyboard
     readonly property bool extraKeysShown: DeskStyle.tablet && (extraKeysMode === 1 || (extraKeysMode === 0 && !hwKeyboard))
-    readonly property real extraBarH: extraKeysShown ? 38 : 0
+    readonly property real extraBarH: extraKeysShown ? 48 : 0
     readonly property rect frame: panelMode || maximized ? Qt.rect(0, 0, area.width, area.height) : box
     readonly property real e: DeskStyle.corner(width, height)
     readonly property size minSize: Qt.size(480, 280)
@@ -177,7 +177,7 @@ Item {
                         id: kbtn
                         required property var modelData
                         height: keyRow.height
-                        width: Math.max(40, ktxt.implicitWidth + 16)
+                        width: Math.max(46, ktxt.implicitWidth + 18)
                         radius: 4
                         color: ktap.pressed ? DeskStyle.amberA(0.22) : DeskStyle.surface
                         border.width: 1
@@ -238,11 +238,15 @@ Item {
                 win.activate()
                 if (!(win.st && win.st.renaming >= 0))
                     win.takeFocus()
+                if (win.tabletHosted)
+                    return
                 start = mapToItem(win.area, m.x, m.y)
                 from = win.box
                 dragging = !win.maximized
             }
             onPositionChanged: (m) => {
+                if (win.tabletHosted)
+                    return
                 const p = mapToItem(win.area, m.x, m.y)
                 if (!dragging) {
                     if (Math.hypot(p.x - start.x, p.y - start.y) < 5)
@@ -258,6 +262,8 @@ Item {
             }
             onReleased: if (dragging) win.saveRequested()
             onDoubleClicked: {
+                if (win.tabletHosted)
+                    return
                 win.maximized = !win.maximized
                 win.saveRequested()
             }
@@ -336,7 +342,7 @@ Item {
 
     // ---------- размер: невидимая рамка (окно с полосой, не развёрнутое) ----------
     component Edge: EdgeGrip {
-        visible: win.barShown && !win.maximized
+        visible: win.barShown && !win.maximized && !win.tabletHosted
         property point start
         property rect from
         onPressed: (m) => {

@@ -39,22 +39,41 @@ Column {
     }
     readonly property bool btOn: naomiPhone.available && naomiPhone.bluetooth.powered
     readonly property bool vpnActive: {
+        if (naomiSystemTools.vpnActiveProfile !== "")
+            return true
         const s = (naomiSystemTools.vpnStatus || "").toLowerCase()
         return s !== "" && !s.includes("off") && !s.includes("выкл") && !s.includes("inactive") && !s.includes("not running")
     }
 
-    onVisibleChanged: {
-        if (visible) {
-            if (naomiSystemTools.vpnAvailable) naomiSystemTools.refreshVpn()
-            if (naomiTabletBridge) {
-                naomiTabletBridge.refreshMode()
-                naomiTabletBridge.refreshTgProxy()
-            }
-        } else {
-            wifiPassSsid = ""
-            if (naomiPhone.available && naomiPhone.bluetooth.discovering)
-                naomiPhone.bluetooth.call("StopScan")
+    function refreshAll() {
+        if (naomiPhone.available && naomiPhone.wifi.enabled)
+            naomiPhone.wifi.call("Scan")
+        if (naomiSystemTools.vpnAvailable)
+            naomiSystemTools.refreshVpn()
+        if (naomiTabletBridge) {
+            naomiTabletBridge.refreshMode()
+            naomiTabletBridge.refreshTgProxy()
         }
+    }
+
+    function cleanupScans() {
+        wifiPassSsid = ""
+        if (naomiPhone.available && naomiPhone.bluetooth.discovering)
+            naomiPhone.bluetooth.call("StopScan")
+    }
+
+    Component.onCompleted: {
+        if (visible)
+            refreshAll()
+    }
+
+    Component.onDestruction: cleanupScans()
+
+    onVisibleChanged: {
+        if (visible)
+            refreshAll()
+        else
+            cleanupScans()
     }
 
     // ---------- 1. Wi-Fi ----------
@@ -138,7 +157,7 @@ Column {
                         font.family: ThemePriliv.fontBody
                         font.pixelSize: 13
                         font.weight: Font.DemiBold
-                        color: modelData.active ? ThemePriliv.statusActive : ThemePriliv.textSecondary
+                        color: modelData.active ? ThemePriliv.textSecondary : ThemePriliv.textMuted
                     }
 
                     MouseArea {
@@ -153,7 +172,10 @@ Column {
                                 page.wifiPassSsid = modelData.ssid
                                 Qt.callLater(() => {
                                     pwdInput.forceActiveFocus()
-                                    Qt.inputMethod.show()
+                                    if (typeof naomiKeyboard !== "undefined" && naomiKeyboard)
+                                        naomiKeyboard.showManual()
+                                    else
+                                        Qt.inputMethod.show()
                                 })
                             }
                         }
@@ -165,12 +187,12 @@ Column {
             Column {
                 visible: page.wifiPassSsid !== ""
                 width: parent.width
-                spacing: 6
+                spacing: 8
                 Row {
                     width: parent.width
-                    spacing: 10
+                    spacing: 8
                     Rectangle {
-                        width: parent.width - 130
+                        width: parent.width - 178
                         height: ThemePriliv.tapMin
                         radius: 14
                         color: ThemePriliv.bgNight
@@ -179,11 +201,19 @@ Column {
                         TextInput {
                             id: pwdInput
                             anchors.fill: parent
-                            anchors.leftMargin: 14; anchors.rightMargin: 14
+                            anchors.leftMargin: 14; anchors.rightMargin: 44
                             verticalAlignment: TextInput.AlignVCenter
                             echoMode: TextInput.Password
                             color: ThemePriliv.textPrimary
                             font.family: ThemePriliv.fontBody; font.pixelSize: 15
+                            onAccepted: {
+                                if (pwdInput.text.length >= 8) {
+                                    naomiPhone.wifi.call("Connect", [page.wifiPassSsid, pwdInput.text])
+                                    pwdInput.text = ""
+                                    page.wifiPassSsid = ""
+                                    Qt.inputMethod.hide()
+                                }
+                            }
                             Text {
                                 visible: !pwdInput.text
                                 anchors.verticalCenter: parent.verticalCenter
@@ -192,9 +222,32 @@ Column {
                                 color: ThemePriliv.textMuted
                             }
                         }
+                        Rectangle {
+                            anchors.right: parent.right; anchors.rightMargin: 4
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 38; height: 38; radius: 10
+                            color: kbdPassArea.pressed ? ThemePriliv.surfacePressed : "transparent"
+                            Text {
+                                anchors.centerIn: parent
+                                text: "keyboard"
+                                font.family: ThemePriliv.fontIcons; font.pixelSize: 20
+                                color: ThemePriliv.focus
+                            }
+                            MouseArea {
+                                id: kbdPassArea
+                                anchors.fill: parent
+                                onClicked: {
+                                    pwdInput.forceActiveFocus()
+                                    if (typeof naomiKeyboard !== "undefined" && naomiKeyboard)
+                                        naomiKeyboard.showManual()
+                                    else
+                                        Qt.inputMethod.show()
+                                }
+                            }
+                        }
                     }
                     PrilivChip {
-                        width: 120
+                        width: 106
                         active: pwdInput.text.length >= 8
                         disabled: pwdInput.text.length < 8
                         text: "Войти"
@@ -205,6 +258,16 @@ Column {
                                 page.wifiPassSsid = ""
                                 Qt.inputMethod.hide()
                             }
+                        }
+                    }
+                    PrilivChip {
+                        width: 56
+                        icon: "close"
+                        text: ""
+                        onClicked: {
+                            pwdInput.text = ""
+                            page.wifiPassSsid = ""
+                            Qt.inputMethod.hide()
                         }
                     }
                 }
@@ -362,7 +425,7 @@ Column {
         icon: "shield"
         iconColor: ThemePriliv.statusActive
         title: "VPN и режим безопасности"
-        subtitle: naomiSystemTools.vpnStatus || "Управление защищёнными туннелями и pipa-mode"
+        subtitle: naomiSystemTools.vpnSummary || "Управление защищёнными туннелями и pipa-mode"
         badge: page.vpnActive ? "VPN активен" : "Без VPN"
         badgeColor: page.vpnActive ? ThemePriliv.statusActive : ThemePriliv.textMuted
 
@@ -447,34 +510,49 @@ Column {
                 model: naomiSystemTools.vpnProfiles
                 delegate: Rectangle {
                     required property string modelData
+                    readonly property bool isCurrent: page.vpnActive && naomiSystemTools.vpnActiveProfile === modelData
                     width: parent.width
                     height: 52
                     radius: 16
-                    color: vpnArea.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceRaised
+                    color: isCurrent ? ThemePriliv.accentSoft
+                         : vpnArea.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceRaised
                     border.width: 1
-                    border.color: ThemePriliv.rimSoft
-                    Text {
+                    border.color: isCurrent ? ThemePriliv.accent : ThemePriliv.rimSoft
+                    Row {
                         anchors.left: parent.left; anchors.leftMargin: 16
                         anchors.right: vpnBtnLbl.left; anchors.rightMargin: 10
                         anchors.verticalCenter: parent.verticalCenter
-                        elide: Text.ElideRight
-                        text: modelData
-                        font.family: ThemePriliv.fontBody; font.pixelSize: 15
-                        color: ThemePriliv.textPrimary
+                        spacing: 8
+                        Text {
+                            visible: isCurrent
+                            text: "check_circle"
+                            font.family: ThemePriliv.fontIcons; font.pixelSize: 19
+                            color: ThemePriliv.statusActive
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            width: parent.width - (isCurrent ? 28 : 0)
+                            elide: Text.ElideRight
+                            text: modelData
+                            font.family: ThemePriliv.fontBody; font.pixelSize: 15
+                            font.weight: isCurrent ? Font.Bold : Font.Medium
+                            color: ThemePriliv.textPrimary
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
                     }
                     Text {
                         id: vpnBtnLbl
                         anchors.right: parent.right; anchors.rightMargin: 16
                         anchors.verticalCenter: parent.verticalCenter
-                        text: "Подключить"
+                        text: isCurrent ? "Активен" : "Подключить"
                         font.family: ThemePriliv.fontBody; font.pixelSize: 13; font.weight: Font.Bold
-                        color: ThemePriliv.accent
+                        color: isCurrent ? ThemePriliv.statusActive : ThemePriliv.accent
                     }
                     MouseArea {
                         id: vpnArea
                         anchors.fill: parent
                         enabled: !naomiSystemTools.busy
-                        onClicked: naomiSystemTools.setVpn(modelData)
+                        onClicked: naomiSystemTools.setVpn(isCurrent ? "" : modelData)
                     }
                 }
             }

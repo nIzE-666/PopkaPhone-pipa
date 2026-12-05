@@ -5,9 +5,19 @@
 #include <QLoggingCategory>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 Q_LOGGING_CATEGORY(lcTabletWM, "naomi.tablet.wm")
+
+namespace {
+qint64 monotonicNowMs()
+{
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return ms > 0 ? ms : 1;
+}
+} // namespace
 
 namespace naomi::compositor {
 
@@ -329,8 +339,8 @@ void TabletWindowManager::activateTask(const QString &id)
         return;
     }
 
-    // Mark previously visible stage tasks as backgrounded with timestamp for 15 s freeze grace.
-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    // Mark previously visible stage tasks as backgrounded with monotonic timestamp for 15 s freeze grace.
+    const qint64 nowMs = monotonicNowMs();
     for (auto &other : m_tasks) {
         if (other.id != id && other.id != m_floatingTaskId) {
             if (!other.minimized) {
@@ -352,7 +362,7 @@ void TabletWindowManager::activateTask(const QString &id)
 
 void TabletWindowManager::showHome()
 {
-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const qint64 nowMs = monotonicNowMs();
     for (auto &t : m_tasks) {
         if (t.id != m_floatingTaskId) {
             t.minimized = true;
@@ -542,7 +552,7 @@ void TabletWindowManager::openFloating(const QString &id)
     if (!m_floatingTaskId.isEmpty() && m_floatingTaskId != id) {
         if (const int prevFloatIdx = indexOfTask(m_floatingTaskId); prevFloatIdx >= 0) {
             m_tasks[prevFloatIdx].minimized = true;
-            m_tasks[prevFloatIdx].backgroundSinceMs = QDateTime::currentMSecsSinceEpoch();
+            m_tasks[prevFloatIdx].backgroundSinceMs = monotonicNowMs();
         }
     }
 
@@ -600,7 +610,7 @@ void TabletWindowManager::closeFloating()
     const int idx = indexOfTask(oldId);
     if (idx >= 0) {
         m_tasks[idx].minimized = true;
-        m_tasks[idx].backgroundSinceMs = QDateTime::currentMSecsSinceEpoch();
+        m_tasks[idx].backgroundSinceMs = monotonicNowMs();
     }
     m_floatingTaskId.clear();
     m_floatingDockedEdge = 0;
@@ -891,7 +901,7 @@ void TabletWindowManager::evaluateBackgroundFreeze()
     if (!m_hooks.freezePid)
         return;
 
-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const qint64 nowMs = monotonicNowMs();
     bool anyChanged = false;
 
     for (auto &t : m_tasks) {

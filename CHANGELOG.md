@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.4.1-pipa — 2026-12-05
+
+Comprehensive QA hardening & UI polish release fixing all 112 issues from the 3-agent deep audit (Core/OS, PopkaLink/Streaming/Security, and Priliv Tablet UI) — natively built and live-verified on Xiaomi Pad 6 (`pipa`) and Windows 11.
+
+### Core, Touch Pipeline, Compositor & Hardware (`shell/touch/`, `shell/display/`, `shell/naomid/`, `shell/app/`, `shell/apps/camera/`, `shell/files/`, `device/`)
+- **RT Touch & Display Stability:** fixed wake-touch suppression deadlock (`EvdevTouchReader::m_activeCount`), bounded `TouchResampler` extrapolation timestamp clamp, raw 240 Hz velocity tracking, palm-rejection Qt touch cancellation, lock-free RT touch boost via GUI `eventfd`, `BacklightWriter::setSync(0)` before `HWC2_POWER_MODE_OFF`, and monotonic `steady_clock` timestamps for background app freezing.
+- **Process, Camera & Files Hardening:** preserved freeze state on `WebLink::reset()`, async `systemd-run` terminal launch with timeout fallback, `ExecStopPost` cgroup thaw + `TimeoutStopSec=8` in `install-shell.sh`, non-blocking `Android` QProcess cleanup, mutex-synchronized `CameraEngine` stop/error paths with `m_busy` guarantee, recursive self-copy guard in `FilesOps`, accurate `FilesModel` row moves, and `device/shell-prepare` cold-boot composer wait + `naomid` governor protection + Prime core `7:0` boost reset.
+- **Power & Telemetry Accuracy:** normalized `naomid/battery.cpp` signed `currentMa` / `currentAvgMa`, kept Wi-Fi active whenever plugged in or held, and debounced async clipboard history writes.
+
+### PopkaLink, Reverse Streaming & Security (`shell/display_rx/`, `shell/stream/`, `host/`, `mirror/`, `chrome-cast/`, `extras/`)
+- **Crypto & Transport Reliability:** added `m_awaitingAuthReply` state guard, replay cache (`m_seenAuthEphs`), RFC 7748 zero-check, `OPENSSL_cleanse` / `SecureZeroMemory` of ephemeral & session keys, Windows owner+SYSTEM ACLs on `keys.conf`, selective UDP gap-NACK & frame-reordering hold in both `DisplayRxService` and `win-mirror` (`UdpReassembler`), AES-128-GCM (`NE`) + HMAC (`NA`) reverse Wi-Fi UDP stream authentication, and split USB/UDP liveness timers.
+- **Windows Host & Input Polish:** fixed `DisplayDecoder` `QByteArray` NV12 plane ownership and `sceneGraphInvalidated` cleanup, self-tracked L/R modifier keys & `LLKHF_INJECTED` guard in `host/input.cpp`, HiDPI cursor shape scaling (`cursorScale`) + `MASKED_COLOR` XOR visibility, WASAPI endpoint-change recovery & 8/16-bit / >96 kHz resampling, dynamic Parsec VDD attach, Chrome Cast MV3 background service worker + CORS PNA, automatic `adb forward` reconnect, and bidirectional clipboard sync (`Ctrl+V` + `QClipboard::dataChanged`).
+- **PC Agent & Bot Security (`extras/`):** HMAC-SHA256 signed requests (`X-Pipa-Timestamp`/`Nonce`/`Signature`) with loopback-only legacy token mode, connection timeout & concurrency cap, disabled `run_cmd` by default, `shlex.quote` + package regex for Android TV ADB, `/pair` brute-force lockout + 10 min TTL, and 128-bit LAN-guarded media tokens.
+
+### Priliv Tablet UI & Settings Polish (`shell/app/qml/tablet/`, `shell/ui/Popka/Ui/`, `shell/apps/camera/qml/`, `shell/ui/Naomi/Ui/`)
+- **Visual & Contrast Fixes:** fixed `LevelSlider` 0% icon contrast & touch reach, unified Night Filter 30%/60% presets, highlighted active VPN profile (`vpnActiveProfile`) and active wallpaper with auto-repaired `wallpaper.conf` + smooth rounded thumbnail corners, migrated native Camera and Keyboard (`style: "priliv"`) and legacy desktop windows (`DeskStyle.qml`) to the Priliv palette, removed duplicate/Lomiri `.desktop` entries from `AppDrawer`, and cleaned Home wallpaper backdrop.
+- **Ergonomics & Controls:** added explicit manual keyboard triggers, automatic Wi-Fi scan on Network page entry, `"Свой режим"` mouse speed chip, new `"Тачскрин и трекпад"` settings card (`touchScrollSpeed` + trackpad gestures), responsive `FilesWindow` & `Camera` split-screen layouts, `Escape` to close Settings, 44–48 dp touch targets, and full Russian localization across Settings, Battery, and Quick Settings.
+
+---
+
 ## v0.4.0-pipa — 2026-12-05
 
 Major tablet UX, touch/compositor architecture, PopkaLink second-display suite, streaming quality, and QA hardening release — verified live on Xiaomi Pad 6 (`pipa`, Snapdragon 870 / `SM8250`) and Windows 11.

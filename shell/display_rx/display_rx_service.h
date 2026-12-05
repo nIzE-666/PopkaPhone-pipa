@@ -108,8 +108,11 @@ private:
         uint16_t received = 0;
         uint64_t captureUs = 0;
         uint64_t firstSeenMs = 0;
+        uint64_t lastNackMs = 0;
+        uint8_t nackCount = 0;
         uint8_t flags = 0;
-        bool nackSent = false;
+        bool complete = false;
+        QByteArray assembled;
         std::vector<QByteArray> chunks;
         std::vector<bool> have;
     };
@@ -123,6 +126,8 @@ private:
                        const QHostAddress &udpSender = {}, uint16_t udpPort = 0);
     void handleVideoChunk(const uint8_t *body, size_t len, bool viaUsb);
     void deliverFrame(uint32_t frameId, uint64_t captureUs, uint8_t flags, const QByteArray &au);
+    void drainBufferedFrames();
+    void sendGapNacksBefore(uint32_t newerFrameId);
     void checkStalledFrames();
     void resetStreamCounters();
 
@@ -149,7 +154,10 @@ private:
     QHostAddress m_udpPeerAddr;
     uint16_t m_udpPeerPort = 0;
     bool m_udpConnected = false;
-    uint64_t m_lastRxMs = 0;
+    uint64_t m_lastUsbRxMs = 0;
+    uint64_t m_lastUdpRxMs = 0;
+    uint64_t m_lastDecoderRestartMs = 0;
+    QList<QByteArray> m_seenAuthEphs;
 
     bool m_active = false;
     bool m_audioEnabled = true;
@@ -162,6 +170,7 @@ private:
     // Пейринг
     QString m_pairingCode;
     QString m_pairingPeerName;
+    uint64_t m_pairingStartedMs = 0;
     QByteArray m_pendingPeerStatic;
     QByteArray m_pendingPeerEph;
     QByteArray m_pendingPairCommit;
@@ -172,6 +181,9 @@ private:
     bool m_streamConfigured = false;
     bool m_streamHevc = true;
     bool m_streamFullRange = false;
+    bool m_waitingKey = false;
+    uint64_t m_lastRecoverMs = 0;
+    uint64_t m_lastReportMs = 0;
     uint32_t m_lastDecodedFrameId = 0;
     uint32_t m_confirmedLtrId = 0;
     QHash<uint32_t, FrameAssembly> m_assemblies;

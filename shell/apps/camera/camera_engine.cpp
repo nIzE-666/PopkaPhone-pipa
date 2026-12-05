@@ -229,23 +229,32 @@ public:
         close(pipefd[0]);
         m_writeFd = pipefd[1];
         m_pid = pid;
-        m_frameBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3 / 2;
         m_outPath = outPath;
-        m_active.store(true);
-        m_stopRequested = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_frameBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3 / 2;
+            m_stopRequested = false;
+            m_queue.clear();
+        }
+        m_active.store(true, std::memory_order_release);
         m_writerThread = std::thread(&VideoRecorder::writerLoop, this);
         return true;
     }
 
+    void setErrorCallback(std::function<void()> cb)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_onError = std::move(cb);
+    }
+
     void pushFrame(const void *data, uint32_t size)
     {
-        if (!m_active.load(std::memory_order_relaxed))
-            return;
-        if (!data || size < m_frameBytes)
+        if (!m_active.load(std::memory_order_acquire))
             return;
 
         std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
-        if (!lock.owns_lock() || m_stopRequested || m_queue.size() >= kMaxQueuedFrames)
+        if (!lock.owns_lock() || m_stopRequested || m_frameBytes == 0 || !data || size < m_frameBytes
+            || m_queue.size() >= kMaxQueuedFrames)
             return; // drop frame rather than blocking camera HAL callback
 
         std::vector<uint8_t> buf(m_frameBytes);
@@ -257,7 +266,8 @@ public:
 
     QString stop()
     {
-        if (!m_active.exchange(false) && m_pid <= 0 && !m_writerThread.joinable())
+        std::lock_guard<std::mutex> stopLock(m_stopMutex);
+        if (!m_active.exchange(false, std::memory_order_acq_rel) && m_pid <= 0 && !m_writerThread.joinable())
             return {};
 
         {
@@ -276,8 +286,8 @@ public:
 
         if (m_pid > 0) {
             int status = 0;
-            // Wait up to 8s for ffmpeg to finalize faststart MP4 atom.
-            for (int i = 0; i < 80; ++i) {
+            // Wait up to 4s for ffmpeg to finalize faststart MP4 atom.
+            for (int i = 0; i < 40; ++i) {
                 pid_t r = waitpid(m_pid, &status, WNOHANG);
                 if (r == m_pid || r < 0) {
                     m_pid = -1;
@@ -287,6 +297,17 @@ public:
             }
             if (m_pid > 0) {
                 kill(m_pid, SIGTERM);
+                for (int i = 0; i < 15; ++i) {
+                    pid_t r = waitpid(m_pid, &status, WNOHANG);
+                    if (r == m_pid || r < 0) {
+                        m_pid = -1;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+            }
+            if (m_pid > 0) {
+                kill(m_pid, SIGKILL);
                 waitpid(m_pid, &status, 0);
                 m_pid = -1;
             }
@@ -301,7 +322,7 @@ public:
         return saved;
     }
 
-    bool isActive() const { return m_active.load(std::memory_order_relaxed); }
+    bool isActive() const { return m_active.load(std::memory_order_acquire); }
 
 private:
     void writerLoop()
@@ -324,7 +345,14 @@ private:
                 if (n <= 0) {
                     if (n < 0 && errno == EINTR)
                         continue;
-                    m_active.store(false);
+                    m_active.store(false, std::memory_order_release);
+                    std::function<void()> cb;
+                    {
+                        std::lock_guard<std::mutex> lock(m_mutex);
+                        cb = m_onError;
+                    }
+                    if (cb)
+                        cb();
                     return;
                 }
                 ptr += n;
@@ -335,9 +363,11 @@ private:
 
     static constexpr size_t kMaxQueuedFrames = 4;
 
+    std::mutex m_stopMutex;
     std::mutex m_mutex;
     std::condition_variable m_cv;
     std::deque<std::vector<uint8_t>> m_queue;
+    std::function<void()> m_onError;
     std::thread m_writerThread;
     std::atomic<bool> m_active{false};
     bool m_stopRequested = false;
@@ -444,7 +474,7 @@ void CameraEngine::start()
 
 void CameraEngine::stop()
 {
-    stopVideoInternal();
+    stopVideoInternal(true);
     if (!m_running.exchange(false))
         return;
     m_cmdCv.notify_all();
@@ -490,7 +520,7 @@ void CameraEngine::switchCamera()
 void CameraEngine::setFacing(int facing)
 {
     const int target = facing == 0 ? 0 : 1;
-    if (m_facing.load() == target && m_ctrl != nullptr)
+    if (m_facing.load() == target && m_cameraOpen.load(std::memory_order_acquire))
         return;
 
     stopVideoInternal();
@@ -646,6 +676,14 @@ void CameraEngine::toggleVideo()
 
     const QString outPath = uniqueMediaPath(videosDir(), QStringLiteral("VID"), QStringLiteral("mp4"));
     QString err;
+    m_recorder->setErrorCallback([this] {
+        QMetaObject::invokeMethod(this, [this] {
+            if (m_recording.load()) {
+                stopVideoInternal(false);
+                emit toastMessage(QStringLiteral("Запись видео прервана (ошибка ffmpeg)"));
+            }
+        }, Qt::QueuedConnection);
+    });
     if (!m_recorder->start(outPath, kPreviewWidth, kPreviewHeight, m_rotationDegrees.load(), m_mirrored.load(), &err)) {
         emit toastMessage(QStringLiteral("Ошибка записи видео: %1").arg(err));
         return;
@@ -659,7 +697,7 @@ void CameraEngine::toggleVideo()
     emit toastMessage(QStringLiteral("Запись видео начата"));
 }
 
-void CameraEngine::stopVideoInternal()
+void CameraEngine::stopVideoInternal(bool sync)
 {
     if (!m_recording.exchange(false))
         return;
@@ -669,14 +707,20 @@ void CameraEngine::stopVideoInternal()
         emit recordingChanged();
     }, Qt::QueuedConnection);
 
-    const QString saved = m_recorder->stop();
-    if (!saved.isEmpty() && QFileInfo::exists(saved)) {
-        const QString name = QFileInfo(saved).fileName();
-        QMetaObject::invokeMethod(this, [this, saved, name] {
-            emit videoSaved(saved);
-            emit toastMessage(QStringLiteral("Видео сохранено: %1").arg(name));
-        }, Qt::QueuedConnection);
-    }
+    auto finishStop = [this] {
+        const QString saved = m_recorder->stop();
+        if (!saved.isEmpty() && QFileInfo::exists(saved)) {
+            const QString name = QFileInfo(saved).fileName();
+            QMetaObject::invokeMethod(this, [this, saved, name] {
+                emit videoSaved(saved);
+                emit toastMessage(QStringLiteral("Видео сохранено: %1").arg(name));
+            }, Qt::QueuedConnection);
+        }
+    };
+    if (sync || !m_running.load())
+        finishStop();
+    else
+        postCommand(std::move(finishStop));
 }
 
 void CameraEngine::openLastPhoto()
@@ -835,6 +879,7 @@ void CameraEngine::openCameraOnWorker(int cameraId)
 
     m_api->set_preview_callback_mode(m_ctrl, PREVIEW_CALLBACK_ENABLED);
     m_api->start_preview(m_ctrl);
+    m_cameraOpen.store(true, std::memory_order_release);
     m_previewActive.store(true);
     m_ready.store(true);
     QMetaObject::invokeMethod(this, [this] { emit readyChanged(); }, Qt::QueuedConnection);
@@ -842,8 +887,11 @@ void CameraEngine::openCameraOnWorker(int cameraId)
 
 void CameraEngine::closeCameraOnWorker()
 {
+    m_cameraOpen.store(false, std::memory_order_release);
     m_snapshotPending.store(false);
     m_previewActive.store(false);
+    if (m_busy.exchange(false))
+        QMetaObject::invokeMethod(this, [this] { emit busyChanged(); }, Qt::QueuedConnection);
     if (m_ctrl && m_api) {
         if (m_flashSupported.load() && m_flashMode.load() == FLASH_MODE_TORCH && m_api->set_flash_mode)
             m_api->set_flash_mode(m_ctrl, FLASH_MODE_OFF);

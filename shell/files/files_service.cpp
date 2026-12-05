@@ -276,9 +276,32 @@ QString FilesService::wallpaper() const
     const QFileInfo info(file);
     if (name == "-" || !info.isFile() || !info.isReadable())
         return {};
-    if (name.isEmpty())   // не выбирали в «Настройках» — та, что стоит
-        return file;
-    return wallDir() + "/" + name;
+    if (!name.isEmpty()) {
+        const QString full = wallDir() + "/" + name;
+        if (QFileInfo::exists(full))
+            return full;
+    }
+    // Если wallpaper.conf пуст или повреждён — сопоставляем wallpaper.jpg с коллекцией wallpapers/ по размеру и байтам
+    // и самовосстанавливаем wallpaper.conf, чтобы в Настройках подсвечивалась активная карточка обоев!
+    QFile curFile(file);
+    if (curFile.open(QIODevice::ReadOnly)) {
+        const qint64 sz = info.size();
+        const QByteArray head = curFile.read(4096);
+        const QDir d(wallDir());
+        for (const QString &cand : d.entryList(QDir::Files | QDir::Readable, QDir::Name)) {
+            const QString candPath = d.filePath(cand);
+            if (QFileInfo(candPath).size() != sz)
+                continue;
+            QFile cf(candPath);
+            if (cf.open(QIODevice::ReadOnly) && cf.read(4096) == head) {
+                QSettings s(wallConf(), QSettings::IniFormat);
+                s.setValue("current", cand);
+                s.sync();
+                return candPath;
+            }
+        }
+    }
+    return file;
 }
 
 QUrl FilesService::desktopWallpaper() const

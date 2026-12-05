@@ -15,6 +15,7 @@ class CryptoSession
 {
 public:
     CryptoSession();
+    ~CryptoSession();
 
     bool loadOrCreateIdentity(const QString &configPath);
     QByteArray staticPublicKey() const { return m_staticPub; }
@@ -29,6 +30,7 @@ public:
 
     bool hasSession() const { return m_ready; }
     void resetSession();
+    void clearEphemeral();
 
     // Формат шифропакета: [0xAE][u64 seq LE][ciphertext][u8[16] tag]
     QByteArray encryptPacket(const QByteArray &plain);

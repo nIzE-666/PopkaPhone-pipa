@@ -250,6 +250,10 @@ void Android::next()
         m_sh->setProcessChannelMode(QProcess::MergedChannels);
         connect(m_sh, &QProcess::readyRead, this, &Android::read);
         connect(m_sh, &QProcess::finished, this, [this] { drop("закрылась"); });
+        connect(m_sh, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+            if (err == QProcess::FailedToStart)
+                drop("не запустилась");
+        });
         m_sh->start("/usr/bin/waydroid", {"shell"});
         qCInfo(lcAndroid, "оболочка Android: открываю (waydroid shell)");
     }
@@ -287,8 +291,12 @@ void Android::drop(const char *why)
     QProcess *sh = m_sh;
     m_sh = nullptr;
     sh->disconnect(this);
-    sh->kill();
-    sh->deleteLater();
+    if (sh->state() == QProcess::NotRunning) {
+        sh->deleteLater();
+    } else {
+        connect(sh, &QProcess::finished, sh, &QObject::deleteLater);
+        sh->kill();
+    }
     m_timeout.stop();
     m_buf.clear();
     if (m_busy) {

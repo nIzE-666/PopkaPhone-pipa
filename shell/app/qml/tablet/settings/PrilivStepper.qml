@@ -52,7 +52,6 @@ Item {
             id: minusArea
             anchors.fill: parent
             enabled: !st.disabled && st.value > st.from
-            preventStealing: true
             onClicked: st.nudge(-1)
         }
     }
@@ -65,7 +64,7 @@ Item {
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
-        text: st.unit ? (st.value + " " + st.unit) : String(st.value)
+        text: st.unit === "%" ? (st.value + "%") : (st.unit ? (st.value + " " + st.unit) : String(st.value))
         font.family: ThemePriliv.fontBody
         font.pixelSize: 14
         font.weight: Font.Bold
@@ -91,7 +90,6 @@ Item {
             id: plusArea
             anchors.fill: parent
             enabled: !st.disabled && st.value < st.to
-            preventStealing: true
             onClicked: st.nudge(1)
         }
     }

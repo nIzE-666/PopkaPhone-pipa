@@ -19,7 +19,7 @@ class TabletOptimizationsTest(unittest.TestCase):
         self.assertIn("kgsl-3d0/force_no_nap 0", script)
         self.assertIn("max_freq\" 14236", script)
         self.assertIn("max_freq\" 10437", script)
-        self.assertIn("input_boost_freq \"0:1324800 4:1478400\"", script)
+        self.assertIn("input_boost_freq \"0:1324800 4:1478400 7:0\"", script)
         self.assertIn("fq_codel", script)
         self.assertIn("/dev/zram0", script)
         self.assertIn("zstd", script)

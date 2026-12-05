@@ -398,7 +398,7 @@ void KeyboardContext::setVisible(bool visible)
 {
     if (!visible) {
         m_manual = false;
-        if (m_voiceState == QLatin1String("listening"))
+        if (m_voiceState == QLatin1String("listening") || m_voiceState == QLatin1String("processing"))
             cancelVoice();
         clearVoiceUndo();
         setInsetHeight(0.0);
@@ -570,14 +570,12 @@ void KeyboardContext::pasteClipboard()
 
 void KeyboardContext::onVoiceSocketReady()
 {
-    if (m_voiceFd < 0)
-        return;
     char buf[4096];
-    for (;;) {
+    while (m_voiceFd >= 0) {
         const ssize_t n = ::recv(m_voiceFd, buf, sizeof(buf), 0);
         if (n > 0) {
             m_voiceReadBuf.append(buf, qsizetype(n));
-            for (;;) {
+            while (m_voiceFd >= 0) {
                 const qsizetype nl = m_voiceReadBuf.indexOf('\n');
                 if (nl < 0)
                     break;
@@ -592,6 +590,8 @@ void KeyboardContext::onVoiceSocketReady()
                 setVoiceState(QStringLiteral("error"), QStringLiteral("Связь с диктовкой прервана"));
             return;
         } else {
+            if (errno == EINTR)
+                continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK)
                 return;
             closeVoiceSocket();
@@ -615,6 +615,8 @@ void KeyboardContext::handleVoiceMessage(const QByteArray &line)
         setVoiceState(obj.value(QLatin1String("state")).toString(QStringLiteral("idle")),
                       obj.value(QLatin1String("status")).toString());
     } else if (type == QLatin1String("result")) {
+        if (!m_visible)
+            return;
         const QString raw = obj.value(QLatin1String("text")).toString().trimmed();
         if (raw.isEmpty())
             return;

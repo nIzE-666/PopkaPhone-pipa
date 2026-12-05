@@ -33,6 +33,7 @@ public:
 
     void setTargetMonitorRect(RECT rect);
     void setEdgeCrossing(Edge edge, bool enabled);
+    void onDisconnected();
     void startHooks(Callbacks cb);
     void stopHooks();
 
@@ -61,13 +62,17 @@ private:
     void hookThreadLoop();
     void dispatchThreadLoop();
     void enqueueEvent(HookEvent ev);
+    void requestReleaseCapture();
     void releaseCapturedState();
+    void resetTrackedMods();
+    void updateTrackedMod(DWORD vk, bool down);
     static LRESULT CALLBACK mouseHookProc(int code, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK keyHookProc(int code, WPARAM wParam, LPARAM lParam);
     static uint32_t vkToQtKey(DWORD vk);
 
     std::mutex m_rectMutex;
     RECT m_targetRect{0, 0, 1920, 1080};
+    std::mutex m_touchMutex;
     bool m_touchDown = false;
 
     std::atomic<bool> m_running{false};
@@ -78,6 +83,14 @@ private:
     float m_tabletY = 0.5f;
     int m_tabletButtons = 0;
     POINT m_anchorPt{960, 540};
+    bool m_modLShift = false;
+    bool m_modRShift = false;
+    bool m_modLCtrl = false;
+    bool m_modRCtrl = false;
+    bool m_modLAlt = false;
+    bool m_modRAlt = false;
+    bool m_modLWin = false;
+    bool m_modRWin = false;
 
     Callbacks m_cb;
     std::thread m_hookThread;

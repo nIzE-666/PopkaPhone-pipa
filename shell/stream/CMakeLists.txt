@@ -23,5 +23,6 @@ add_library(naomi-stream-service STATIC
     stream_protocol.h)
 # закрытый заголовок клавиатуры Qt Wayland — модификаторы окну программы при ⌘-щелчке (stream_input.cpp);
 # звук — libpulse системы по имени файла (заголовков нет, audio_capture.h)
+pkg_check_modules(STREAM_OPENSSL REQUIRED IMPORTED_TARGET libcrypto)
 target_link_libraries(naomi-stream-service PUBLIC naomi-stream Qt6::Gui Qt6::GuiPrivate Qt6::Quick Qt6::DBus
-                      Qt6::WaylandCompositor Qt6::WaylandCompositorPrivate -l:libpulse.so.0)
+                      Qt6::WaylandCompositor Qt6::WaylandCompositorPrivate PkgConfig::STREAM_OPENSSL -l:libpulse.so.0 -l:libpulse-simple.so.0)

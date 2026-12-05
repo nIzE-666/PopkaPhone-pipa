@@ -230,7 +230,17 @@ void SystemGestureRecognizer::triggerSmartBack()
     emit smartBackGoHome();
 }
 
-SystemGestureRecognizer::Decision SystemGestureRecognizer::processFrame(const TouchFrame &frame)
+void SystemGestureRecognizer::recordVelocity(const TouchFrame &rawFrame)
+{
+    for (const auto &s : rawFrame.points) {
+        if (s.active && !s.rejected)
+            m_velocity.addMovement(s.trackingId, rawFrame.timestampNs, s.x, s.y);
+        else if (s.up && s.trackingId >= 0 && s.trackingId != m_primaryId)
+            m_velocity.clearPointer(s.trackingId);
+    }
+}
+
+SystemGestureRecognizer::Decision SystemGestureRecognizer::processFrame(const TouchFrame &frame, bool recordVelocity)
 {
     // Count valid (non-rejected) active touches and find primary slot.
     int validCount = 0;
@@ -249,8 +259,10 @@ SystemGestureRecognizer::Decision SystemGestureRecognizer::processFrame(const To
             if (s.trackingId == m_primaryId)
                 primary = &s;
         }
-        if (s.active && !s.rejected)
+        if (recordVelocity && s.active && !s.rejected)
             m_velocity.addMovement(s.trackingId, frame.timestampNs, s.x, s.y);
+        else if (recordVelocity && s.up && s.trackingId >= 0 && s.trackingId != m_primaryId)
+            m_velocity.clearPointer(s.trackingId);
     }
 
     // 3-finger downward swipe for screenshot (can trigger even from PassToClient).

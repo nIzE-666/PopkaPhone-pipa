@@ -88,6 +88,7 @@ void AndroidSound::stop()
     if (!m_on)
         return;
     m_on = false;
+    m_loading = false;
     m_retry.stop();
     m_check.stop();
     m_events.kill();
@@ -143,12 +144,15 @@ void AndroidSound::finish(int code)
     m_timeout.stop();
     m_busy = false;
     const Job job = m_jobs.takeFirst();
-    if (code != 0)
+    if (code != 0) {
+        if (m_loading && (job.line.contains("load-module") || job.line.contains("suspend-sink")))
+            m_loading = false;
         qCWarning(lcAndroidSound, "звук Android: %s — %s %s", job.line.constData(),
                   code < 0 ? "помощник не ответил" : qPrintable(QStringLiteral("код %1").arg(code)),
                   m_sh.readAllStandardError().trimmed().constData());
-    else if (job.done)
+    } else if (job.done) {
         job.done(m_out);
+    }
     next();
 }
 

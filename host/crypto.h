@@ -41,6 +41,7 @@ public:
                            const std::array<uint8_t, 32> &peerEph);
     bool finalizePairingInitiator(const std::array<uint8_t, 32> &peerStatic,
                                   const std::array<uint8_t, 32> &peerEph);
+    bool awaitingAuthReply() const;
     void resetSession();
     bool ready() const;
 
@@ -76,6 +77,7 @@ private:
     std::array<uint8_t, 32> m_ephPub{};
     std::array<uint8_t, 32> m_pairEphPriv{};
     std::array<uint8_t, 32> m_pairEphPub{};
+    bool m_awaitingAuthReply = false;
 
     bool m_ready = false;
     std::array<uint8_t, 32> m_txKey{};

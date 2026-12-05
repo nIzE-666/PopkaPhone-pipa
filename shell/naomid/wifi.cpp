@@ -152,7 +152,7 @@ void Wifi::loadDevice()
             return;
         m_devState = plain(r.arguments().value(0)).toUInt();
         updateState();
-        if (m_devState == DevActivated && !m_holders.isEmpty() && !awake())
+        if (m_devState == DevActivated && (m_plugged || !m_holders.isEmpty()))
             applyPowerSave();
     });
     callAsync(NM, m_dev, PROPS, "Get", {WIFI_IFACE, "ActiveAccessPoint"}, [this, dev = m_dev](const QDBusMessage &r) {
@@ -312,7 +312,7 @@ void Wifi::onDeviceState(uint newState, uint, uint reason)
 {
     m_devState = newState;
     updateState();
-    if (newState == DevActivated && !m_holders.isEmpty())
+    if (newState == DevActivated && (m_plugged || !m_holders.isEmpty()))
         applyPowerSave();   // драйвер при каждом подключении возвращает сбережение — выключить снова
     if (m_pendingSsid.isEmpty())
         return;

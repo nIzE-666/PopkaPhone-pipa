@@ -15,6 +15,8 @@ class SystemTools : public QObject
     Q_PROPERTY(bool androidAvailable READ androidAvailable CONSTANT)
     Q_PROPERTY(QStringList vpnProfiles READ vpnProfiles NOTIFY changed)
     Q_PROPERTY(QString vpnStatus READ vpnStatus NOTIFY changed)
+    Q_PROPERTY(QString vpnActiveProfile READ vpnActiveProfile NOTIFY changed)
+    Q_PROPERTY(QString vpnSummary READ vpnSummary NOTIFY changed)
     Q_PROPERTY(QString vpnError READ vpnError NOTIFY changed)
     Q_PROPERTY(QString androidError READ androidError NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
@@ -32,11 +34,14 @@ class SystemTools : public QObject
 
 public:
     explicit SystemTools(bool tablet);
+    ~SystemTools() override;
 
     bool vpnAvailable() const { return m_vpnAvailable; }
     bool androidAvailable() const { return m_androidAvailable; }
     const QStringList &vpnProfiles() const { return m_profiles; }
     const QString &vpnStatus() const { return m_status; }
+    const QString &vpnActiveProfile() const { return m_activeProfile; }
+    QString vpnSummary() const;
     const QString &vpnError() const { return m_vpnError; }
     const QString &androidError() const { return m_androidError; }
     bool busy() const { return m_operation != Operation::Idle; }
@@ -85,7 +90,8 @@ private:
     void complete(bool ok);
     void recordClipboard(const QString &text);
     void loadClipboardHistory();
-    void saveClipboardHistory() const;
+    void scheduleSaveClipboard();
+    static void writeClipboardHistory(const QString &path, const QStringList &items);
     bool readPcAgentConfig(QString &baseUrl, QString &token) const;
     void runSystemCommand(const QString &program, const QStringList &arguments, const QString &okMsg, const QString &errMsg);
 
@@ -94,9 +100,10 @@ private:
     QProcess m_process;
     QTimer m_timeout;
     QTimer m_hwTimer;
+    QTimer m_clipboardSaveTimer;
     QNetworkAccessManager m_net;
     QStringList m_profiles;
-    QString m_status, m_vpnError, m_androidError;
+    QString m_status, m_activeProfile, m_vpnError, m_androidError;
     QVariantList m_linuxApps;
     QStringList m_clipboardHistory;
     QString m_pcClipboardStatus;

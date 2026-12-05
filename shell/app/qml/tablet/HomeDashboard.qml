@@ -113,10 +113,16 @@ Item {
         Item {
             width: parent.width
             height: 112
+            scale: sysCardTap.pressed ? 0.985 : 1.0
+            Behavior on scale {
+                enabled: !ThemePriliv.reducedMotion
+                NumberAnimation { duration: 100 }
+            }
 
             PrilivSurface {
                 anchors.fill: parent
                 radius: ThemePriliv.radiusCard
+                fillColor: sysCardTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.glassCard
                 elevated: true
             }
 
@@ -230,6 +236,7 @@ Item {
             }
 
             TapHandler {
+                id: sysCardTap
                 onTapped: {
                     if (typeof naomiHaptics !== "undefined" && naomiHaptics)
                         naomiHaptics.tap(10)
@@ -242,10 +249,16 @@ Item {
         Item {
             width: parent.width
             height: 108
+            scale: (!home.hasMedia && netCardTap.pressed) ? 0.985 : 1.0
+            Behavior on scale {
+                enabled: !ThemePriliv.reducedMotion
+                NumberAnimation { duration: 100 }
+            }
 
             PrilivSurface {
                 anchors.fill: parent
                 radius: ThemePriliv.radiusCard
+                fillColor: (!home.hasMedia && netCardTap.pressed) ? ThemePriliv.surfacePressed : ThemePriliv.glassCard
                 elevated: true
             }
 
@@ -434,7 +447,12 @@ Item {
                 }
 
                 TapHandler {
-                    onTapped: home.openSettingsRequested()
+                    id: netCardTap
+                    onTapped: {
+                        if (typeof naomiHaptics !== "undefined" && naomiHaptics)
+                            naomiHaptics.tap(10)
+                        home.openSettingsRequested()
+                    }
                 }
             }
         }

@@ -66,6 +66,17 @@ Item {
                 font.variableAxes: ({ "FILL": 1, "wght": 400 })
                 color: tile.activeApp ? ThemePriliv.textPrimary : tile.tint
             }
+
+            // Точка запущенного приложения в каталоге (showLabel: true)
+            Rectangle {
+                visible: tile.showLabel && tile.openState > 0
+                anchors.top: parent.top; anchors.topMargin: 5
+                anchors.right: parent.right; anchors.rightMargin: 5
+                width: 8; height: 8; radius: 4
+                color: tile.openState >= 1 ? ThemePriliv.accent : ThemePriliv.focus
+                border.width: 1.5
+                border.color: ThemePriliv.bgNight
+            }
         }
 
         // Тонкая дуга/капсула под запущенным приложением (в доке)

@@ -92,6 +92,7 @@ private:
     int m_notifyFd = -1;
     QSocketNotifier *m_notifyWatcher = nullptr;
     VsyncTicker *m_ticker = nullptr;
+    BoostFromTouchFn m_boostFn = nullptr;
 
     EvdevTouchReader m_reader;
     PalmRejector m_palm;

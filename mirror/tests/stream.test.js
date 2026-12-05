@@ -5,7 +5,7 @@ const { connectionOptions, sshArguments } = require('../connection');
 const {
   message, input, readMessages,
   UDP_VIDEO_HEADER, UDP_FLAG_KEY, UDP_FLAG_HEVC,
-  parseUdpOffer, buildUdpHello, buildUdpNack, parseUdpVideoPacket, UdpReassembler,
+  parseUdpOffer, buildUdpHello, buildUdpAuthHello, buildUdpNack, parseUdpVideoPacket, UdpReassembler,
 } = require('../protocol');
 const {
   annexBCodec, checkHevc10Support, decoderConfig, HEVC_CODEC, HEVC10_CODEC, isHevc10, windowsCodec,
@@ -253,4 +253,103 @@ test('Wi-Fi UDP offer, fragment reassembly, selective NACK, and stale frame drop
   reasm.tick(280, () => {}, () => { keyReqs++; });
   assert.equal(keyReqs, 1);
   assert.equal(reasm.stats.droppedFrames, 1);
+});
+
+test('UdpReassembler holds P-frame N+1 while N awaits gap-NACK and requests IDR if N expires', () => {
+  const token = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
+  const makeFrag = (frameId, fragIdx, fragCnt, flags, capUs, encUs, payload) => {
+    const b = Buffer.alloc(UDP_VIDEO_HEADER + payload.length);
+    b[0] = 0x4e; b[1] = 0x55;
+    token.copy(b, 2, 0, 4);
+    b.writeUInt32LE(frameId, 6);
+    b.writeUInt16LE(fragIdx, 10);
+    b.writeUInt16LE(fragCnt, 12);
+    b[14] = flags;
+    b.writeBigUInt64LE(BigInt(capUs), 15);
+    b.writeBigUInt64LE(BigInt(encUs), 23);
+    payload.copy(b, UDP_VIDEO_HEADER);
+    return b;
+  };
+  const reasm = new UdpReassembler({ nackAfterMs: 12, nackRepeatMs: 15, maxNacks: 2, dropAfterMs: 70 });
+  const nacks = [];
+  let keyReqs = 0;
+  const sendNack = (fid, miss) => nacks.push([fid, miss]);
+  const reqKey = () => { keyReqs++; };
+
+  // Keyframe 1 delivered cleanly
+  const f1 = reasm.onPacket(parseUdpVideoPacket(makeFrag(1, 0, 1, UDP_FLAG_KEY, 1000, 1010, Buffer.from('K1')), token), 100, sendNack, reqKey);
+  assert.equal(f1.frameId, 1);
+
+  // P-frame 2 loses frag 1; P-frame 3 arrives 8ms later (before 12ms timer!)
+  assert.equal(reasm.onPacket(parseUdpVideoPacket(makeFrag(2, 0, 2, 0, 2000, 2010, Buffer.from('P2A')), token), 108, sendNack, reqKey), null);
+  const f3Early = reasm.onPacket(parseUdpVideoPacket(makeFrag(3, 0, 1, 0, 3000, 3010, Buffer.from('P3')), token), 116, sendNack, reqKey);
+  // Frame 3 MUST wait for frame 2 and trigger immediate gap-NACK for [2, [1]]
+  assert.equal(f3Early, null);
+  assert.deepEqual(nacks, [[2, [1]]]);
+
+  // NACK succeeds: frag 1 of frame 2 arrives -> delivers 2, and drainReady delivers 3 in order
+  const f2 = reasm.onPacket(parseUdpVideoPacket(makeFrag(2, 1, 2, 0, 2000, 2010, Buffer.from('P2B')), token), 121, sendNack, reqKey);
+  assert.equal(f2.frameId, 2);
+  assert.equal(f2.body.subarray(17).toString(), 'P2AP2B');
+  const drained = reasm.drainReady(121, reqKey);
+  assert.equal(drained.length, 1);
+  assert.equal(drained[0].frameId, 3);
+  assert.equal(keyReqs, 0);
+
+  // Now frame 4 loses frag 1 permanently, frame 5 arrives -> after dropAfterMs, IDR requested and P-frame 5 discarded
+  assert.equal(reasm.onPacket(parseUdpVideoPacket(makeFrag(4, 0, 2, 0, 4000, 4010, Buffer.from('P4A')), token), 200, sendNack, reqKey), null);
+  assert.equal(reasm.onPacket(parseUdpVideoPacket(makeFrag(5, 0, 1, 0, 5000, 5010, Buffer.from('P5')), token), 208, sendNack, reqKey), null);
+  reasm.tick(280, sendNack, reqKey);
+  assert.equal(keyReqs, 1);
+  assert.equal(reasm.waitingKey, true);
+  // Keyframe 6 clears waitingKey and delivers cleanly
+  const f6 = reasm.onPacket(parseUdpVideoPacket(makeFrag(6, 0, 1, UDP_FLAG_KEY, 6000, 6010, Buffer.from('K6')), token), 300, sendNack, reqKey);
+  assert.equal(f6.frameId, 6);
+  assert.equal(reasm.waitingKey, false);
+});
+
+test('Wi-Fi UDP AES-128-GCM encrypted packets (NE) and HMAC auth hello (NA) authenticate and decrypt', () => {
+  const crypto = require('node:crypto');
+  const token = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
+  const ah = buildUdpAuthHello(token);
+  assert.equal(ah.length, 30);
+  assert.equal(ah.subarray(0, 2).toString(), 'NA');
+  assert.deepEqual(ah.subarray(2, 6), token.subarray(0, 4));
+  // Ensure raw secret token bytes [4..15] are not leaked in NA packet
+  assert.equal(ah.includes(token.subarray(4)), false);
+  const expectedMac = crypto.createHmac('sha256', token).update(Buffer.concat([Buffer.from('NA'), ah.subarray(6, 14)])).digest().subarray(0, 16);
+  assert.deepEqual(ah.subarray(14, 30), expectedMac);
+
+  const plain = Buffer.from('HEVC_ANNEX_B_PAYLOAD_123456');
+  const hdr = Buffer.alloc(UDP_VIDEO_HEADER);
+  hdr[0] = 0x4e; hdr[1] = 0x45; // 'N','E'
+  token.copy(hdr, 2, 0, 4);
+  hdr.writeUInt32LE(77, 6);
+  hdr.writeUInt16LE(2, 10);
+  hdr.writeUInt16LE(5, 12);
+  hdr[14] = UDP_FLAG_KEY | UDP_FLAG_HEVC;
+  hdr.writeBigUInt64LE(99999n, 15);
+  hdr.writeBigUInt64LE(100050n, 23);
+  const nonce = Buffer.alloc(12);
+  token.copy(nonce, 0, 4, 8);
+  nonce.writeUInt32LE(77, 4);
+  nonce.writeUInt16LE(2, 8);
+  nonce[10] = 0x00; nonce[11] = 0x01;
+  const enc = crypto.createCipheriv('aes-128-gcm', token, nonce);
+  enc.setAAD(hdr);
+  const ct = Buffer.concat([enc.update(plain), enc.final()]);
+  const tag = enc.getAuthTag();
+  const wire = Buffer.concat([hdr, ct, tag]);
+
+  const parsed = parseUdpVideoPacket(wire, token);
+  assert.ok(parsed);
+  assert.equal(parsed.frameId, 77);
+  assert.equal(parsed.fragIdx, 2);
+  assert.equal(parsed.fragCnt, 5);
+  assert.deepEqual(parsed.payload, plain);
+  // Tampering AAD or ciphertext must reject
+  const badAad = Buffer.from(wire); badAad[14] ^= 1;
+  assert.equal(parseUdpVideoPacket(badAad, token), null);
+  const badCt = Buffer.from(wire); badCt[UDP_VIDEO_HEADER] ^= 0xff;
+  assert.equal(parseUdpVideoPacket(badCt, token), null);
 });

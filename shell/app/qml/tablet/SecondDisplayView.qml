@@ -103,6 +103,7 @@ Item {
             id: cursorOverlay
             anchors.fill: parent
             z: 5
+            cursorScale: view.fitScale
             visible: !naomiDisplayRx || !naomiDisplayRx.movieActive
         }
 
@@ -118,6 +119,8 @@ Item {
             property real lastScrollY: 0
             property real lastScrollX: 0
             property bool twoFingerScroll: false
+            property bool threeFingerActive: false
+            property bool pendingTap: false
             property real downX: 0
             property real downY: 0
             property bool longPressed: false
@@ -128,11 +131,15 @@ Item {
                 id: rmbTimer
                 interval: 480
                 onTriggered: {
-                    if (!touchArea.twoFingerScroll && touchArea.lmbDown && naomiDisplayRx) {
+                    if (!touchArea.twoFingerScroll && !touchArea.threeFingerActive
+                        && (touchArea.pendingTap || touchArea.lmbDown) && naomiDisplayRx) {
                         touchArea.longPressed = true
-                        touchArea.lmbDown = false
-                        // Отменяем ЛКМ-down перед отправкой ПКМ, чтобы не кликнуло левой кнопкой
-                        naomiDisplayRx.sendTouch(3, 0, touchArea.downX, touchArea.downY, 0, 0)
+                        touchArea.pendingTap = false
+                        // Если ЛКМ ещё не нажималась (pendingTap), не шлём cancel/LEFTUP -> ноль ложного левого клика!
+                        if (touchArea.lmbDown) {
+                            touchArea.lmbDown = false
+                            naomiDisplayRx.sendTouch(3, 0, touchArea.downX, touchArea.downY, 0, 0)
+                        }
                         if (typeof naomiHaptics !== "undefined" && naomiHaptics)
                             naomiHaptics.tap(16)
                         naomiDisplayRx.sendTouch(5, 0, touchArea.downX, touchArea.downY, 0, 0)
@@ -149,36 +156,44 @@ Item {
                 const ids = activeIds()
                 if (ids.length >= 3) {
                     rmbTimer.stop()
+                    pendingTap = false
                     if (lmbDown) {
                         lmbDown = false
                         naomiDisplayRx.sendTouch(3, 0, downX, downY, 0, 0)
                     }
                     twoFingerScroll = false
+                    threeFingerActive = true
                     view.showBar()
                     return
                 }
                 if (ids.length === 2) {
                     rmbTimer.stop()
+                    pendingTap = false
                     if (lmbDown) {
                         lmbDown = false
                         naomiDisplayRx.sendTouch(3, 0, downX, downY, 0, 0)
                     }
-                    twoFingerScroll = true
-                    const a = activePts[ids[0]], b = activePts[ids[1]]
-                    lastScrollX = (a.x + b.x) * 0.5
-                    lastScrollY = (a.y + b.y) * 0.5
+                    if (!threeFingerActive) {
+                        twoFingerScroll = true
+                        const a = activePts[ids[0]], b = activePts[ids[1]]
+                        lastScrollX = (a.x + b.x) * 0.5
+                        lastScrollY = (a.y + b.y) * 0.5
+                    }
                     return
                 }
-                if (ids.length === 1 && !twoFingerScroll) {
+                if (ids.length === 1 && !twoFingerScroll && !threeFingerActive) {
                     const p0 = activePts[ids[0]]
                     primaryId = Number(ids[0])
                     longPressed = false
                     const nx = Math.max(0, Math.min(1, p0.x / Math.max(1, width)))
                     const ny = Math.max(0, Math.min(1, p0.y / Math.max(1, height)))
                     downX = nx; downY = ny
-                    lmbDown = true
+                    // Откладываем LEFTDOWN до сдвига >10 dp (drag) или отпускания (tap),
+                    // чтобы 2-пальцевый скролл, 3-пальцевое меню и ПКМ не вызывали ложный левый клик!
+                    pendingTap = true
+                    lmbDown = false
                     rmbTimer.restart()
-                    naomiDisplayRx.sendTouch(0, 0, nx, ny, 0, 0)
+                    naomiDisplayRx.sendTouch(1, 0, nx, ny, 0, 0)
                 }
             }
 
@@ -189,8 +204,12 @@ Item {
                     activePts[String(p.pointId)] = { x: p.x, y: p.y }
                 }
                 const ids = activeIds()
-                if (ids.length >= 2) {
+                if (threeFingerActive || ids.length >= 3) {
+                    return
+                }
+                if (ids.length === 2) {
                     rmbTimer.stop()
+                    pendingTap = false
                     if (lmbDown) {
                         lmbDown = false
                         naomiDisplayRx.sendTouch(3, 0, downX, downY, 0, 0)
@@ -211,13 +230,20 @@ Item {
                     naomiDisplayRx.sendTouch(4, 0, nx, ny, dx, dy)
                     return
                 }
-                if (!twoFingerScroll && lmbDown && ids.length === 1) {
+                if (!twoFingerScroll && (pendingTap || lmbDown) && ids.length === 1) {
                     const p0 = activePts[ids[0]]
                     const nx = Math.max(0, Math.min(1, p0.x / Math.max(1, width)))
                     const ny = Math.max(0, Math.min(1, p0.y / Math.max(1, height)))
-                    if (Math.hypot((nx - downX) * width, (ny - downY) * height) > 14)
+                    const dist = Math.hypot((nx - downX) * width, (ny - downY) * height)
+                    if (pendingTap && dist > 10) {
                         rmbTimer.stop()
-                    naomiDisplayRx.sendTouch(1, 0, nx, ny, 0, 0)
+                        pendingTap = false
+                        lmbDown = true
+                        naomiDisplayRx.sendTouch(0, 0, downX, downY, 0, 0)
+                        naomiDisplayRx.sendTouch(1, 0, nx, ny, 0, 0)
+                    } else if (lmbDown) {
+                        naomiDisplayRx.sendTouch(1, 0, nx, ny, 0, 0)
+                    }
                 }
             }
 
@@ -233,26 +259,37 @@ Item {
                 if (!naomiDisplayRx) {
                     if (remaining === 0) {
                         twoFingerScroll = false
+                        threeFingerActive = false
+                        pendingTap = false
                         lmbDown = false
                         longPressed = false
                         primaryId = -1
                     }
                     return
                 }
-                if (twoFingerScroll) {
+                if (twoFingerScroll || threeFingerActive) {
                     if (remaining === 0) {
                         twoFingerScroll = false
+                        threeFingerActive = false
+                        pendingTap = false
                         primaryId = -1
                     }
                     return
                 }
-                if (lmbDown && !longPressed && remaining === 0 && lastPos) {
+                if (pendingTap && !longPressed && remaining === 0 && lastPos) {
+                    pendingTap = false
+                    const nx = Math.max(0, Math.min(1, lastPos.x / Math.max(1, width)))
+                    const ny = Math.max(0, Math.min(1, lastPos.y / Math.max(1, height)))
+                    naomiDisplayRx.sendTouch(0, 0, nx, ny, 0, 0)
+                    naomiDisplayRx.sendTouch(2, 0, nx, ny, 0, 0)
+                } else if (lmbDown && !longPressed && remaining === 0 && lastPos) {
                     lmbDown = false
                     const nx = Math.max(0, Math.min(1, lastPos.x / Math.max(1, width)))
                     const ny = Math.max(0, Math.min(1, lastPos.y / Math.max(1, height)))
                     naomiDisplayRx.sendTouch(2, 0, nx, ny, 0, 0)
                 }
                 if (remaining === 0) {
+                    pendingTap = false
                     lmbDown = false
                     longPressed = false
                     primaryId = -1
@@ -263,6 +300,8 @@ Item {
                 rmbTimer.stop()
                 activePts = ({})
                 twoFingerScroll = false
+                threeFingerActive = false
+                pendingTap = false
                 longPressed = false
                 primaryId = -1
                 if (lmbDown && naomiDisplayRx)
@@ -339,23 +378,27 @@ Item {
                         anchors.horizontalCenter: parent.horizontalCenter
                         spacing: 12
                         Rectangle {
-                            width: 140; height: 42; radius: 14; color: ThemePriliv.accent
+                            width: 144; height: 44; radius: 14
+                            scale: pairOkArea.pressed ? 0.96 : 1.0
+                            color: pairOkArea.pressed ? ThemePriliv.surfacePressed : ThemePriliv.accent
                             Text {
                                 anchors.centerIn: parent; text: "Подтвердить"
                                 font.family: ThemePriliv.fontBody; font.pixelSize: 14; font.weight: Font.Bold
                                 color: ThemePriliv.accentText
                             }
-                            MouseArea { anchors.fill: parent; onClicked: naomiDisplayRx.confirmPairing(true) }
+                            MouseArea { id: pairOkArea; anchors.fill: parent; onClicked: naomiDisplayRx.confirmPairing(true) }
                         }
                         Rectangle {
-                            width: 120; height: 42; radius: 14; color: ThemePriliv.statusDangerSoft
+                            width: 124; height: 44; radius: 14
+                            scale: pairNoArea.pressed ? 0.96 : 1.0
+                            color: pairNoArea.pressed ? ThemePriliv.surfacePressed : ThemePriliv.statusDangerSoft
                             border.width: 1; border.color: ThemePriliv.statusDanger
                             Text {
                                 anchors.centerIn: parent; text: "Отклонить"
                                 font.family: ThemePriliv.fontBody; font.pixelSize: 14; font.weight: Font.Bold
                                 color: ThemePriliv.statusDanger
                             }
-                            MouseArea { anchors.fill: parent; onClicked: naomiDisplayRx.confirmPairing(false) }
+                            MouseArea { id: pairNoArea; anchors.fill: parent; onClicked: naomiDisplayRx.confirmPairing(false) }
                         }
                     }
                 }
@@ -409,7 +452,7 @@ Item {
         anchors.top: parent.top; anchors.topMargin: 16
         anchors.horizontalCenter: parent.horizontalCenter
         width: barRow.implicitWidth + 28
-        height: 58
+        height: 62
         radius: 20
         fillColor: ThemePriliv.glassPanel
         borderColor: ThemePriliv.rimColor
@@ -422,28 +465,33 @@ Item {
 
             // Выход обратно в PopkaPhone OS
             Rectangle {
-                height: 40; width: 146; radius: 14
-                color: ThemePriliv.accent
+                height: 44; width: 148; radius: 14
+                scale: tbExitArea.pressed ? 0.96 : 1.0
+                color: tbExitArea.pressed ? ThemePriliv.surfacePressed : ThemePriliv.accent
                 Row {
                     anchors.centerIn: parent; spacing: 6
                     Text { text: "tablet"; font.family: ThemePriliv.fontIcons; font.pixelSize: 18; color: ThemePriliv.accentText; anchors.verticalCenter: parent.verticalCenter }
                     Text { text: "В PopkaPhone"; font.family: ThemePriliv.fontBody; font.pixelSize: 13; font.weight: Font.Bold; color: ThemePriliv.accentText; anchors.verticalCenter: parent.verticalCenter }
                 }
-                MouseArea { anchors.fill: parent; onClicked: { view.barVisible = false; view.exitRequested() } }
+                MouseArea { id: tbExitArea; anchors.fill: parent; onClicked: { view.barVisible = false; view.exitRequested() } }
             }
 
             // Экранная клавиатура
             Rectangle {
-                height: 40; width: 44; radius: 14; color: ThemePriliv.surfaceRaised
+                height: 44; width: 46; radius: 14
+                scale: tbKbdArea.pressed ? 0.95 : 1.0
+                color: tbKbdArea.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceRaised
                 border.width: 1; border.color: ThemePriliv.rimSoft
                 Text { anchors.centerIn: parent; text: "keyboard"; font.family: ThemePriliv.fontIcons; font.pixelSize: 20; color: ThemePriliv.textPrimary }
-                MouseArea { anchors.fill: parent; onClicked: view.keyboardRequested() }
+                MouseArea { id: tbKbdArea; anchors.fill: parent; onClicked: { barHideTimer.restart(); view.keyboardRequested() } }
             }
 
             // Звук с Windows
             Rectangle {
-                height: 40; width: 44; radius: 14
-                color: naomiDisplayRx && naomiDisplayRx.audioEnabled ? ThemePriliv.accentSoft : ThemePriliv.surfaceRaised
+                height: 44; width: 46; radius: 14
+                scale: tbAudioArea.pressed ? 0.95 : 1.0
+                color: tbAudioArea.pressed ? ThemePriliv.surfacePressed
+                     : (naomiDisplayRx && naomiDisplayRx.audioEnabled ? ThemePriliv.accentSoft : ThemePriliv.surfaceRaised)
                 border.width: 1; border.color: naomiDisplayRx && naomiDisplayRx.audioEnabled ? ThemePriliv.accent : ThemePriliv.rimSoft
                 Text {
                     anchors.centerIn: parent
@@ -451,24 +499,28 @@ Item {
                     font.family: ThemePriliv.fontIcons; font.pixelSize: 20
                     color: naomiDisplayRx && naomiDisplayRx.audioEnabled ? ThemePriliv.accent : ThemePriliv.textSecondary
                 }
-                MouseArea { anchors.fill: parent; onClicked: if (naomiDisplayRx) naomiDisplayRx.audioEnabled = !naomiDisplayRx.audioEnabled }
+                MouseArea { id: tbAudioArea; anchors.fill: parent; onClicked: { barHideTimer.restart(); if (naomiDisplayRx) naomiDisplayRx.audioEnabled = !naomiDisplayRx.audioEnabled } }
             }
 
             // Запросить ключевой кадр (IDR)
             Rectangle {
-                height: 40; width: 44; radius: 14; color: ThemePriliv.surfaceRaised
+                height: 44; width: 46; radius: 14
+                scale: tbIdrArea.pressed ? 0.95 : 1.0
+                color: tbIdrArea.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceRaised
                 border.width: 1; border.color: ThemePriliv.rimSoft
                 Text { anchors.centerIn: parent; text: "refresh"; font.family: ThemePriliv.fontIcons; font.pixelSize: 20; color: ThemePriliv.focus }
-                MouseArea { anchors.fill: parent; onClicked: if (naomiDisplayRx) naomiDisplayRx.requestKeyFrame() }
+                MouseArea { id: tbIdrArea; anchors.fill: parent; onClicked: { barHideTimer.restart(); if (naomiDisplayRx) naomiDisplayRx.requestKeyFrame() } }
             }
 
             // HUD статистики
             Rectangle {
-                height: 40; width: 44; radius: 14
-                color: view.hudVisible ? ThemePriliv.accentSoft : ThemePriliv.surfaceRaised
+                height: 44; width: 46; radius: 14
+                scale: tbHudArea.pressed ? 0.95 : 1.0
+                color: tbHudArea.pressed ? ThemePriliv.surfacePressed
+                     : (view.hudVisible ? ThemePriliv.accentSoft : ThemePriliv.surfaceRaised)
                 border.width: 1; border.color: view.hudVisible ? ThemePriliv.accent : ThemePriliv.rimSoft
                 Text { anchors.centerIn: parent; text: "monitoring"; font.family: ThemePriliv.fontIcons; font.pixelSize: 20; color: view.hudVisible ? ThemePriliv.accent : ThemePriliv.textSecondary }
-                MouseArea { anchors.fill: parent; onClicked: view.hudVisible = !view.hudVisible }
+                MouseArea { id: tbHudArea; anchors.fill: parent; onClicked: { barHideTimer.restart(); view.hudVisible = !view.hudVisible } }
             }
         }
     }

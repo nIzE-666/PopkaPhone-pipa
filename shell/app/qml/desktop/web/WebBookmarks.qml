@@ -16,8 +16,9 @@ FocusScope {
     width: DeskStyle.webMenuW
     readonly property var items: st.bookmarks
     readonly property int shown: Math.min(items.length, DeskStyle.webBookmarksRows)
+    readonly property real rowStep: DeskStyle.btnH + 6
     readonly property real rowsBottom: items.length === 0 ? 40 + 36 - 6
-                                     : 40 + shown * 40 - 6 + (items.length > shown ? 20 + 6 : 0)
+                                     : 40 + shown * rowStep - 6 + (items.length > shown ? 20 + 6 : 0)
     height: rowsBottom + 12
     visible: opacity > 0
     opacity: open ? 1 : 0
@@ -114,19 +115,19 @@ FocusScope {
             readonly property real trashX: penX - 24          // корзина — левее ручки, через N_ITEM_GAP
             readonly property bool overPen: hovered && area.mouseX >= penX - 1
             readonly property bool overTrash: hovered && !overPen && area.mouseX >= trashX - 4
-            x: 12; y: 40 + index * 40
+            x: 12; y: 40 + index * list.rowStep
             width: 208; height: DeskStyle.btnH
 
             Rectangle {
                 anchors.fill: parent
-                color: row.edit ? DeskStyle.surface : row.hovered ? DeskStyle.amberA(DeskStyle.itemHover) : "transparent"
+                color: row.edit ? DeskStyle.surface : (row.hovered || area.pressed) ? DeskStyle.amberA(DeskStyle.itemHover) : "transparent"
                 border.width: 1
                 border.color: DeskStyle.amberA(row.edit ? 0.55 : DeskStyle.line)
             }
             Rectangle { width: 3; height: row.height; color: DeskStyle.amberA(row.edit ? 1 : 0.5) }
             Image {
                 id: icon
-                x: 21 - 8; y: 17 - 8
+                x: 21 - 8; y: (row.height - 16) / 2
                 width: 16; height: 16
                 source: row.b.icon
                 sourceSize: Qt.size(32, 32)
@@ -136,7 +137,7 @@ FocusScope {
             }
             Rectangle {
                 visible: !icon.visible
-                x: 21 - 3; y: 17 - 3
+                x: 21 - 3; y: (row.height - 6) / 2
                 width: 6; height: 6; radius: 3
                 color: DeskStyle.dim
             }
@@ -213,7 +214,7 @@ FocusScope {
     }
     Caps11 {
         visible: list.items.length > list.shown
-        x: 12; y: 40 + list.shown * 40
+        x: 12; y: 40 + list.shown * list.rowStep
         height: 20
         verticalAlignment: Text.AlignVCenter
         text: "…И ЕЩЁ " + (list.items.length - list.shown)

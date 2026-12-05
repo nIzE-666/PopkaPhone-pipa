@@ -3,8 +3,11 @@
 #include "naomi_display.h"
 
 #include <algorithm>
+#include <memory>
 #include <QClipboard>
 #include <QCollator>
+#include <QCryptographicHash>
+#include <QDateTime>
 #include <QDBusConnection>
 #include <QDBusError>
 #include <QDBusPendingCallWatcher>
@@ -17,9 +20,11 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLoggingCategory>
+#include <QMessageAuthenticationCode>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPointer>
+#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -43,6 +48,29 @@ QString clipboardStorePath()
 {
     return QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
         + QStringLiteral("/naomi/desktop/clipboard.json");
+}
+
+void signPcAgentRequest(QNetworkRequest &req, const QString &method, const QString &path,
+                        const QByteArray &body, const QString &token)
+{
+    const QString ts = QString::number(QDateTime::currentSecsSinceEpoch());
+    const QString nonce = QString::number(QRandomGenerator::global()->generate64(), 16)
+        + QString::number(QRandomGenerator::global()->generate64(), 16);
+    QByteArray msg = (method.toUpper() + u'\n' + path + u'\n' + ts + u'\n' + nonce + u'\n').toUtf8();
+    msg.append(body);
+    const QByteArray sig = QMessageAuthenticationCode::hash(msg, token.toUtf8(), QCryptographicHash::Sha256).toHex();
+    req.setRawHeader("X-Pipa-Timestamp", ts.toUtf8());
+    req.setRawHeader("X-Pipa-Nonce", nonce.toUtf8());
+    req.setRawHeader("X-Pipa-Signature", sig);
+}
+
+bool isVpnStatusActive(const QString &status)
+{
+    const QString s = status.trimmed().toLower();
+    if (s.isEmpty())
+        return false;
+    return !s.contains(QLatin1String("off")) && !s.contains(QLatin1String("inactive"))
+        && !s.contains(QLatin1String("not running")) && !s.contains(QStringLiteral("выкл"));
 }
 
 bool isBuiltinNonKeyboard(const QString &name)
@@ -170,6 +198,15 @@ SystemTools::SystemTools(bool tablet)
     m_process.setStandardErrorFile(QProcess::nullDevice());
     m_timeout.setSingleShot(true);
     connect(&m_timeout, &QTimer::timeout, &m_process, &QProcess::kill);
+    m_clipboardSaveTimer.setSingleShot(true);
+    m_clipboardSaveTimer.setInterval(500);
+    connect(&m_clipboardSaveTimer, &QTimer::timeout, this, [this] {
+        const QString path = clipboardStorePath();
+        const QStringList snapshot = m_clipboardHistory;
+        QThreadPool::globalInstance()->start([path, snapshot] {
+            writeClipboardHistory(path, snapshot);
+        });
+    });
     connect(&m_process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
         complete(status == QProcess::NormalExit && code == 0);
     });
@@ -197,6 +234,27 @@ SystemTools::SystemTools(bool tablet)
     }
 }
 
+SystemTools::~SystemTools()
+{
+    if (m_clipboardSaveTimer.isActive()) {
+        m_clipboardSaveTimer.stop();
+        writeClipboardHistory(clipboardStorePath(), m_clipboardHistory);
+    }
+}
+
+QString SystemTools::vpnSummary() const
+{
+    if (!m_vpnError.isEmpty())
+        return m_vpnError;
+    if (!m_activeProfile.isEmpty())
+        return QStringLiteral("Профиль: %1 · активен").arg(m_activeProfile);
+    if (isVpnStatusActive(m_status))
+        return QStringLiteral("VPN активен");
+    if (m_status.isEmpty())
+        return QStringLiteral("Управление защищёнными туннелями и pipa-mode");
+    return QStringLiteral("VPN выключен");
+}
+
 void SystemTools::setActive(bool on)
 {
     if (!m_androidAvailable)
@@ -221,7 +279,7 @@ void SystemTools::recordClipboard(const QString &text)
     m_clipboardHistory.prepend(cleaned);
     while (m_clipboardHistory.size() > kMaxClipboardItems)
         m_clipboardHistory.removeLast();
-    saveClipboardHistory();
+    scheduleSaveClipboard();
     emit clipboardChanged();
 }
 
@@ -244,12 +302,16 @@ void SystemTools::loadClipboardHistory()
     m_clipboardHistory = items;
 }
 
-void SystemTools::saveClipboardHistory() const
+void SystemTools::scheduleSaveClipboard()
 {
-    const QString path = clipboardStorePath();
+    m_clipboardSaveTimer.start();
+}
+
+void SystemTools::writeClipboardHistory(const QString &path, const QStringList &items)
+{
     QDir().mkpath(QFileInfo(path).absolutePath());
     QJsonArray arr;
-    for (const QString &s : m_clipboardHistory)
+    for (const QString &s : items)
         arr.append(s);
     QSaveFile f(path);
     if (f.open(QIODevice::WriteOnly)) {
@@ -275,7 +337,7 @@ void SystemTools::removeClipboardAt(int index)
     if (index < 0 || index >= m_clipboardHistory.size())
         return;
     m_clipboardHistory.removeAt(index);
-    saveClipboardHistory();
+    scheduleSaveClipboard();
     emit clipboardChanged();
 }
 
@@ -284,7 +346,7 @@ void SystemTools::clearClipboardHistory()
     if (m_clipboardHistory.isEmpty())
         return;
     m_clipboardHistory.clear();
-    saveClipboardHistory();
+    scheduleSaveClipboard();
     emit clipboardChanged();
 }
 
@@ -292,7 +354,7 @@ bool SystemTools::readPcAgentConfig(QString &baseUrl, QString &token) const
 {
     const QString cfgDir = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
         + QStringLiteral("/pipa-bot");
-    QString host = QStringLiteral("192.168.1.100");
+    QString host;
     int port = 18765;
     QFile cfgFile(cfgDir + QStringLiteral("/config.json"));
     if (cfgFile.open(QIODevice::ReadOnly)) {
@@ -308,20 +370,22 @@ bool SystemTools::readPcAgentConfig(QString &baseUrl, QString &token) const
                 token = pc.value(QStringLiteral("token")).toString();
         }
     }
-    if (token.isEmpty()) {
+    if (token.isEmpty() || host.isEmpty()) {
         QFile envFile(cfgDir + QStringLiteral("/bot.env"));
         if (envFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
             for (const QByteArray &raw : envFile.readAll().split('\n')) {
                 const QString line = QString::fromUtf8(raw).trimmed();
-                if (line.startsWith(QLatin1String("PC_AGENT_TOKEN="))) {
+                if (token.isEmpty() && line.startsWith(QLatin1String("PC_AGENT_TOKEN=")))
                     token = line.mid(15).trimmed();
-                    break;
-                }
+                else if (host.isEmpty() && line.startsWith(QLatin1String("PC_AGENT_HOST=")))
+                    host = line.mid(14).trimmed();
             }
         }
     }
+    if (host.isEmpty() || token.isEmpty())
+        return false;
     baseUrl = QStringLiteral("http://%1:%2").arg(host).arg(port);
-    return !token.isEmpty();
+    return true;
 }
 
 void SystemTools::pullPcClipboard()
@@ -330,7 +394,7 @@ void SystemTools::pullPcClipboard()
         return;
     QString baseUrl, token;
     if (!readPcAgentConfig(baseUrl, token)) {
-        m_pcClipboardStatus = QStringLiteral("Нет токена ПК-агента");
+        m_pcClipboardStatus = QStringLiteral("Нет настроек ПК-агента");
         emit clipboardChanged();
         return;
     }
@@ -338,8 +402,9 @@ void SystemTools::pullPcClipboard()
     m_pcClipboardStatus = QStringLiteral("Забираю с ПК…");
     emit clipboardChanged();
 
-    QNetworkRequest req(QUrl(baseUrl + QStringLiteral("/clipboard")));
-    req.setRawHeader("X-Pipa-Token", token.toUtf8());
+    const QString path = QStringLiteral("/clipboard");
+    QNetworkRequest req(QUrl(baseUrl + path));
+    signPcAgentRequest(req, QStringLiteral("GET"), path, QByteArray(), token);
     req.setTransferTimeout(4000);
     QNetworkReply *reply = m_net.get(req);
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
@@ -380,7 +445,7 @@ void SystemTools::pushPcClipboard(const QString &text)
     }
     QString baseUrl, token;
     if (!readPcAgentConfig(baseUrl, token)) {
-        m_pcClipboardStatus = QStringLiteral("Нет токена ПК-агента");
+        m_pcClipboardStatus = QStringLiteral("Нет настроек ПК-агента");
         emit clipboardChanged();
         return;
     }
@@ -388,11 +453,12 @@ void SystemTools::pushPcClipboard(const QString &text)
     m_pcClipboardStatus = QStringLiteral("Отправляю на ПК…");
     emit clipboardChanged();
 
-    QNetworkRequest req(QUrl(baseUrl + QStringLiteral("/clipboard")));
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setRawHeader("X-Pipa-Token", token.toUtf8());
-    req.setTransferTimeout(4000);
+    const QString path = QStringLiteral("/clipboard");
     const QByteArray body = QJsonDocument(QJsonObject{{QStringLiteral("text"), payload}}).toJson(QJsonDocument::Compact);
+    QNetworkRequest req(QUrl(baseUrl + path));
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    signPcAgentRequest(req, QStringLiteral("POST"), path, body, token);
+    req.setTransferTimeout(4000);
     QNetworkReply *reply = m_net.post(req, body);
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
         reply->deleteLater();
@@ -538,7 +604,7 @@ void SystemTools::refreshSystemInfo()
             QVariantMap{
                 {QStringLiteral("id"), QStringLiteral("tg-bot")},
                 {QStringLiteral("name"), QStringLiteral("Telegram-бот")},
-                {QStringLiteral("desc"), QStringLiteral("@your_pipa_bot (управление планшетом, ПК и ТВ)")},
+                {QStringLiteral("desc"), QStringLiteral("Удалённое управление планшетом, ПК и ТВ")},
                 {QStringLiteral("active"), queryServiceActive(QStringLiteral("pipa-tg-bot.service"), true)},
                 {QStringLiteral("controllable"), true},
             },
@@ -602,20 +668,35 @@ void SystemTools::runSystemCommand(const QString &program, const QStringList &ar
 
     auto *proc = new QProcess(this);
     proc->setStandardInputFile(QProcess::nullDevice());
-    connect(proc, &QProcess::finished, this, [this, proc, okMsg, errMsg](int code, QProcess::ExitStatus st) {
+    auto *timer = new QTimer(proc);
+    timer->setSingleShot(true);
+    auto done = std::make_shared<bool>(false);
+    auto finish = [this, proc, timer, done](const QString &msg, bool refresh) {
+        if (*done)
+            return;
+        *done = true;
+        timer->stop();
         proc->deleteLater();
         m_sysBusy = false;
-        m_systemStatus = (st == QProcess::NormalExit && code == 0) ? okMsg : errMsg;
-        refreshSystemInfo();
-    });
-    connect(proc, &QProcess::errorOccurred, this, [this, proc, errMsg](QProcess::ProcessError err) {
-        if (err == QProcess::FailedToStart) {
-            proc->deleteLater();
-            m_sysBusy = false;
-            m_systemStatus = errMsg;
+        m_systemStatus = msg;
+        if (refresh)
+            refreshSystemInfo();
+        else
             emit systemChanged();
-        }
+    };
+    connect(timer, &QTimer::timeout, this, [proc, finish] {
+        if (proc->state() != QProcess::NotRunning)
+            proc->kill();
+        finish(QStringLiteral("Превышено время ожидания команды"), true);
     });
+    connect(proc, &QProcess::finished, this, [okMsg, errMsg, finish](int code, QProcess::ExitStatus st) {
+        finish((st == QProcess::NormalExit && code == 0) ? okMsg : errMsg, true);
+    });
+    connect(proc, &QProcess::errorOccurred, this, [errMsg, finish](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart)
+            finish(errMsg, false);
+    });
+    timer->start(20000);
     proc->start(program, arguments);
 }
 
@@ -750,7 +831,27 @@ void SystemTools::refreshLinuxApps()
         for (const QString &file : dir.entryList({QStringLiteral("*.desktop")}, QDir::Files)) {
             if (file.startsWith(QLatin1String("waydroid.")) || file.contains(QLatin1String(".ubports_"))
                 || file.startsWith(QLatin1String("org.popkaphone.")) || file.startsWith(QLatin1String("userapp-Telegram"))
-                || file == QLatin1String("Waydroid.desktop"))
+                || file == QLatin1String("Waydroid.desktop")
+                // Дубли встроенных приложений Прилива
+                || file == QLatin1String("naomi-camera.desktop")
+                || file == QLatin1String("naomi-telegram.desktop")
+                || file == QLatin1String("streamtube.desktop")
+                || file == QLatin1String("morph-browser.desktop")
+                // Системные и служебные .desktop Lomiri / QtMir / Ubuntu Touch
+                || file.startsWith(QLatin1String("lomiri"))
+                || file.startsWith(QLatin1String("qtmir-"))
+                || file.endsWith(QLatin1String(".qtmir.desktop"))
+                || file == QLatin1String("trust-prompt.desktop")
+                || file == QLatin1String("ciborium.desktop")
+                || file.startsWith(QLatin1String("gcr-"))
+                || file.startsWith(QLatin1String("ktelnetservice"))
+                || file.startsWith(QLatin1String("snap-"))
+                || file.startsWith(QLatin1String("io.snapcraft."))
+                || file == QLatin1String("org.freedesktop.Xwayland.desktop")
+                || file.startsWith(QLatin1String("org.gnome."))
+                || file.startsWith(QLatin1String("org.kde."))
+                || file.startsWith(QLatin1String("python3."))
+                || file == QLatin1String("lstopo.desktop"))
                 continue;
             const QString id = file.left(file.size() - 8);
             if (seenIds.contains(id))
@@ -804,13 +905,16 @@ void SystemTools::refreshLinuxApps()
             const QString displayName = !nameRu.isEmpty() ? nameRu : name;
             if (displayName.isEmpty())
                 continue;
+            QString resolvedIcon = resolveDesktopIcon(icon);
+            if (terminal && !resolvedIcon.endsWith(QLatin1String(".svg"), Qt::CaseInsensitive))
+                resolvedIcon.clear();
             seenIds.insert(id);
             apps.append(QVariantMap{
                 {QStringLiteral("id"), id},
                 {QStringLiteral("name"), displayName},
                 {QStringLiteral("program"), resolvedProg},
                 {QStringLiteral("args"), parts.mid(1)},
-                {QStringLiteral("icon"), resolveDesktopIcon(icon)},
+                {QStringLiteral("icon"), resolvedIcon},
                 {QStringLiteral("terminal"), terminal},
                 {QStringLiteral("label"), terminal ? QStringLiteral("CLI") : QStringLiteral("LINUX")},
             });
@@ -913,6 +1017,26 @@ void SystemTools::complete(bool ok)
     }
     if (m_operation == Operation::Status) {
         m_status = output.left(2048);
+        m_activeProfile.clear();
+        if (isVpnStatusActive(m_status)) {
+            static const QRegularExpression profRe(
+                QStringLiteral(R"((?:Profile|Профиль)\s*:\s*([A-Za-z0-9_.-]+))"),
+                QRegularExpression::CaseInsensitiveOption);
+            const auto m = profRe.match(m_status);
+            if (m.hasMatch()) {
+                m_activeProfile = m.captured(1);
+            } else {
+                for (const QString &p : std::as_const(m_profiles)) {
+                    const QRegularExpression wordRe(
+                        QStringLiteral(R"((?:^|[^A-Za-z0-9_.-])%1(?:$|[^A-Za-z0-9_.-]))")
+                            .arg(QRegularExpression::escape(p)));
+                    if (wordRe.match(m_status).hasMatch()) {
+                        m_activeProfile = p;
+                        break;
+                    }
+                }
+            }
+        }
         if (m_status.isEmpty() && !ok && m_vpnError.isEmpty())
             m_vpnError = QStringLiteral("Не удалось проверить состояние VPN");
     }

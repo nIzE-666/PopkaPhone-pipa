@@ -26,6 +26,7 @@ class CursorOverlayItem : public QQuickItem
     Q_PROPERTY(bool cursorVisible READ cursorVisible NOTIFY cursorChanged)
     Q_PROPERTY(qreal cursorX READ cursorX NOTIFY cursorChanged)
     Q_PROPERTY(qreal cursorY READ cursorY NOTIFY cursorChanged)
+    Q_PROPERTY(qreal cursorScale READ cursorScale WRITE setCursorScale NOTIFY cursorChanged)
 
 public:
     explicit CursorOverlayItem(QQuickItem *parent = nullptr);
@@ -38,6 +39,8 @@ public:
     bool cursorVisible() const { return m_visible; }
     qreal cursorX() const { return m_smoothX; }
     qreal cursorY() const { return m_smoothY; }
+    qreal cursorScale() const { return m_cursorScale; }
+    void setCursorScale(qreal scale);
 
 signals:
     void cursorChanged();
@@ -59,6 +62,7 @@ private:
     double m_smoothX = 0.5;
     double m_smoothY = 0.5;
     double m_velPxPerMs = 0.0;
+    qreal m_cursorScale = 1.0;
     uint64_t m_lastUpdateNs = 0;
     QImage m_fallbackArrow;
 };

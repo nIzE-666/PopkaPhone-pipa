@@ -8,12 +8,21 @@ Column {
     width: parent ? parent.width : 640
     spacing: 18
 
+    function wallTitle(raw) {
+        const key = String(raw || "").toLowerCase()
+        if (key === "emerald-stream") return "Изумрудный ручей"
+        if (key === "luminescent-forest") return "Светящийся лес"
+        if (key === "midnight-tide") return "Ночной прилив"
+        const pretty = String(raw || "").replace(/[-_]+/g, " ").trim()
+        return pretty ? (pretty.charAt(0).toUpperCase() + pretty.slice(1)) : "Обои"
+    }
+
     readonly property string currentWall: naomiFiles.wallpaper
     readonly property var wallTiles: {
         const out = [{ kind: "dark", path: "", title: "Горизонт Прилив", sub: "Ночной градиент" }]
         for (const p of (naomiFiles.wallpapers || [])) {
-            const name = p.substring(p.lastIndexOf("/") + 1)
-            out.push({ kind: "file", path: p, title: name.replace(/\.[^.]*$/, ""), sub: "Из коллекции" })
+            const name = p.substring(p.lastIndexOf("/") + 1).replace(/\.[^.]*$/, "")
+            out.push({ kind: "file", path: p, title: page.wallTitle(name), sub: "Из коллекции" })
         }
         out.push({ kind: "files", path: "", title: "Выбрать из «Файлов»…", sub: "Открыть Изображения" })
         return out
@@ -37,25 +46,36 @@ Column {
             Repeater {
                 model: page.wallTiles
                 delegate: Rectangle {
+                    id: wallTile
                     required property var modelData
                     readonly property bool selected: modelData.kind === "file"
                                                    ? page.currentWall === modelData.path
                                                    : (modelData.kind === "dark" && page.currentWall === "")
+                    readonly property color cardBg: selected ? ThemePriliv.accentSoft
+                                                  : wallArea.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceRaised
                     width: parent.tileW
                     height: Math.round(width * 0.62) + 46
                     radius: 18
-                    color: selected ? ThemePriliv.accentSoft : ThemePriliv.surfaceRaised
+                    scale: wallArea.pressed ? 0.97 : 1.0
+                    color: cardBg
                     border.width: selected ? 2 : 1
                     border.color: selected ? ThemePriliv.accent : ThemePriliv.rimColor
                     clip: true
+                    Behavior on scale {
+                        enabled: !ThemePriliv.reducedMotion
+                        NumberAnimation { duration: 100 }
+                    }
 
                     Item {
                         id: preview
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                        height: parent.height - 46
+                        anchors.leftMargin: 6; anchors.rightMargin: 6; anchors.topMargin: 6
+                        height: parent.height - 48
+                        clip: true
 
                         Rectangle {
                             anchors.fill: parent
+                            radius: 12
                             visible: modelData.kind !== "file"
                             gradient: Gradient {
                                 GradientStop { position: 0.0; color: modelData.kind === "dark" ? ThemePriliv.bgNight : ThemePriliv.surfaceBase }
@@ -65,12 +85,24 @@ Column {
                         }
 
                         Image {
+                            id: wallThumb
                             anchors.fill: parent
                             visible: modelData.kind === "file"
                             source: modelData.kind === "file" ? ("file://" + modelData.path) : ""
                             fillMode: Image.PreserveAspectCrop
                             sourceSize.width: 360
                             asynchronous: true
+                        }
+
+                        // Сглаживающая маска углов превью-фото в цвет карточки (убирает острые 90° углы поверх radius: 18)
+                        Rectangle {
+                            visible: modelData.kind === "file"
+                            anchors.fill: wallThumb
+                            anchors.margins: -8
+                            radius: 20
+                            color: "transparent"
+                            border.width: 8
+                            border.color: wallTile.cardBg
                         }
 
                         Text {
@@ -85,7 +117,7 @@ Column {
                         Rectangle {
                             visible: selected
                             anchors.right: parent.right; anchors.top: parent.top
-                            anchors.margins: 8
+                            anchors.margins: 6
                             width: 26; height: 26; radius: 13
                             color: ThemePriliv.accent
                             Text {
@@ -112,6 +144,7 @@ Column {
                     }
 
                     MouseArea {
+                        id: wallArea
                         anchors.fill: parent
                         onClicked: {
                             if (modelData.kind === "files") {
@@ -169,7 +202,7 @@ Column {
                 model: [
                     { v: 1, t: "ВТ 24 НОЯ" },
                     { v: 2, t: "24.11" },
-                    { v: 3, t: "TUE 24" },
+                    { v: 3, t: "ВТ 24" },
                     { v: 0, t: "Скрыть" }
                 ]
                 PrilivChip {

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import re
+import secrets
 import socket
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Optional, Tuple
@@ -60,10 +64,23 @@ class PCDriver:
     def base_url(self) -> str:
         return f"http://{self.host}:{self.port}"
 
-    def _headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    def _headers(
+        self,
+        method: str = "GET",
+        path: str = "/",
+        body_bytes: Optional[bytes] = None,
+        extra: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, str]:
         hdrs: Dict[str, str] = {}
         if self.token:
-            hdrs["X-Pipa-Token"] = self.token
+            ts = str(int(time.time()))
+            nonce = secrets.token_hex(16)
+            clean_path = path.split("?", 1)[0]
+            msg = f"{method.upper()}\n{clean_path}\n{ts}\n{nonce}\n".encode("utf-8") + (body_bytes or b"")
+            sig = hmac.new(self.token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+            hdrs["X-Pipa-Timestamp"] = ts
+            hdrs["X-Pipa-Nonce"] = nonce
+            hdrs["X-Pipa-Signature"] = sig
         if extra:
             hdrs.update(extra)
         return hdrs
@@ -77,8 +94,13 @@ class PCDriver:
     ) -> Tuple[int, bytes, str]:
         """Perform HTTP request using aiohttp when available, else stdlib urllib."""
         url = f"{self.base_url}{path}"
-        headers = self._headers({"Content-Type": "application/json"} if json_body is not None else None)
         body_bytes = json.dumps(json_body).encode("utf-8") if json_body is not None else None
+        headers = self._headers(
+            method,
+            path,
+            body_bytes,
+            {"Content-Type": "application/json"} if json_body is not None else None,
+        )
 
         try:
             import aiohttp

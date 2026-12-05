@@ -29,7 +29,7 @@ DEBS=/userdata/naomi/devroot/var/cache/apt/archives
 install_runtime() {
     files=""
     for p in $RUNTIME; do
-        f=$(ls "$DEBS/${p}_"*_arm64.deb 2>/dev/null | tail -1)
+        f=$(ls "$DEBS/${p}_"*_arm64.deb 2>/dev/null | sort -V | tail -1)
         [ -n "$f" ] || { echo "нет $p в $DEBS — сначала devroot.sh packages" >&2; exit 1; }
         [ "$(dpkg-query -W -f='${Version}' "$p" 2>/dev/null)" = "$(dpkg-deb -f "$f" Version)" ] || files="$files $f"
     done
@@ -200,7 +200,9 @@ LimitRTPRIO=20
 # замораживает их ядром (docs/DESKTOP.md, «Выключатель»). Перед остановкой — оттаять: замороженная программа SIGTERM
 # не прочтёт, и остановка (и перезапуск после падения) ждала бы её до SIGKILL
 Delegate=yes
-ExecStop=-/bin/sh -c 'if [ -w /sys/fs/cgroup/system.slice/naomi-shell.service/desk/cgroup.freeze ]; then echo 0 > /sys/fs/cgroup/system.slice/naomi-shell.service/desk/cgroup.freeze; fi'
+ExecStop=-+/bin/sh -c 'for f in /sys/fs/cgroup/system.slice/naomi-shell.service/desk/cgroup.freeze /sys/fs/cgroup/system.slice/naomi-shell.service/desk/*/cgroup.freeze /sys/fs/cgroup/system.slice/naomi-shell.service/apps/*/cgroup.freeze; do [ -w "$f" ] && echo 0 > "$f" 2>/dev/null || true; done'
+ExecStopPost=-+/bin/sh -c 'for f in /sys/fs/cgroup/system.slice/naomi-shell.service/desk/cgroup.freeze /sys/fs/cgroup/system.slice/naomi-shell.service/desk/*/cgroup.freeze /sys/fs/cgroup/system.slice/naomi-shell.service/apps/*/cgroup.freeze; do [ -w "$f" ] && echo 0 > "$f" 2>/dev/null || true; done'
+TimeoutStopSec=8
 Restart=on-failure
 RestartSec=1
 # 75 — оболочка просит перезапуск (новая ширина кадра из «Настроек»): не падение

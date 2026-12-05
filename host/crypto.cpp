@@ -2,7 +2,9 @@
 #include "proto.h"
 
 #include <windows.h>
+#include <aclapi.h>
 #include <bcrypt.h>
+#include <sddl.h>
 
 #include <cstdio>
 #include <cstring>
@@ -228,6 +230,8 @@ WinCryptoSession::WinCryptoSession() {
 
 WinCryptoSession::~WinCryptoSession() {
     resetSession();
+    SecureZeroMemory(m_staticPriv.data(), m_staticPriv.size());
+    SecureZeroMemory(m_staticPub.data(), m_staticPub.size());
     if (m_aesAlg) {
         BCryptCloseAlgorithmProvider(static_cast<BCRYPT_ALG_HANDLE>(m_aesAlg), 0);
         m_aesAlg = nullptr;
@@ -278,12 +282,27 @@ bool WinCryptoSession::saveIdentityLocked() const {
     if (m_path.empty()) return false;
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(m_path).parent_path(), ec);
-    std::ofstream out(m_path, std::ios::trunc);
-    if (!out) return false;
-    out << "priv=" << toHex(m_staticPriv.data(), 32) << "\n";
-    out << "pub=" << toHex(m_staticPub.data(), 32) << "\n";
-    if (m_hasPeer)
-        out << "peer=" << toHex(m_trustedPeer.data(), 32) << "\n";
+    {
+        std::ofstream out(m_path, std::ios::trunc);
+        if (!out) return false;
+        out << "priv=" << toHex(m_staticPriv.data(), 32) << "\n";
+        out << "pub=" << toHex(m_staticPub.data(), 32) << "\n";
+        if (m_hasPeer)
+            out << "peer=" << toHex(m_trustedPeer.data(), 32) << "\n";
+    }
+    // Restrict ACL of keys.conf strictly to owner + SYSTEM on Windows.
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            "D:P(A;;GA;;;OW)(A;;GA;;;SY)", SDDL_REVISION_1, &sd, nullptr) && sd) {
+        BOOL daclPresent = FALSE, daclDefaulted = FALSE;
+        PACL dacl = nullptr;
+        if (GetSecurityDescriptorDacl(sd, &daclPresent, &dacl, &daclDefaulted) && daclPresent && dacl) {
+            SetNamedSecurityInfoA(const_cast<char *>(m_path.c_str()), SE_FILE_OBJECT,
+                                  DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                  nullptr, nullptr, dacl, nullptr);
+        }
+        LocalFree(sd);
+    }
     return true;
 }
 
@@ -298,7 +317,13 @@ std::array<uint8_t, 32> WinCryptoSession::beginHandshake() {
     std::lock_guard<std::mutex> g(m_mutex);
     randomBytes(m_ephPriv.data(), 32);
     x25519Base(m_ephPub.data(), m_ephPriv.data());
+    m_awaitingAuthReply = true;
     return m_ephPub;
+}
+
+bool WinCryptoSession::awaitingAuthReply() const {
+    std::lock_guard<std::mutex> g(m_mutex);
+    return m_awaitingAuthReply;
 }
 
 std::array<uint8_t, 32> WinCryptoSession::beginPairingHandshake() {
@@ -384,13 +409,27 @@ bool WinCryptoSession::verifyPairDoneMac(const std::array<uint8_t, 32> &peerStat
 bool WinCryptoSession::finalizeInitiator(const std::array<uint8_t, 32> &peerStatic,
                                          const std::array<uint8_t, 32> &peerEph) {
     std::lock_guard<std::mutex> g(m_mutex);
-    return finalizeInitiatorLocked(peerStatic, peerEph, m_ephPriv, m_ephPub);
+    if (!m_awaitingAuthReply)
+        return false;
+    const bool ok = finalizeInitiatorLocked(peerStatic, peerEph, m_ephPriv, m_ephPub);
+    if (ok) {
+        m_awaitingAuthReply = false;
+        SecureZeroMemory(m_ephPriv.data(), m_ephPriv.size());
+        SecureZeroMemory(m_ephPub.data(), m_ephPub.size());
+    }
+    return ok;
 }
 
 bool WinCryptoSession::finalizePairingInitiator(const std::array<uint8_t, 32> &peerStatic,
                                                 const std::array<uint8_t, 32> &peerEph) {
     std::lock_guard<std::mutex> g(m_mutex);
-    return finalizeInitiatorLocked(peerStatic, peerEph, m_pairEphPriv, m_pairEphPub);
+    const bool ok = finalizeInitiatorLocked(peerStatic, peerEph, m_pairEphPriv, m_pairEphPub);
+    if (ok) {
+        m_awaitingAuthReply = false;
+        SecureZeroMemory(m_pairEphPriv.data(), m_pairEphPriv.size());
+        SecureZeroMemory(m_pairEphPub.data(), m_pairEphPub.size());
+    }
+    return ok;
 }
 
 bool WinCryptoSession::finalizeInitiatorLocked(const std::array<uint8_t, 32> &peerStatic,
@@ -456,6 +495,10 @@ void WinCryptoSession::resetSessionLocked() {
     m_ready = false;
     if (m_txKeyHandle) { BCryptDestroyKey(static_cast<BCRYPT_KEY_HANDLE>(m_txKeyHandle)); m_txKeyHandle = nullptr; }
     if (m_rxKeyHandle) { BCryptDestroyKey(static_cast<BCRYPT_KEY_HANDLE>(m_rxKeyHandle)); m_rxKeyHandle = nullptr; }
+    SecureZeroMemory(m_txKey.data(), m_txKey.size());
+    SecureZeroMemory(m_rxKey.data(), m_rxKey.size());
+    SecureZeroMemory(m_txPrefix.data(), m_txPrefix.size());
+    SecureZeroMemory(m_rxPrefix.data(), m_rxPrefix.size());
     m_rxMaxSeq = 0;
     m_replay.fill(0);
 }

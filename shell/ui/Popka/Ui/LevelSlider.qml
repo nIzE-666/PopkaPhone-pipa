@@ -37,9 +37,9 @@ Item {
     }
 
     function updateFromX(mx) {
-        const pad = 4
-        const usable = Math.max(1, track.width - 2 * pad)
-        const v = Math.max(0, Math.min(1, (mx - pad) / usable))
+        const leftEdge = iconBtn.width + 8
+        const rightEdge = Math.max(leftEdge + 1, track.width - 8)
+        const v = Math.max(0, Math.min(1, (mx - leftEdge) / (rightEdge - leftEdge)))
         liveValue = v
         pendingEmit = v
         if (!throttle.running)
@@ -55,8 +55,9 @@ Item {
         border.color: slider.dragging ? ThemePriliv.focus : ThemePriliv.rimColor
         clip: true
 
-        // Залитая часть шкалы
+        // Залитая часть шкалы (минимум height = 56 dp, чтобы пилюля иконки была аккуратной)
         Rectangle {
+            id: fillRect
             x: 0
             y: 0
             width: Math.max(height, Math.round(track.width * slider.shown))
@@ -76,16 +77,26 @@ Item {
             height: 48
             z: 2
 
+            Rectangle {
+                anchors.fill: parent
+                radius: 16
+                color: ThemePriliv.accentText
+                opacity: iconTap.pressed ? 0.16 : 0.0
+            }
+
             Text {
                 anchors.centerIn: parent
                 text: slider.icon
                 font.family: ThemePriliv.fontIcons
                 font.pixelSize: 22
                 font.variableAxes: ({ "FILL": 1, "wght": 400 })
-                color: !slider.muted && slider.shown > 0.01 ? ThemePriliv.accentText : ThemePriliv.textPrimary
+                // Иконка всегда лежит внутри залитой пилюли fillRect (width >= height),
+                // поэтому при !muted всегда используем контрастный тёмный accentText (даже на 0%!).
+                color: slider.muted ? ThemePriliv.textPrimary : ThemePriliv.accentText
             }
 
             MouseArea {
+                id: iconTap
                 anchors.fill: parent
                 enabled: slider.interactive
                 onClicked: {
@@ -96,22 +107,28 @@ Item {
             }
         }
 
-        // Подпись (если помещается)
+        // Подпись с отступом от 56 dp пилюли и геометрическим переключением контраста
         Text {
+            id: labelText
             visible: slider.label !== ""
             anchors.left: iconBtn.right
-            anchors.leftMargin: 4
+            anchors.leftMargin: 12
+            anchors.right: pctText.left
+            anchors.rightMargin: 8
             anchors.verticalCenter: parent.verticalCenter
+            elide: Text.ElideRight
             text: slider.label
             font.family: ThemePriliv.fontBody
             font.pixelSize: 14
             font.weight: Font.Medium
-            color: slider.shown > 0.42 && !slider.muted ? ThemePriliv.accentText : ThemePriliv.textPrimary
+            color: !slider.muted && fillRect.width > (x + Math.min(width, implicitWidth) * 0.45)
+                   ? ThemePriliv.accentText : ThemePriliv.textPrimary
             z: 2
         }
 
         // Крупный табличный процент справа
         Text {
+            id: pctText
             anchors.right: parent.right
             anchors.rightMargin: 16
             anchors.verticalCenter: parent.verticalCenter
@@ -119,11 +136,12 @@ Item {
             font.family: ThemePriliv.fontBody
             font.pixelSize: 16
             font.weight: Font.Bold
-            color: slider.shown > 0.85 && !slider.muted ? ThemePriliv.accentText : ThemePriliv.textPrimary
+            color: !slider.muted && fillRect.width > (x + width * 0.35)
+                   ? ThemePriliv.accentText : ThemePriliv.textPrimary
             z: 2
         }
 
-        // Область перетаскивания (справа от иконки, но принимает и скольжение по всей полосе)
+        // Область перетаскивания (справа от иконки; левый край дорожки соответствует честным 0%)
         MouseArea {
             anchors.left: iconBtn.right
             anchors.right: parent.right

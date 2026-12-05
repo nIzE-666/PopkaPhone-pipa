@@ -96,7 +96,9 @@ public:
     Q_INVOKABLE void reset();
 
     // Feed a resampled, palm-filtered frame in logical rotated dp coordinates.
-    Decision processFrame(const TouchFrame &frame);
+    // Pass recordVelocity=false for VSync-extrapolated frames when raw evdev frames are fed via recordVelocity().
+    Decision processFrame(const TouchFrame &frame, bool recordVelocity = true);
+    void recordVelocity(const TouchFrame &rawFrame);
 
     // Periodic tick while a finger is stationary (drives Recents hold >180 ms and EdgePending timeout).
     Decision tick(int64_t nowNs);

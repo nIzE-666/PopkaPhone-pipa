@@ -138,7 +138,7 @@ private:
     void applyZoomOnWorker(int zoom);
     void restartPreviewOnWorker();
     void saveJpegBytes(std::vector<uint8_t> bytes);
-    void stopVideoInternal();
+    void stopVideoInternal(bool sync = false);
     void scanExistingLastPhoto();
     void setError(const QString &msg);
 
@@ -164,6 +164,7 @@ private:
 
     HybrisCameraApi *m_api = nullptr;
     struct CameraControl *m_ctrl = nullptr;
+    std::atomic<bool> m_cameraOpen{false};
     uint32_t m_eglTexture = 0;
     std::atomic<bool> m_snapshotPending{false};
     std::atomic<int64_t> m_snapshotDeadlineMs{0};

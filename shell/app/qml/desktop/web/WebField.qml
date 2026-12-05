@@ -118,19 +118,19 @@ Item {
         x: f.width - 36
         width: 36; height: f.height
         Rectangle {
-            x: 4; y: 5
-            width: 24; height: 20
-            radius: 2
-            color: DeskStyle.amberA(0.12)
-            visible: starArea.containsMouse && !f.starred
+            x: 4; y: (parent.height - 24) / 2
+            width: 28; height: 24
+            radius: 4
+            color: DeskStyle.amberA(starArea.pressed ? 0.22 : 0.12)
+            visible: (starArea.containsMouse || starArea.pressed) && !f.starred
         }
         Glyph {
-            x: 16; y: 15 + 0.8
+            x: 18; y: parent.height / 2 + 0.5
             kind: "star"
             unit: 8.016 / 6
             line: 1.5
             fill: f.starred
-            color: f.starred ? DeskStyle.amber : starArea.containsMouse ? DeskStyle.text : DeskStyle.dim
+            color: f.starred ? DeskStyle.amber : (starArea.containsMouse || starArea.pressed) ? DeskStyle.text : DeskStyle.dim
         }
         MouseArea {
             id: starArea

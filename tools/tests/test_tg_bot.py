@@ -1100,9 +1100,9 @@ class CameraAppAndBotTests(unittest.IsolatedAsyncioTestCase):
         _check_balanced_qml_delimiters(qml_src)
         self.assertIn("CameraViewfinder", qml_src)
         self.assertIn("REC ", qml_src)
-        self.assertIn("#d8b25a", qml_src)
-        self.assertIn("#0e0f0c", qml_src)
-        self.assertIn("#d9705f", qml_src)
+        self.assertIn("#B7A7FF", qml_src)
+        self.assertIn("#0B1120", qml_src)
+        self.assertIn("#FF6B7F", qml_src)
 
         # Verify libcamera dlopen usage and ensure unexported symbol is never called
         hybris_src = (cam_dir / "hybris_camera.h").read_text(encoding="utf-8")

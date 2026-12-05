@@ -60,6 +60,7 @@ public:
     bool popFrame(TouchFrame &out) noexcept { return m_ring.pop(out); }
     void clearRing() noexcept { m_ring.clear(); }
     bool consumeWakeTouch() noexcept { return m_wakeTouchPending.exchange(false, std::memory_order_acq_rel); }
+    bool hasActiveContacts() const noexcept { return m_activeCount.load(std::memory_order_acquire) > 0; }
 
 private:
     struct AxisRange {
@@ -136,6 +137,7 @@ private:
     std::atomic<bool> m_grabbed {false};
     std::atomic<bool> m_stopRequested {false};
     std::atomic<bool> m_wakeTouchPending {false};
+    std::atomic<int> m_activeCount {0};
     std::atomic<BoostFromTouchFn> m_boostFn {nullptr};
 
     int m_currentSlot = 0;
@@ -150,6 +152,8 @@ private:
     int32_t m_stylusRawX = 0;
     int32_t m_stylusRawY = 0;
     int32_t m_stylusRawPressure = 0;
+    bool m_hasPendingDrop = false;
+    TouchFrame m_pendingDropFrame {};
 
     FrameRing m_ring {};
     WakeCallback m_wakeCallback;

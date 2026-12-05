@@ -81,9 +81,15 @@ void Battery::apply(const QVariantMap &upower)
 QVariantMap Battery::Sample() const
 {
     const QString b = DeviceProfile::battery(), usb = DeviceProfile::usbSupply();
+    // On pipa (SM8250), current_avg does not exist and current_now has inverted sign (negative = charging, positive = discharging).
+    // Normalize to naomid convention (+ charging, - discharging) matching Charge::readCurrentMa().
+    const bool hasAvg = QFile::exists(b + "current_avg");
+    const qint64 rawNow = sysNum(b + "current_now");
+    const qint64 curMa = (hasAvg ? rawNow : -rawNow) / 1000;
+    const qint64 avgMa = hasAvg ? (sysNum(b + "current_avg") / 1000) : curMa;
     return {
-        {"currentMa", sysNum(b + "current_now") / 1000},
-        {"currentAvgMa", sysNum(b + "current_avg") / 1000},   // среднее датчика — с него начинать сглаживание
+        {"currentMa", curMa},
+        {"currentAvgMa", avgMa},   // среднее датчика — с него начинать сглаживание
         {"voltageMv", sysNum(b + "voltage_now") / 1000},
         {"batteryC", sysNum(b + "temp") / 10.0},
         {"cpuC", maxTemperature(m_thermal.cpu)},

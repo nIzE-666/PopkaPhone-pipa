@@ -16,6 +16,7 @@
 #include <QStandardPaths>
 
 #include <algorithm>
+#include <memory>
 #include <sys/socket.h>
 
 Q_LOGGING_CATEGORY(lcTerm, "naomi.term")
@@ -356,14 +357,41 @@ void TermLink::launchService()
 {
     const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../term/naomi-term"));
     qCInfo(lcTerm, "запускаю службу терминала %s", qPrintable(bin));
-    QProcess run;
-    run.start(QStringLiteral("systemd-run"), {QStringLiteral("--user"), QStringLiteral("--unit=naomi-term"),
-                                              QStringLiteral("--collect"), QStringLiteral("--quiet"),
-                                              QStringLiteral("--description=NaomiPhone terminal"), bin});
-    if (run.waitForFinished(3000) && run.exitStatus() == QProcess::NormalExit && run.exitCode() == 0)
-        return;
-    qCWarning(lcTerm, "systemd-run: %s — служба дочерней", run.readAllStandardError().trimmed().constData());
-    QProcess::startDetached(bin, {});
+    auto *run = new QProcess(this);
+    auto *timer = new QTimer(run);
+    timer->setSingleShot(true);
+    auto handled = std::make_shared<bool>(false);
+    auto fallback = [run, timer, handled, bin](const QByteArray &why) {
+        if (*handled)
+            return;
+        *handled = true;
+        timer->stop();
+        if (run->state() != QProcess::NotRunning)
+            run->kill();
+        qCWarning(lcTerm, "systemd-run: %s — служба дочерней", why.constData());
+        QProcess::startDetached(bin, {});
+        run->deleteLater();
+    };
+    connect(timer, &QTimer::timeout, this, [fallback] { fallback(QByteArrayLiteral("timeout")); });
+    connect(run, &QProcess::finished, this, [run, timer, handled, fallback](int code, QProcess::ExitStatus st) {
+        if (*handled)
+            return;
+        if (st == QProcess::NormalExit && code == 0) {
+            *handled = true;
+            timer->stop();
+            run->deleteLater();
+        } else {
+            fallback(run->readAllStandardError().trimmed());
+        }
+    });
+    connect(run, &QProcess::errorOccurred, this, [run, fallback](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart)
+            fallback(run->errorString().toUtf8());
+    });
+    timer->start(3000);
+    run->start(QStringLiteral("systemd-run"), {QStringLiteral("--user"), QStringLiteral("--unit=naomi-term"),
+                                               QStringLiteral("--collect"), QStringLiteral("--quiet"),
+                                               QStringLiteral("--description=NaomiPhone terminal"), bin});
 }
 
 void TermLink::onConnected()

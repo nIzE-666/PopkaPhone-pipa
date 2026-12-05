@@ -6,17 +6,23 @@ import Naomi.Ui
 
 QtObject {
     readonly property bool tablet: typeof naomiTablet !== "undefined" && naomiTablet
-    readonly property color bg: "#0e0f0c"          // N_BG — уголь панели
-    readonly property color surface: Theme.surface // N_SURFACE #161614 — всплывающее
-    readonly property color text: Theme.text
-    readonly property color muted: Theme.muted
-    readonly property color dim: Theme.dim
-    readonly property color amber: Theme.amber
-    readonly property color teal: Theme.teal
-    readonly property color bad: Theme.bad
-    readonly property color good: Theme.good
-    function amberA(a) { return Qt.rgba(216 / 255, 178 / 255, 90 / 255, a) }
-    function badA(a) { return Qt.rgba(217 / 255, 112 / 255, 95 / 255, a) }
+    readonly property color bg: tablet ? "#0C1426" : "#0e0f0c"
+    readonly property color surface: tablet ? "#182642" : Theme.surface
+    readonly property color text: tablet ? "#F3F6FF" : Theme.text
+    readonly property color muted: tablet ? "#AFBDD8" : Theme.muted
+    readonly property color dim: tablet ? "#8496B8" : Theme.dim
+    readonly property color amber: tablet ? "#B7A7FF" : Theme.amber
+    readonly property color teal: tablet ? "#9CDBFF" : Theme.teal
+    readonly property color bad: tablet ? "#FF9CAB" : Theme.bad
+    readonly property color good: tablet ? "#7DE0B7" : Theme.good
+    function amberA(a) {
+        return tablet ? Qt.rgba(183 / 255, 167 / 255, 255 / 255, a)
+                      : Qt.rgba(216 / 255, 178 / 255, 90 / 255, a)
+    }
+    function badA(a) {
+        return tablet ? Qt.rgba(255 / 255, 156 / 255, 171 / 255, a)
+                      : Qt.rgba(217 / 255, 112 / 255, 95 / 255, a)
+    }
     // сила Wi-Fi (0…100, NetworkManager) — сколько из трёх дуг значка гореть: 60 и выше — все, 35 и выше — две
     function wifiArcs(strength) { return strength >= 60 ? 3 : strength >= 35 ? 2 : strength > 0 ? 1 : 0 }
     readonly property color unlit: Qt.rgba(236 / 255, 233 / 255, 227 / 255, 0.2)   // погасшие дуги Wi-Fi

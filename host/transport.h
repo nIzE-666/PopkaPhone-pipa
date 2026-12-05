@@ -82,6 +82,7 @@ private:
     sockaddr_in m_udpPeer{};
     std::mutex m_usbSendMutex;
     std::mutex m_udpSendMutex;
+    std::mutex m_msgMutex;
 
     std::mutex m_histMutex;
     std::deque<CachedFrame> m_frameHist;

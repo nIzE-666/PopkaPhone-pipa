@@ -42,8 +42,12 @@ DisplayStats::DisplayStats(QObject *parent)
     if (!m_snapshot)
         return;  // не eglfs_naomi (например, запуск на Mac) — цифр нет
     m_snapshot(&m_s);
+    if (m_s.refreshHz > 0)
+        m_targetRefreshHz = qRound(m_s.refreshHz);
     connect(&m_timer, &QTimer::timeout, this, [this] {
         m_snapshot(&m_s);
+        if (m_targetRefreshHz <= 0 && m_s.refreshHz > 0)
+            m_targetRefreshHz = qRound(m_s.refreshHz);
         emit changed();
     });
     m_timer.start(profile.tablet ? 1000 : 250);
@@ -135,6 +139,9 @@ bool DisplayStats::setRefresh(int hz)
 {
     if (!m_setRefresh || !m_setRefresh(hz))
         return false;
+    m_targetRefreshHz = hz;
+    m_s.refreshHz = double(hz);
+    emit changed();
     if (auto *window = qobject_cast<QQuickWindow *>(QGuiApplication::focusWindow()))
         window->update();
     return true;

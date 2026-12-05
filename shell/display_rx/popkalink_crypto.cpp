@@ -8,6 +8,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
@@ -18,6 +19,14 @@
 namespace popkalink {
 
 CryptoSession::CryptoSession() = default;
+
+CryptoSession::~CryptoSession()
+{
+    resetSession();
+    if (!m_staticPriv.isEmpty())
+        OPENSSL_cleanse(m_staticPriv.data(), size_t(m_staticPriv.size()));
+    m_staticPriv.clear();
+}
 
 bool CryptoSession::generateX25519(QByteArray &privOut, QByteArray &pubOut)
 {
@@ -61,6 +70,15 @@ QByteArray CryptoSession::x25519Shared(const QByteArray &myPriv, const QByteArra
                 || EVP_PKEY_derive(ctx, reinterpret_cast<uint8_t *>(secret.data()), &len) != 1
                 || len != 32) {
                 secret.clear();
+            } else {
+                // RFC 7748: reject low-order points yielding an all-zero shared secret.
+                uint8_t acc = 0;
+                for (int i = 0; i < 32; ++i)
+                    acc |= uint8_t(secret[i]);
+                if (acc == 0) {
+                    OPENSSL_cleanse(secret.data(), size_t(secret.size()));
+                    secret.clear();
+                }
             }
             EVP_PKEY_CTX_free(ctx);
         }
@@ -281,13 +299,23 @@ bool CryptoSession::finalizeSession(const QByteArray &peerStaticPub, const QByte
     return true;
 }
 
+void CryptoSession::clearEphemeral()
+{
+    if (!m_myEphPriv.isEmpty())
+        OPENSSL_cleanse(m_myEphPriv.data(), size_t(m_myEphPriv.size()));
+    m_myEphPriv.clear();
+    m_myEphPub.clear();
+}
+
 void CryptoSession::resetSession()
 {
     m_ready = false;
+    if (!m_myEphPriv.isEmpty())
+        OPENSSL_cleanse(m_myEphPriv.data(), size_t(m_myEphPriv.size()));
     m_myEphPriv.clear();
     m_myEphPub.clear();
-    m_txKey.fill(0);
-    m_rxKey.fill(0);
+    OPENSSL_cleanse(m_txKey.data(), m_txKey.size());
+    OPENSSL_cleanse(m_rxKey.data(), m_rxKey.size());
     m_rxMaxSeq = 0;
     m_replayBitmap.fill(0);
 }

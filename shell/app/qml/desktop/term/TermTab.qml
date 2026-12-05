@@ -22,9 +22,13 @@ Item {
 
     readonly property bool hovered: area.containsMouse
     readonly property bool closable: !info.pinned && width >= 90 && !renaming
-    readonly property real closeX: width - 26
-    readonly property bool overClose: closable && hovered && area.mouseX >= closeX && area.mouseX < closeX + 20
-                                      && area.mouseY >= 5 && area.mouseY < 25
+    readonly property bool closeShown: closable && (hovered || isActive)
+    readonly property real closeSize: DeskStyle.tablet ? 34 : 20
+    readonly property real closeX: width - closeSize - 4
+    readonly property real closeY: (height - closeSize) / 2
+    readonly property bool overClose: closeShown && (hovered || area.pressed)
+                                      && area.mouseX >= closeX && area.mouseX < closeX + closeSize
+                                      && area.mouseY >= closeY && area.mouseY < closeY + closeSize
 
     Rectangle {
         anchors.fill: parent
@@ -41,7 +45,7 @@ Item {
     Text {
         visible: !tab.renaming && width > 8
         x: 34
-        width: (tab.hovered && tab.closable ? tab.closeX - 4 : tab.width - 12) - x
+        width: (tab.closeShown ? tab.closeX - 4 : tab.width - 12) - x
         height: tab.height
         verticalAlignment: Text.AlignVCenter
         text: tab.info.label
@@ -50,8 +54,8 @@ Item {
         font.pixelSize: 13
         color: tab.isActive || tab.hovered ? DeskStyle.text : DeskStyle.muted
     }
-    Rectangle {   // работает программа — бирюзовая точка (под мышью её место у крестика)
-        visible: tab.info.running && !tab.hovered && !tab.renaming
+    Rectangle {   // работает программа — бирюзовая точка (под мышью или у активной её место у крестика)
+        visible: tab.info.running && !tab.closeShown && !tab.renaming
         x: tab.width - 11; y: 6
         width: 5; height: 5
         radius: 2.5
@@ -101,23 +105,23 @@ Item {
         field.forceActiveFocus()
     }
 
-    // крестик: только под мышью; над самим крестиком — красный и подложка
+    // крестик: виден на активной вкладке и под мышью (работает и на тачскрине)
     Item {
-        visible: tab.closable && tab.hovered
-        x: tab.closeX; y: 5
-        width: 20; height: 20
+        visible: tab.closeShown
+        x: tab.closeX; y: tab.closeY
+        width: tab.closeSize; height: tab.closeSize
         Rectangle {
             anchors.fill: parent
-            radius: 2
-            color: DeskStyle.badA(0.14)
+            radius: 4
+            color: DeskStyle.badA(area.pressed ? 0.26 : 0.14)
             visible: tab.overClose
         }
         Glyph {
-            x: 10; y: 10
+            x: parent.width / 2; y: parent.height / 2
             kind: "close"
             unit: 5 / 4.5
             line: 1.6
-            color: tab.overClose ? DeskStyle.bad : DeskStyle.dim
+            color: tab.overClose ? DeskStyle.bad : (tab.isActive ? DeskStyle.muted : DeskStyle.dim)
         }
     }
 
@@ -129,9 +133,10 @@ Item {
         acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
         cursorShape: Qt.PointingHandCursor
         onPressed: (m) => {
-            // крестик — только видимый (под мышью): у браузера невидимый тоже ловит щелчок, а здесь закрыть вкладку —
-            // убить её программы
-            if (m.button === Qt.LeftButton && tab.overClose)
+            const hitClose = tab.closeShown
+                && m.x >= tab.closeX && m.x < tab.closeX + tab.closeSize
+                && m.y >= tab.closeY && m.y < tab.closeY + tab.closeSize
+            if (m.button === Qt.LeftButton && hitClose)
                 tab.closeClicked()
             else
                 tab.pressed(m.button)

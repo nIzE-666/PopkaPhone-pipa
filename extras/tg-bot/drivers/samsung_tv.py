@@ -319,7 +319,9 @@ class SamsungTVDriver:
         last_err = ""
 
         for port in (self.port, self.fallback_port):
-            url = build_ws_url(self.host, port=port, app_name=self.app_name, token=token)
+            # Never send a TLS-paired token over plaintext ws:// fallback (port 8001).
+            port_token = token if port == 8002 else None
+            url = build_ws_url(self.host, port=port, app_name=self.app_name, token=port_token)
             ssl_ctx = ssl._create_unverified_context() if port == 8002 else None
             try:
                 async with websockets.connect(

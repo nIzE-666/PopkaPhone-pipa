@@ -18,12 +18,20 @@ Column {
     readonly property bool healthReady: health.fullMah !== undefined
     readonly property int capPct: healthReady && health.designMah > 0
                                   ? Math.round(health.fullMah / health.designMah * 100) : 0
+    readonly property int safeMinUpper: Math.max(50, ch.minUpper || 0)
+    readonly property int safeUpper: Math.max(safeMinUpper, ch.upper || 80)
+    readonly property int safeLower: Math.min(ch.lower || 75, safeUpper - 5)
     readonly property var modes: [
-        { id: "daily", name: "Каждый день", sub: "75–80 % · бережно", up: 80, lo: 75 },
-        { id: "dock", name: "Только док", sub: "45–55 % · от сети", up: 55, lo: 45 },
-        { id: "custom", name: "Своё", sub: ch.lower + "–" + ch.upper + " %", up: ch.upper, lo: ch.lower },
-        { id: "off", name: "Без предела", sub: "до 100 %", up: 100, lo: 97 }
+        { id: "daily", name: "Каждый день", sub: "75–80% · бережно", up: 80, lo: 75 },
+        { id: "dock", name: "Только док", sub: "45–55% · от сети", up: 55, lo: 45 },
+        { id: "custom", name: "Своё", sub: safeLower + "–" + safeUpper + "%", up: safeUpper, lo: safeLower },
+        { id: "off", name: "Без предела", sub: "до 100%", up: 100, lo: 97 }
     ].filter(m => m.id !== "dock" || !(ch.minUpper > m.up))
+
+    function formatMa(v) {
+        const n = Math.round(v || 0)
+        return (n > 0 ? "+" : "") + n + " мА"
+    }
 
     function stateLabel() {
         switch (ch.state) {
@@ -33,6 +41,7 @@ Column {
         case "hot": return "Пауза: перегрев батареи"
         case "full": return "До 100% один раз"
         case "calibrating": return "Калибровка батареи"
+        case "learning": return "Обучение контроллера заряда"
         case "draining": return "Снижение до " + ch.stop + "%"
         case "short": return "Слабый кабель"
         default: return "От батареи"
@@ -91,29 +100,36 @@ Column {
             }
         }
 
-        Flow {
+        Grid {
             width: parent.width
-            spacing: 12
+            columns: page.width >= 560 ? 4 : 2
+            columnSpacing: 12
+            rowSpacing: 12
+            readonly property real tileW: Math.floor((width - columnSpacing * (columns - 1)) / columns)
             Repeater {
                 model: [
-                    { label: "Ток", val: page.sampleKnown ? (Math.round(page.sample.currentMa || 0) + " мА") : "—" },
+                    { label: "Ток", val: page.sampleKnown ? page.formatMa(page.sample.currentMa) : "—" },
                     { label: "Темп. батареи", val: page.sampleKnown ? (page.tempC.toFixed(1) + " °C") : "—" },
-                    { label: "Темп. корпуса", val: (naomiPhone.perf.skinTempC > 0 ? naomiPhone.perf.skinTempC.toFixed(1) : "—") + " °C" },
+                    { label: "Темп. корпуса", val: naomiPhone.perf.skinTempC > 0 ? (naomiPhone.perf.skinTempC.toFixed(1) + " °C") : "—" },
                     { label: "Темп. CPU", val: page.sampleKnown && page.sample.cpuC !== undefined ? (page.sample.cpuC.toFixed(1) + " °C") : "—" }
                 ]
                 delegate: Rectangle {
                     required property var modelData
-                    width: Math.max(132, Math.floor((page.width - 44 - 36) / 4))
+                    width: parent.tileW
                     height: 62
                     radius: 16
                     color: ThemePriliv.surfaceRaised
                     border.width: 1
                     border.color: ThemePriliv.rimSoft
                     Column {
-                        anchors.centerIn: parent
+                        anchors.left: parent.left; anchors.right: parent.right
+                        anchors.leftMargin: 8; anchors.rightMargin: 8
+                        anchors.verticalCenter: parent.verticalCenter
                         spacing: 2
                         Text {
-                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: parent.width
+                            horizontalAlignment: Text.AlignHCenter
+                            elide: Text.ElideRight
                             text: modelData.val
                             font.family: ThemePriliv.fontDisplay
                             font.pixelSize: 17
@@ -121,7 +137,9 @@ Column {
                             color: ThemePriliv.textPrimary
                         }
                         Text {
-                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: parent.width
+                            horizontalAlignment: Text.AlignHCenter
+                            elide: Text.ElideRight
                             text: modelData.label
                             font.family: ThemePriliv.fontBody
                             font.pixelSize: 12
@@ -143,7 +161,7 @@ Column {
 
         Grid {
             width: parent.width
-            columns: page.width >= 520 ? 2 : 1
+            columns: page.width >= 560 ? Math.min(3, page.modes.length) : (page.width >= 420 ? 2 : 1)
             columnSpacing: 10
             rowSpacing: 10
             readonly property real w2: Math.floor((width - columnSpacing * (columns - 1)) / columns)
@@ -167,11 +185,15 @@ Column {
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 2
                         Text {
+                            width: parent.width
+                            elide: Text.ElideRight
                             text: modelData.name
                             font.family: ThemePriliv.fontBody; font.pixelSize: 15; font.weight: Font.Bold
                             color: sel ? ThemePriliv.accent : ThemePriliv.textPrimary
                         }
                         Text {
+                            width: parent.width
+                            elide: Text.ElideRight
                             text: modelData.sub
                             font.family: ThemePriliv.fontBody; font.pixelSize: 13
                             color: ThemePriliv.textSecondary
@@ -194,12 +216,12 @@ Column {
             title: "Заряжать до"
             subtitle: "Верхний порог остановки заряда"
             PrilivStepper {
-                value: page.ch.upper
-                from: Math.max(50, page.ch.minUpper || 0)
+                value: page.safeUpper
+                from: page.safeMinUpper
                 to: 100
                 step: 5
                 unit: "%"
-                onMoved: (v) => page.ch.call("SetLimits", [v, Math.min(page.ch.lower, v - 5)])
+                onMoved: (v) => page.ch.call("SetLimits", [v, Math.min(page.safeLower, v - 5)])
             }
         }
 
@@ -210,16 +232,17 @@ Column {
             title: "Возобновлять ниже"
             subtitle: "Нижний порог повторного старта заряда"
             PrilivStepper {
-                value: page.ch.lower
+                value: page.safeLower
                 from: 20
-                to: Math.max(25, page.ch.upper - 5)
+                to: Math.max(25, page.safeUpper - 5)
                 step: 5
                 unit: "%"
-                onMoved: (v) => page.ch.call("SetLimits", [page.ch.upper, v])
+                onMoved: (v) => page.ch.call("SetLimits", [page.safeUpper, v])
             }
         }
 
         PrilivChip {
+            visible: page.ch.mode !== "off"
             icon: "battery_charging_full"
             text: page.ch.fullOnce ? "До 100% один раз · Отменить" : "Зарядить до 100% один раз"
             active: page.ch.fullOnce
@@ -272,35 +295,43 @@ Column {
         badge: page.healthReady ? (page.capPct + "%") : "…"
         badgeColor: page.capPct >= 85 ? ThemePriliv.statusActive : ThemePriliv.statusWarn
 
-        Flow {
+        Grid {
             visible: page.healthReady
             width: parent.width
-            spacing: 12
+            columns: page.width >= 420 ? 2 : 1
+            columnSpacing: 12
+            rowSpacing: 12
+            readonly property real tileW: Math.floor((width - columnSpacing * (columns - 1)) / columns)
             Repeater {
                 model: page.healthReady ? [
                     { k: "Остаток ёмкости", v: page.capPct + "% (" + page.grp(page.health.fullMah) + " мА·ч)" },
                     { k: "Циклы заряда", v: String(page.health.cycles) },
-                    { k: "Сопротивление", v: page.health.resistanceMohm + " мОм" },
-                    { k: "Напряжение покоя", v: (page.health.ocvMv / 1000).toFixed(2) + " В" }
+                    { k: "Сопротивление", v: (page.health.resistanceMohm > 0) ? (page.health.resistanceMohm + " мОм") : "—" },
+                    { k: "Напряжение покоя", v: (page.health.ocvMv > 0) ? ((page.health.ocvMv / 1000).toFixed(2) + " В") : "—" }
                 ] : []
                 delegate: Rectangle {
                     required property var modelData
-                    width: Math.max(150, Math.floor((page.width - 44 - 12) / 2))
+                    width: parent.tileW
                     height: 58
                     radius: 16
                     color: ThemePriliv.surfaceRaised
                     border.width: 1
                     border.color: ThemePriliv.rimSoft
                     Column {
-                        anchors.left: parent.left; anchors.leftMargin: 14
+                        anchors.left: parent.left; anchors.right: parent.right
+                        anchors.leftMargin: 14; anchors.rightMargin: 14
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 2
                         Text {
+                            width: parent.width
+                            elide: Text.ElideRight
                             text: modelData.k
                             font.family: ThemePriliv.fontBody; font.pixelSize: 12
                             color: ThemePriliv.textSecondary
                         }
                         Text {
+                            width: parent.width
+                            elide: Text.ElideRight
                             text: modelData.v
                             font.family: ThemePriliv.fontBody; font.pixelSize: 15; font.weight: Font.Bold
                             color: ThemePriliv.textPrimary

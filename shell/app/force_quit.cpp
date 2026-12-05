@@ -375,6 +375,14 @@ void ForceQuit::kill(const QVariantList &items)
             qCInfo(lcForce, "Закрыть принудительно: %s — процессов уже нет", qPrintable(t.name));
             continue;
         }
+        // Размораживаем подгруппу перед SIGTERM, иначе замороженный процесс не сможет обработать сигнал
+        if (m_apps && t.pid > 0)
+            m_apps->freezeApp(t.pid, false);
+        for (const QByteArray &grp : t.groups) {
+            QFile f(QString::fromUtf8(grp + "/cgroup.freeze"));
+            if (f.open(QIODevice::WriteOnly))
+                f.write("0");
+        }
         QStringList who;
         for (qint64 pid : pids) {
             ::kill(pid_t(pid), SIGTERM);

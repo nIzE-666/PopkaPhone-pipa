@@ -355,10 +355,11 @@ void FilesOps::execute(Job &job)
         if (fi.isSymLink())
             return QFile::link(fi.symLinkTarget(), to);
         if (fi.isDir()) {
-            if (!QDir().mkpath(to))
-                return false;
+            // Read children BEFORE creating `to` so copying into a descendant can never recurse on newly created dirs.
             const QStringList kids = QDir(from).entryList(QDir::AllEntries | QDir::Hidden | QDir::System
                                                           | QDir::NoDotAndDotDot);
+            if (!QDir().mkpath(to))
+                return false;
             for (const QString &k : kids)
                 if (cancelled() || !copyTree(from + "/" + k, to + "/" + k))
                     return false;
@@ -400,8 +401,11 @@ void FilesOps::execute(Job &job)
         case Move:
         case Drop: {
             const bool move = job.kind == Move || (job.kind == Drop && sameDevice(src, job.dest));
-            if (QFileInfo(job.dest).absoluteFilePath().startsWith(fi.absoluteFilePath() + "/")
-                || (move && fi.absolutePath() == QFileInfo(job.dest).absoluteFilePath()))
+            const QFileInfo dstFi(job.dest);
+            const QString srcPath = fi.canonicalFilePath().isEmpty() ? fi.absoluteFilePath() : fi.canonicalFilePath();
+            const QString dstPath = dstFi.canonicalFilePath().isEmpty() ? dstFi.absoluteFilePath() : dstFi.canonicalFilePath();
+            if ((fi.isDir() && (dstPath == srcPath || dstPath.startsWith(srcPath + "/")))
+                || (move && fi.absolutePath() == dstFi.absoluteFilePath()))
                 continue;   // в саму себя или туда же, где лежит, — нечего делать
             const QString target = uniqueChild(job.dest, fi.fileName());
             if (move) {

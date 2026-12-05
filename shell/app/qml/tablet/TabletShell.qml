@@ -52,6 +52,20 @@ Item {
         triggeredOnStart: true
         onTriggered: shell.now = new Date()
     }
+    Connections {
+        target: naomiPower
+        function onDisplayOnChanged() {
+            if (naomiPower.displayOn)
+                shell.now = new Date()
+        }
+    }
+    Connections {
+        target: naomiStream
+        function onConnectedChanged() {
+            if (naomiStream.connected)
+                shell.now = new Date()
+        }
+    }
 
     // ---------- Общие Settings (те же конфиги, что и в legacy Desktop.qml) ----------
     Settings {
@@ -109,7 +123,7 @@ Item {
                   jitter: touchSettings.jitter, palm: touchSettings.palm, typing: touchSettings.typing,
                   pin: touchSettings.pin, swSide: touchSettings.swSide, swUp: touchSettings.swUp,
                   swDown: touchSettings.swDown,
-                  show: shell.settingsWindow !== null && shell.settingsWindow.sectionId === "input" })
+                  show: false })
     }
 
     Settings {
@@ -458,6 +472,7 @@ Item {
                 homeOffsetXSpring.releaseTo(0, vx * 0.15)
                 homeRadiusSpring.releaseTo(32, 0)
                 stageOpacitySpring.releaseTo(0.0, -2.5)
+                shell.syncGestureSettling()
             } else {
                 shell.pendingGoHome = false
                 homeScaleSpring.releaseTo(1.0, 0)
@@ -465,6 +480,7 @@ Item {
                 homeOffsetYSpring.releaseTo(0, vy * 0.2)
                 homeRadiusSpring.releaseTo(0, 0)
                 stageOpacitySpring.releaseTo(1.0, 0)
+                shell.syncGestureSettling()
             }
         }
         function onQuickSwitchUpdated(dx, progress) {
@@ -485,6 +501,7 @@ Item {
             homeScaleSpring.releaseTo(1.0, 0)
             homeRadiusSpring.releaseTo(0, 0)
             stageOpacitySpring.releaseTo(1.0, 0)
+            shell.syncGestureSettling()
         }
         function onShadeStarted(side) {
             if (side === "right") {
@@ -622,6 +639,27 @@ Item {
         const tasks = naomiWM.tasks || []
         const t = tasks.find(o => o.id === id)
         return t ? (t.title || "") : ""
+    }
+
+    readonly property string activeAppIcon: {
+        if (!naomiWM || !shell.hasActiveStage)
+            return "apps"
+        const id = naomiWM.activeTaskId || naomiWM.primaryTaskId
+        const tasks = naomiWM.tasks || []
+        const t = tasks.find(o => o.id === id)
+        const key = t ? String(t.appId || t.id || "") : String(id || "")
+        if (key === "files") return "folder"
+        if (key === "web") return "public"
+        if (key === "term") return "terminal"
+        if (key === "settings") return "tune"
+        if (key === "camera") return "photo_camera"
+        if (key === "telegram") return "send"
+        if (key === "streamtube") return "smart_display"
+        if (key === "deepseek") return "auto_awesome"
+        if (key === "claude") return "smart_toy"
+        if (t && t.kind === "android") return "android"
+        if (t && t.kind === "game") return "sports_esports"
+        return "apps"
     }
 
     // Универсальный запуск встроенных / закреплённых приложений из дока и каталога
@@ -1510,35 +1548,38 @@ Item {
             GradientStop { position: 1.0; color: ThemePriliv.bgNight }
         }
     }
-    // Мягкий световой горизонт (без тяжёлых шейдерных блюров — 0% перегруза Adreno 650)
+    // Мягкий световой горизонт (только если нет пользовательских обоев, чтобы дуги не резали фото)
     Rectangle {
+        visible: wallpaperImg.status !== Image.Ready
         x: shell.portrait ? -width * 0.15 : parent.width * 0.24
         y: shell.portrait ? parent.height * 0.12 : parent.height * 0.06
         width: Math.max(parent.width, parent.height) * 0.85
         height: width * 0.52
         radius: height / 2
-        opacity: 0.34
+        opacity: 0.20
         gradient: Gradient {
             GradientStop { position: 0.0; color: ThemePriliv.horizon }
-            GradientStop { position: 0.55; color: ThemePriliv.withAlpha(ThemePriliv.horizon, 0.35) }
+            GradientStop { position: 0.55; color: ThemePriliv.withAlpha(ThemePriliv.horizon, 0.30) }
             GradientStop { position: 1.0; color: "transparent" }
         }
     }
     Rectangle {
+        visible: wallpaperImg.status !== Image.Ready
         x: parent.width * 0.44
         y: parent.height * 0.24
         width: Math.max(parent.width, parent.height) * 0.62
         height: width * 0.48
         radius: height / 2
-        opacity: 0.22
+        opacity: 0.12
         gradient: Gradient {
-            GradientStop { position: 0.0; color: ThemePriliv.withAlpha(ThemePriliv.accent, 0.35) }
-            GradientStop { position: 0.60; color: ThemePriliv.withAlpha(ThemePriliv.focus, 0.10) }
+            GradientStop { position: 0.0; color: ThemePriliv.withAlpha(ThemePriliv.accent, 0.30) }
+            GradientStop { position: 0.60; color: ThemePriliv.withAlpha(ThemePriliv.focus, 0.08) }
             GradientStop { position: 1.0; color: "transparent" }
         }
     }
     // Пользовательские обои (если выбраны в Настройках — приглушены ради контраста >= 4.5:1)
     Image {
+        id: wallpaperImg
         anchors.fill: parent
         visible: status === Image.Ready
         source: naomiFiles.desktopWallpaper
@@ -1558,7 +1599,7 @@ Item {
         clock24h: uiSettings.clock24h
         portrait: shell.portrait
         visible: !shell.hasActiveStage || homeScaleSpring.value < 0.99 || stageOpacitySpring.value < 0.99
-        opacity: shell.recentsOpen ? 0.25 : 1.0
+        opacity: (shell.recentsOpen || shell.notificationsOpen) ? 0.14 : 1.0
         scale: shell.recentsOpen ? 0.96 : 1.0
         Behavior on opacity {
             enabled: !ThemePriliv.reducedMotion
@@ -1568,7 +1609,7 @@ Item {
             enabled: !ThemePriliv.reducedMotion
             NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
         }
-        onOpenSettingsRequested: shell.openSettings("system")
+        onOpenSettingsRequested: shell.openSettings("network")
         onOpenQuickSettingsRequested: {
             shell.notificationsOpen = false
             shell.quickSettingsOpen = true
@@ -1662,15 +1703,17 @@ Item {
             visible: shell.hasActiveStage && !shell.dockPeeking && !(naomiWM && naomiWM.activeImmersive)
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
-            width: 200
-            height: 20
+            width: 220
+            height: 36
 
             Rectangle {
-                anchors.centerIn: parent
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 7
                 width: 128
                 height: 4.5
                 radius: 2.5
-                color: ThemePriliv.withAlpha(ThemePriliv.textPrimary, 0.42)
+                color: ThemePriliv.withAlpha(ThemePriliv.textPrimary, 0.45)
             }
 
             TapHandler {
@@ -1695,6 +1738,7 @@ Item {
         dateFormat: uiSettings.dateFormat
         hasActiveApp: shell.hasActiveStage
         activeAppTitle: shell.activeAppTitle
+        activeAppIcon: shell.activeAppIcon
         quickSettingsOpen: shell.quickSettingsOpen
         notificationsOpen: shell.notificationsOpen
         immersive: naomiWM ? naomiWM.activeImmersive : false
@@ -1790,6 +1834,17 @@ Item {
         reveal: notifRevealSpring.value
         portrait: shell.portrait
         onCloseRequested: shell.notificationsOpen = false
+        onNotificationActivated: (notif) => {
+            shell.notificationsOpen = false
+            const appName = String((notif && notif.appName) || "").toLowerCase()
+            if (appName.includes("telegram")) shell.launchAppById("telegram", false)
+            else if (appName.includes("browser") || appName.includes("web") || appName.includes("браузер")) shell.launchAppById("web", false)
+            else if (appName.includes("term") || appName.includes("терминал")) shell.launchAppById("term", false)
+            else if (appName.includes("file") || appName.includes("файл")) shell.launchAppById("files", false)
+            else if (appName.includes("camera") || appName.includes("камер")) shell.launchAppById("camera", false)
+            else if (appName.includes("vpn") || appName.includes("wi-fi") || appName.includes("network") || appName.includes("сеть")) shell.openSettings("network")
+            else if (appName.includes("battery") || appName.includes("батар")) shell.openSettings("battery")
+        }
     }
 
     // ---------- Слой 900: Контекстные меню браузера и терминала ----------

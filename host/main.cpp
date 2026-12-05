@@ -16,6 +16,7 @@
 #include "vdd.h"
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -35,7 +36,58 @@ uint64_t nowNs() {
                         .count());
 }
 
-std::string localLanIp() {
+std::atomic<bool> *g_quitSignal = nullptr;
+
+BOOL WINAPI consoleCtrlHandler(DWORD ctrlType) {
+    if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT
+        || ctrlType == CTRL_CLOSE_EVENT || ctrlType == CTRL_LOGOFF_EVENT
+        || ctrlType == CTRL_SHUTDOWN_EVENT) {
+        if (g_quitSignal)
+            g_quitSignal->store(true, std::memory_order_release);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+bool isPrivateIpv4(const std::string &ip) {
+    if (ip.rfind("192.168.", 0) == 0 || ip.rfind("10.", 0) == 0)
+        return true;
+    if (ip.rfind("172.", 0) == 0) {
+        size_t dot = ip.find('.', 4);
+        if (dot != std::string::npos) {
+            try {
+                int second = std::stoi(ip.substr(4, dot - 4));
+                return second >= 16 && second <= 31;
+            } catch (...) {}
+        }
+    }
+    return false;
+}
+
+std::string localLanIp(const std::string &peerIp = {}) {
+    // 1. Точный выбор интерфейса по таблице маршрутизации Windows до IP планшета (обходит WSL2/Docker/VPN!).
+    if (!peerIp.empty()) {
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s != INVALID_SOCKET) {
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons(kUdpPort);
+            if (inet_pton(AF_INET, peerIp.c_str(), &dst.sin_addr) == 1
+                && connect(s, reinterpret_cast<sockaddr *>(&dst), sizeof(dst)) == 0) {
+                sockaddr_in local{};
+                int len = sizeof(local);
+                if (getsockname(s, reinterpret_cast<sockaddr *>(&local), &len) == 0) {
+                    char buf[64] = {};
+                    if (inet_ntop(AF_INET, &local.sin_addr, buf, sizeof(buf))) {
+                        closesocket(s);
+                        return std::string(buf);
+                    }
+                }
+            }
+            closesocket(s);
+        }
+    }
+    // 2. Fallback: перебор локальных адресов (192.168/16, 10/8, 172.16/12).
     char name[256] = {};
     if (gethostname(name, sizeof(name)) != 0) return "127.0.0.1";
     addrinfo hints{}, *res = nullptr;
@@ -47,7 +99,7 @@ std::string localLanIp() {
         char buf[64] = {};
         inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf));
         std::string ip(buf);
-        if (ip.rfind("192.168.", 0) == 0 || ip.rfind("10.", 0) == 0) {
+        if (isPrivateIpv4(ip)) {
             best = ip;
             break;
         }
@@ -81,13 +133,30 @@ int safeStoi(const std::string &s, int defVal) {
     try { return std::stoi(s); } catch (...) { return defVal; }
 }
 
+bool isStrictYoutubeUrl(const std::string &url) {
+    size_t schemeEnd = url.find("://");
+    if (schemeEnd == std::string::npos) return false;
+    std::string scheme = url.substr(0, schemeEnd);
+    if (scheme != "http" && scheme != "https") return false;
+    size_t hostStart = schemeEnd + 3;
+    size_t pathStart = url.find_first_of("/?#", hostStart);
+    std::string hostPort = (pathStart == std::string::npos) ? url.substr(hostStart) : url.substr(hostStart, pathStart - hostStart);
+    if (hostPort.find('@') != std::string::npos) return false; // отклоняем userinfo-подмену хоста
+    size_t colon = hostPort.find(':');
+    std::string host = (colon == std::string::npos) ? hostPort : hostPort.substr(0, colon);
+    for (char &ch : host) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    std::string path = (pathStart == std::string::npos) ? "" : url.substr(pathStart);
+    if (host == "youtu.be")
+        return path.size() > 1 && path[0] == '/';
+    if (host == "youtube.com" || host == "www.youtube.com" || host == "m.youtube.com")
+        return path.rfind("/watch", 0) == 0 || path.rfind("/shorts/", 0) == 0 || path.rfind("/live/", 0) == 0;
+    return false;
+}
+
 // Для YouTube watch/shorts URL (MSE blob:) извлекаем прямой URL потока через yt-dlp (если установлен),
 // чтобы не передавать HTML-страницу напрямую в GStreamer playbin на планшете.
 std::string resolvePlayableUrl(const std::string &url) {
-    bool isYoutube = url.find("youtube.com/watch") != std::string::npos
-                  || url.find("youtu.be/") != std::string::npos
-                  || url.find("youtube.com/shorts/") != std::string::npos;
-    if (!isYoutube)
+    if (!isStrictYoutubeUrl(url))
         return url;
     // Базовая защита от инъекции аргументов в командную строку
     if (url.find('"') != std::string::npos || url.find('\n') != std::string::npos || url.find('\r') != std::string::npos)
@@ -97,26 +166,32 @@ std::string resolvePlayableUrl(const std::string &url) {
     if (!CreatePipe(&rPipe, &wPipe, &sa, 0))
         return {};
     SetHandleInformation(rPipe, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nulErr = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     STARTUPINFOA si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     si.hStdOutput = wPipe;
-    si.hStdError = wPipe;
+    si.hStdError = (nulErr != INVALID_HANDLE_VALUE) ? nulErr : wPipe;
     PROCESS_INFORMATION pi{};
-    std::string cmd = "yt-dlp -f \"best[ext=mp4]/best\" -g --no-playlist \"" + url + "\"";
+    std::string cmd = "yt-dlp -f \"best[ext=mp4]/best\" -g --no-playlist -- \"" + url + "\"";
     bool ok = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) != 0;
     CloseHandle(wPipe);
+    if (nulErr != INVALID_HANDLE_VALUE) CloseHandle(nulErr);
     std::string out;
     if (ok) {
+        // Читаем stdout параллельно с работой yt-dlp (исключает 4 КБ pipe deadlock!).
+        std::thread reader([&] {
+            char buf[4096];
+            DWORD got = 0;
+            while (out.size() < 65536 && ReadFile(rPipe, buf, sizeof(buf), &got, nullptr) && got > 0)
+                out.append(buf, got);
+        });
         if (WaitForSingleObject(pi.hProcess, 6000) == WAIT_TIMEOUT)
             TerminateProcess(pi.hProcess, 1);
-        char buf[4096];
-        DWORD got = 0;
-        while (ReadFile(rPipe, buf, sizeof(buf), &got, nullptr) && got > 0)
-            out.append(buf, got);
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
+        if (reader.joinable()) reader.join();
     }
     CloseHandle(rPipe);
     // Берём первую строку, начинающуюся с http:// или https://
@@ -198,7 +273,9 @@ int main(int argc, char **argv) {
     std::mutex shapeMutex;
     std::unordered_map<uint64_t, std::vector<uint8_t>> shapeCache;
 
+    std::mutex helloMutex;
     auto sendHello = [&] {
+        std::lock_guard<std::mutex> hg(helloMutex);
         const int cw = capture.width();
         const int ch = capture.height();
         if (cw <= 0 || ch <= 0) return; // не шлём преждевременный Hello с width=0 до инициализации capture+encoder
@@ -319,6 +396,7 @@ int main(int argc, char **argv) {
                 forceKey.store(true);
                 emitEvent("{\"event\":\"connected\",\"route\":\"" + jsonEscape(route) + "\"}");
             } else {
+                input.onDisconnected();
                 emitEvent("{\"event\":\"disconnected\",\"route\":\"disconnected\"}");
             }
         });
@@ -354,7 +432,14 @@ int main(int argc, char **argv) {
     icb.onSharedFocusChanged = [&](bool active) {
         if (active) {
             std::string clip = WinInputEngine::getClipboardUtf8();
-            if (!clip.empty() && clip.size() < 65536) {
+            const size_t maxClip = transport.isUsbConnected() ? 65535 : 1180;
+            if (clip.size() > maxClip) {
+                size_t cut = maxClip;
+                while (cut > 0 && (uint8_t(clip[cut]) & 0xC0) == 0x80)
+                    --cut;
+                clip.resize(cut);
+            }
+            if (!clip.empty()) {
                 std::vector<uint8_t> b(1 + clip.size());
                 b[0] = 0;
                 std::memcpy(b.data() + 1, clip.data(), clip.size());
@@ -367,23 +452,30 @@ int main(int argc, char **argv) {
     input.startHooks(std::move(icb));
 
     // Локальный сервер PopkaTV (YouTube Chrome extension + локальные файлы)
+    // Асинхронная очередь resolvePlayableUrl, чтобы yt-dlp не блокировал apiLoop (/timeline, /stop).
+    std::atomic<uint32_t> castReqSeq{0};
     CastServer::Callbacks ccb;
     ccb.onOpen = [&](const CastRequest &cr) {
-        std::string playUrl = resolvePlayableUrl(cr.url);
-        if (playUrl.empty()) {
-            emitEvent("{\"event\":\"cast_error\",\"reason\":\"yt-dlp unavailable or stream not extractable\"}");
-            return;
-        }
-        uint32_t sid = ++movieSid;
-        std::vector<uint8_t> b(25 + playUrl.size());
-        wr32(b.data() + 0, sid);
-        wr64(b.data() + 4, uint64_t(cr.mediaUs));
-        wr32(b.data() + 12, uint32_t(cr.rateMilli));
-        wr64(b.data() + 16, nowNs());
-        b[24] = cr.localAudio ? 1 : 0;
-        std::memcpy(b.data() + 25, playUrl.data(), playUrl.size());
-        transport.sendControl(MovieOpen, b.data(), b.size());
-        emitEvent("{\"event\":\"cast_open\",\"url\":\"" + jsonEscape(playUrl) + "\"}");
+        const uint32_t seq = ++castReqSeq;
+        std::thread([&, cr, seq] {
+            std::string playUrl = resolvePlayableUrl(cr.url);
+            if (quit.load() || castReqSeq.load() != seq)
+                return;
+            if (playUrl.empty()) {
+                emitEvent("{\"event\":\"cast_error\",\"reason\":\"yt-dlp unavailable or stream not extractable\"}");
+                return;
+            }
+            uint32_t sid = ++movieSid;
+            std::vector<uint8_t> b(25 + playUrl.size());
+            wr32(b.data() + 0, sid);
+            wr64(b.data() + 4, uint64_t(cr.mediaUs));
+            wr32(b.data() + 12, uint32_t(cr.rateMilli));
+            wr64(b.data() + 16, nowNs());
+            b[24] = cr.localAudio ? 1 : 0;
+            std::memcpy(b.data() + 25, playUrl.data(), playUrl.size());
+            transport.sendControl(MovieOpen, b.data(), b.size());
+            emitEvent("{\"event\":\"cast_open\",\"url\":\"" + jsonEscape(playUrl) + "\"}");
+        }).detach();
     };
     ccb.onTimeline = [&](int64_t mediaUs, int32_t rateMilli) {
         uint8_t b[24];
@@ -399,7 +491,7 @@ int main(int argc, char **argv) {
         transport.sendControl(MovieStop, b, sizeof(b));
         forceKey.store(true);
     };
-    castServer.start(localLanIp(), std::move(ccb));
+    castServer.start(localLanIp(wifiHost), std::move(ccb));
 
     // Аудио WASAPI Loopback -> pipa (режем на <=240 кадров = 960 Б, чтобы укладываться в 1500 Б MTU на Wi-Fi UDP!)
     std::atomic<uint32_t> audioSeq{0};
@@ -496,13 +588,30 @@ int main(int argc, char **argv) {
               + ",\"hz\":" + std::to_string(mon.hz) + ",\"castPort\":47205}");
 
     // Главный цикл захвата DXGI -> аппаратный кодер -> USB/Wi-Fi
+    g_quitSignal = &quit;
+    SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
+
     uint32_t frameId = 0;
     bool captureReady = false;
     bool encoderReady = false;
+    int capFailStreak = 0;
     CapturedFrame capFrame;
     EncodedPacket encPkt;
 
     while (!quit.load(std::memory_order_relaxed)) {
+        // Если хост стартовал в режиме --shared-only, а затем пользователь переключил режим в 2-й монитор,
+        // динамически подключаем виртуальный Parsec VDD.
+        if (streamingDisplay.load() && useVdd && !vdd.isVirtualActive()) {
+            if (vdd.attach(reqW, reqH, reqHz)) {
+                mon = vdd.targetMonitor();
+                input.setTargetMonitorRect(mon.rect);
+                capture.shutdown();
+                encoder.close();
+                captureReady = encoderReady = false;
+                capFailStreak = 0;
+            }
+        }
+
         // Динамический поворот виртуального монитора вслед за поворотом pipa (unrotated portrait/landscape mode -> DXGI 100% валиден)
         int wantPort = pendingPortrait.exchange(-1);
         if (wantPort >= 0 && vdd.isVirtualActive()) {
@@ -524,10 +633,24 @@ int main(int argc, char **argv) {
         if (!captureReady) {
             captureReady = capture.init(mon.deviceName);
             if (!captureReady) {
-                std::fprintf(stderr, "capture.init failed for target monitor, retrying...\n");
+                ++capFailStreak;
+                std::fprintf(stderr, "capture.init failed for target monitor (%d), retrying...\n", capFailStreak);
+                if (capFailStreak >= 3) {
+                    capFailStreak = 0;
+                    // После сна ПК или смены топологии мониторов пересканируем/переподключаем VDD.
+                    if (useVdd) {
+                        vdd.detach();
+                        vdd.attach(reqW, reqH, reqHz);
+                        mon = vdd.targetMonitor();
+                    } else if (!VirtualDisplay::findVirtualOrSecondaryMonitor(mon)) {
+                        mon = VirtualDisplay::primaryMonitor();
+                    }
+                    input.setTargetMonitorRect(mon.rect);
+                }
                 Sleep(300);
                 continue;
             }
+            capFailStreak = 0;
             input.setTargetMonitorRect(capture.desktopRect());
         }
 
@@ -552,28 +675,50 @@ int main(int argc, char **argv) {
 
         // 1. Отправляем курсор немедленно (мимо очереди видеокадров!)
         if (capFrame.cursor.updated) {
+            uint64_t sentShapeId = capFrame.cursor.shapeId;
             if (capFrame.cursor.shapeChanged && !capFrame.cursor.shapeBgra.empty()) {
-                // Ограничиваем размер растра формы курсора по UDP (во избежание WSAEMSGSIZE >64 КБ).
-                const bool fitsTransport = transport.isUsbConnected() || capFrame.cursor.shapeBgra.size() <= 16384;
+                uint16_t sw = capFrame.cursor.shapeW;
+                uint16_t sh = capFrame.cursor.shapeH;
+                int16_t hx = capFrame.cursor.hotX;
+                int16_t hy = capFrame.cursor.hotY;
+                std::vector<uint8_t> bgra = capFrame.cursor.shapeBgra;
+                // По Wi-Fi UDP уменьшаем HiDPI-курсоры (>64x64) в 2x, чтобы уложиться в 16 КБ без потери формы.
+                while (!transport.isUsbConnected() && bgra.size() > 16384 && sw >= 2 && sh >= 2) {
+                    const uint16_t nw = sw / 2;
+                    const uint16_t nh = sh / 2;
+                    std::vector<uint8_t> small(size_t(nw) * size_t(nh) * 4);
+                    for (uint16_t y = 0; y < nh; ++y) {
+                        for (uint16_t x = 0; x < nw; ++x) {
+                            const size_t si = (size_t(y * 2) * sw + size_t(x * 2)) * 4;
+                            const size_t di = (size_t(y) * nw + size_t(x)) * 4;
+                            std::memcpy(&small[di], &bgra[si], 4);
+                        }
+                    }
+                    sw = nw; sh = nh; hx /= 2; hy /= 2;
+                    bgra = std::move(small);
+                }
+                const bool fitsTransport = transport.isUsbConnected() || bgra.size() <= 16384;
                 if (fitsTransport) {
-                    std::vector<uint8_t> sb(17 + capFrame.cursor.shapeBgra.size());
-                    wr64(sb.data() + 0, capFrame.cursor.shapeId);
-                    wr16(sb.data() + 8, capFrame.cursor.shapeW);
-                    wr16(sb.data() + 10, capFrame.cursor.shapeH);
-                    wr16(sb.data() + 12, uint16_t(capFrame.cursor.hotX));
-                    wr16(sb.data() + 14, uint16_t(capFrame.cursor.hotY));
+                    std::vector<uint8_t> sb(17 + bgra.size());
+                    wr64(sb.data() + 0, sentShapeId);
+                    wr16(sb.data() + 8, sw);
+                    wr16(sb.data() + 10, sh);
+                    wr16(sb.data() + 12, uint16_t(hx));
+                    wr16(sb.data() + 14, uint16_t(hy));
                     sb[16] = 0; // BGRA
-                    std::memcpy(sb.data() + 17, capFrame.cursor.shapeBgra.data(), capFrame.cursor.shapeBgra.size());
+                    std::memcpy(sb.data() + 17, bgra.data(), bgra.size());
                     transport.sendControl(Shape, sb.data(), sb.size());
                     std::lock_guard<std::mutex> g(shapeMutex);
                     if (shapeCache.size() > 64) shapeCache.clear();
-                    shapeCache[capFrame.cursor.shapeId] = std::move(sb);
+                    shapeCache[sentShapeId] = std::move(sb);
+                } else {
+                    sentShapeId = 0;
                 }
             }
             uint8_t cb[18];
             wrF32(cb + 0, capFrame.cursor.normX);
             wrF32(cb + 4, capFrame.cursor.normY);
-            wr64(cb + 8, capFrame.cursor.shapeId);
+            wr64(cb + 8, sentShapeId);
             cb[16] = capFrame.cursor.visible ? 1 : 0;
             cb[17] = 0;
             transport.sendControl(Cursor, cb, sizeof(cb));

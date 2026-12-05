@@ -376,14 +376,24 @@ int main(int argc, char **argv)
     streamService.attach(window, profile.tablet ? &desktop : nullptr, stats.sceneRotation());
     if (profile.tablet) {
         displayRx.start();
-        QObject::connect(&stats, &DisplayStats::sceneRotationChanged, &desktop, [&] {
+        const auto pushRxRotation = [&] {
+            const bool port = (stats.sceneRotation() % 180) == 0;
+            const int relRot = (stats.sceneRotation() - profile.landscapeRotation + 360) % 360;
+            displayRx.sendRotation(relRot, port ? 900 : 1440, port ? 1440 : 900);
+        };
+        QObject::connect(&stats, &DisplayStats::sceneRotationChanged, &desktop, [&desktop, &streamService, &touchPipeline, &rotationAnimator, &stats, pushRxRotation] {
             desktop.setSceneRotation(stats.sceneRotation());
             streamService.setNativeRotation(stats.sceneRotation());
             touchPipeline.setSceneRotation(stats.sceneRotation());
             rotationAnimator.setTargetRotation(stats.sceneRotation());
-            const bool port = (stats.sceneRotation() % 180) == 0;
-            const int relRot = (stats.sceneRotation() - profile.landscapeRotation + 360) % 360;
-            displayRx.sendRotation(relRot, port ? 900 : 1440, port ? 1440 : 900);
+            pushRxRotation();
+        });
+        QObject::connect(&displayRx, &popkalink::DisplayRxService::stateChanged, &desktop, [&displayRx, pushRxRotation] {
+            static bool wasConnected = false;
+            const bool nowConnected = displayRx.connected();
+            if (nowConnected && !wasConnected)
+                pushRxRotation();
+            wasConnected = nowConnected;
         });
         // Общая мышь/клавиатура с Windows -> PopkaPhone OS + яркость + буфер обмена
         QObject::connect(&displayRx, &popkalink::DisplayRxService::sharedMouseEvent, &streamService,
@@ -405,11 +415,24 @@ int main(int argc, char **argv)
                              if (!autoMode)
                                  power.setBrightness(std::clamp(pct, 1, 100) / 100.0);
                          });
+        static bool ignoreRxClipboardEcho = false;
         QObject::connect(&displayRx, &popkalink::DisplayRxService::clipboardReceived, &app,
                          [](const QString &text) {
-                             if (QClipboard *cb = QGuiApplication::clipboard())
+                             if (QClipboard *cb = QGuiApplication::clipboard()) {
+                                 ignoreRxClipboardEcho = true;
                                  cb->setText(text);
+                                 ignoreRxClipboardEcho = false;
+                             }
                          });
+        if (QClipboard *cb = QGuiApplication::clipboard()) {
+            QObject::connect(cb, &QClipboard::dataChanged, &displayRx, [&displayRx, cb] {
+                if (ignoreRxClipboardEcho || !displayRx.connected())
+                    return;
+                const QString text = cb->text();
+                if (!text.isEmpty() && text.size() <= 32768)
+                    displayRx.sendClipboard(text);
+            });
+        }
     }
     QObject::connect(&streamService, &StreamService::activity, &power, &Power::activity);
     // Стол без зрителя (docs/WEB.md, «Без зрителя»): зритель ушёл сам — ролики браузера на паузу, через 2 минуты

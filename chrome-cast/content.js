@@ -8,9 +8,13 @@
 
   async function post(path, payload) {
     try {
+      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+        const res = await chrome.runtime.sendMessage({ type: 'popkatv_post', path, payload: payload || {} });
+        return Boolean(res && res.ok);
+      }
       const res = await fetch(API + path, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-PopkaCast-Source': 'popkatv' },
         body: JSON.stringify(payload || {}),
       });
       return res.ok;

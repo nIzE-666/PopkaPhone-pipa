@@ -18,7 +18,7 @@ Item {
     Rectangle {
         anchors.fill: parent
         radius: 3
-        visible: (area.containsMouse || b.active) && b.enabled_
+        visible: (area.containsMouse || area.pressed || b.active) && b.enabled_
         color: b.danger ? Qt.rgba(217 / 255, 112 / 255, 95 / 255, area.pressed ? 0.26 : 0.18)
                         : DeskStyle.amberA(area.pressed ? 0.22 : b.active ? 0.18 : 0.16)
     }
@@ -27,7 +27,7 @@ Item {
         kind: b.glyph
         unit: b.unit
         line: b.line
-        color: !b.enabled_ ? DeskStyle.dim : area.containsMouse ? (b.danger ? DeskStyle.bad : DeskStyle.text) : b.active ? DeskStyle.amber : DeskStyle.muted
+        color: !b.enabled_ ? DeskStyle.dim : (area.containsMouse || area.pressed) ? (b.danger ? DeskStyle.bad : DeskStyle.text) : b.active ? DeskStyle.amber : DeskStyle.muted
     }
     MouseArea {
         id: area

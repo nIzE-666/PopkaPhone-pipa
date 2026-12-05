@@ -33,6 +33,8 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -348,6 +350,7 @@ struct StreamService::Shared {
     std::vector<std::tuple<std::string, std::string, bool>> wakes;
     uint64_t drops = 0;         // кадры оболочки, на которые не нашлось свободного буфера
     int64_t lastCaptureUs = 0;
+    bool forceCapture = false;  // принудительный захват при stream::KeyFrame (обходит nextCaptureUs)
     int wakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     void wake()
     {
@@ -515,11 +518,13 @@ void StreamService::capture(int source)
     }
     if (!s.running)
         return;
-    if (s.captureIntervalUs > 0 && s.nextCaptureUs > 0) {
+    const bool forced = s.forceCapture;
+    if (!forced && s.captureIntervalUs > 0 && s.nextCaptureUs > 0) {
         const int64_t slackUs = std::min<int64_t>(s.captureIntervalUs / 3, 4500);
         if (nowUs() + slackUs < s.nextCaptureUs)
             return;
     }
+    s.forceCapture = false;
     int slot = -1;
     for (int i = 0; i < int(s.freeSlot.size()); ++i)
         if (s.freeSlot[i]) {
@@ -1637,9 +1642,10 @@ void StreamService::Worker::sendUdpFragment(const sockaddr_in &peer, const std::
     if (offset >= f.payload.size())
         return;
     const size_t chunkLen = std::min(stream::kUdpMaxPayload, f.payload.size() - offset);
-    uint8_t pkt[stream::kUdpVideoHeader + stream::kUdpMaxPayload];
+    uint8_t pkt[stream::kUdpVideoHeader + stream::kUdpMaxPayload + 16];
+    // Шифрованный формат 'N','E' (AES-128-GCM, ключ = token[0..15] из аутентифицированного SSH UdpOffer).
     pkt[0] = 'N';
-    pkt[1] = 'U';
+    pkt[1] = 'E';
     memcpy(pkt + 2, token.data(), 4);
     pkt[6] = uint8_t(f.frameId);
     pkt[7] = uint8_t(f.frameId >> 8);
@@ -1654,10 +1660,38 @@ void StreamService::Worker::sendUdpFragment(const sockaddr_in &peer, const std::
         pkt[15 + i] = uint8_t(f.captureUs >> (8 * i));
         pkt[23 + i] = uint8_t(f.encodedUs >> (8 * i));
     }
-    memcpy(pkt + stream::kUdpVideoHeader, f.payload.data() + offset, chunkLen);
+    uint8_t nonce[12];
+    memcpy(nonce, token.data() + 4, 4);
+    nonce[4] = uint8_t(f.frameId);
+    nonce[5] = uint8_t(f.frameId >> 8);
+    nonce[6] = uint8_t(f.frameId >> 16);
+    nonce[7] = uint8_t(f.frameId >> 24);
+    nonce[8] = uint8_t(fragIdx);
+    nonce[9] = uint8_t(fragIdx >> 8);
+    nonce[10] = 0x00;
+    nonce[11] = 0x01;
+
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx)
+        return;
+    int outLen = 0, finLen = 0;
+    const bool ok = EVP_EncryptInit_ex(ctx, EVP_aes_128_gcm(), nullptr, nullptr, nullptr) == 1
+                 && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, sizeof(nonce), nullptr) == 1
+                 && EVP_EncryptInit_ex(ctx, nullptr, nullptr, token.data(), nonce) == 1
+                 && EVP_EncryptUpdate(ctx, nullptr, &outLen, pkt, int(stream::kUdpVideoHeader)) == 1
+                 && EVP_EncryptUpdate(ctx, pkt + stream::kUdpVideoHeader, &outLen,
+                                      f.payload.data() + offset, int(chunkLen)) == 1
+                 && EVP_EncryptFinal_ex(ctx, pkt + stream::kUdpVideoHeader + outLen, &finLen) == 1
+                 && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16,
+                                        pkt + stream::kUdpVideoHeader + outLen + finLen) == 1;
+    EVP_CIPHER_CTX_free(ctx);
+    if (!ok)
+        return;
+
+    const size_t totalLen = stream::kUdpVideoHeader + size_t(outLen + finLen) + 16;
     ssize_t rc;
     do {
-        rc = ::sendto(m_udpFd, pkt, stream::kUdpVideoHeader + chunkLen, MSG_DONTWAIT,
+        rc = ::sendto(m_udpFd, pkt, totalLen, MSG_DONTWAIT,
                       reinterpret_cast<const sockaddr *>(&peer), sizeof peer);
     } while (rc < 0 && errno == EINTR);
 }
@@ -1686,13 +1720,34 @@ void StreamService::Worker::readUdp()
                                      reinterpret_cast<sockaddr *>(&peer), &peerLen);
         if (n <= 0)
             break;
-        if (n == 18 && buf[0] == 'N' && buf[1] == 'H') {
+        const bool isAuthHello = (n == 30 && buf[0] == 'N' && buf[1] == 'A');
+        const bool isLegacyHello = (n == 18 && buf[0] == 'N' && buf[1] == 'H');
+        if (isAuthHello || isLegacyHello) {
             for (Path &p : m_paths) {
                 if (!p.joined || p.direct || !p.udpOffered)
                     continue;
+                // Запрещаем перехват активной UDP-сессии с другого IP-адреса!
+                if (p.udpActive && p.udpPeer.sin_addr.s_addr != peer.sin_addr.s_addr)
+                    continue;
                 uint8_t diff = 0;
-                for (size_t k = 0; k < 16; ++k)
-                    diff |= buf[2 + k] ^ p.udpToken[k];
+                if (isAuthHello) {
+                    if (memcmp(buf + 2, p.udpToken.data(), 4) != 0)
+                        continue;
+                    uint8_t macMsg[10];
+                    macMsg[0] = 'N';
+                    macMsg[1] = 'A';
+                    memcpy(macMsg + 2, buf + 6, 8);
+                    uint8_t digest[32];
+                    unsigned int dlen = 0;
+                    if (!HMAC(EVP_sha256(), p.udpToken.data(), int(p.udpToken.size()),
+                              macMsg, sizeof(macMsg), digest, &dlen) || dlen < 16)
+                        continue;
+                    for (size_t k = 0; k < 16; ++k)
+                        diff |= buf[14 + k] ^ digest[k];
+                } else {
+                    for (size_t k = 0; k < 16; ++k)
+                        diff |= buf[2 + k] ^ p.udpToken[k];
+                }
                 if (diff != 0)
                     continue;
                 const bool newlyActive = !p.udpActive;
@@ -1704,7 +1759,7 @@ void StreamService::Worker::readUdp()
                         it = it->video && it->sent == 0 ? p.out.erase(it) : it + 1;
                     if (wantKey(p))
                         post([svc = m_service] { svc->requestFrame(); });
-                    qCInfo(lcStream, "Wi-Fi UDP медиаканал активен (клиент :%u)", ntohs(peer.sin_port));
+                    qCInfo(lcStream, "Wi-Fi UDP медиаканал активен (AES-128-GCM, клиент :%u)", ntohs(peer.sin_port));
                 }
                 break;
             }
@@ -3481,6 +3536,10 @@ void StreamService::Worker::handle(size_t i, uint8_t type, const uint8_t *p, siz
     case stream::KeyFrame:
         if (m_encoding) {
             m_enc.requestKeyFrame();
+            {
+                std::lock_guard<std::mutex> g(m_s->m);
+                m_s->forceCapture = true;
+            }
             post([svc = m_service] { svc->requestFrame(); });
         }
         break;

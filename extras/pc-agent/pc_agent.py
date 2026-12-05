@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -103,7 +104,35 @@ def ensure_token(token_path: Optional[Path] = None, env_token: Optional[str] = N
         os.chmod(path, 0o600)
     except OSError:
         pass
+    if os.name == "nt":
+        user = os.environ.get("USERNAME", "").strip()
+        if user:
+            try:
+                subprocess.run(
+                    ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
+                    capture_output=True,
+                    timeout=5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    check=False,
+                )
+            except Exception:
+                pass
     return generated, path, True
+
+
+def is_loopback_ip(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address((ip_str or "").strip())
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback
+
+
+def compute_request_signature(token: str, method: str, path: str, ts: str, nonce: str, body: bytes = b"") -> str:
+    msg = f"{method.upper()}\n{path}\n{ts}\n{nonce}\n".encode("utf-8") + (body or b"")
+    return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
 def is_allowed_client_ip(ip_str: str) -> bool:
@@ -159,7 +188,8 @@ def _filetime_to_int(ft: _FILETIME) -> int:
 class WindowsSystemExecutor:
     """Executes telemetry, screenshot, and control actions on Windows via ctypes & PowerShell."""
 
-    def __init__(self) -> None:
+    def __init__(self, allow_run_cmd: bool = False) -> None:
+        self.allow_run_cmd = bool(allow_run_cmd)
         self._cpu_lock = threading.Lock()
         self._prev_times: Optional[Tuple[int, int, int]] = None
 
@@ -403,6 +433,8 @@ class WindowsSystemExecutor:
             return {"ok": True, "action": action, "message": f"Ссылка открыта в браузере ПК: {url}"}
 
         if action == "run_cmd":
+            if not getattr(self, "allow_run_cmd", False):
+                raise PermissionError("Action 'run_cmd' is disabled (start pc_agent.py with --allow-run-cmd to enable)")
             cmd = str(params.get("cmd") or "").strip()
             if not cmd:
                 raise ValueError("Missing 'cmd' parameter")
@@ -436,6 +468,7 @@ class WindowsSystemExecutor:
 
 class MyPCHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+    daemon_threads = True
 
     def __init__(
         self,
@@ -443,15 +476,54 @@ class MyPCHTTPServer(ThreadingHTTPServer):
         token: str,
         executor: Any,
         ip_validator: Any = is_allowed_client_ip,
+        allow_legacy_token: bool = False,
+        max_concurrent: int = 16,
     ) -> None:
         self.expected_token = token
         self.executor = executor
         self.ip_validator = ip_validator
+        self.allow_legacy_token = bool(allow_legacy_token)
+        self._conn_sem = threading.BoundedSemaphore(max(1, int(max_concurrent)))
+        self._nonce_lock = threading.Lock()
+        self._seen_nonces: Dict[str, float] = {}
         super().__init__(server_address, MyPCRequestHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+    def check_and_record_nonce(self, nonce: str, now_ts: float) -> bool:
+        if not nonce or len(nonce) > 128:
+            return False
+        with self._nonce_lock:
+            cutoff = now_ts - 120.0
+            if len(self._seen_nonces) > 2048:
+                self._seen_nonces = {k: v for k, v in self._seen_nonces.items() if v >= cutoff}
+            if nonce in self._seen_nonces and self._seen_nonces[nonce] >= cutoff:
+                return False
+            self._seen_nonces[nonce] = now_ts
+            return True
 
 
 class MyPCRequestHandler(BaseHTTPRequestHandler):
     server: MyPCHTTPServer
+    timeout = 10.0
+
+    def setup(self) -> None:
+        self.request.settimeout(self.timeout)
+        super().setup()
 
     def log_message(self, fmt: str, *args: Any) -> None:
         logger.info("%s - %s", self.client_address[0], fmt % args)
@@ -473,25 +545,50 @@ class MyPCRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _authorize(self) -> bool:
+    def _authorize(self, method: str, path: str, raw_body: bytes = b"") -> bool:
         client_ip = self.client_address[0]
         if not self.server.ip_validator(client_ip):
             logger.warning("Rejected non-LAN client IP: %s", client_ip)
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Forbidden: client IP outside LAN"})
             return False
 
-        provided = (self.headers.get("X-Pipa-Token") or "").strip()
-        if not provided or not hmac.compare_digest(provided, self.server.expected_token):
-            logger.warning("Unauthorized request from %s (invalid X-Pipa-Token)", client_ip)
-            self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: invalid X-Pipa-Token"})
-            return False
+        sig = (self.headers.get("X-Pipa-Signature") or "").strip().lower()
+        ts_hdr = (self.headers.get("X-Pipa-Timestamp") or "").strip()
+        nonce = (self.headers.get("X-Pipa-Nonce") or "").strip()
+        if sig and ts_hdr and nonce:
+            try:
+                ts_val = int(ts_hdr)
+            except ValueError:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: invalid timestamp"})
+                return False
+            now_ts = time.time()
+            if abs(now_ts - ts_val) > 60:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: expired timestamp"})
+                return False
+            expected = compute_request_signature(self.server.expected_token, method, path, ts_hdr, nonce, raw_body)
+            if not hmac.compare_digest(sig, expected):
+                logger.warning("Unauthorized HMAC signature from %s", client_ip)
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: invalid HMAC signature"})
+                return False
+            if not self.server.check_and_record_nonce(nonce, now_ts):
+                logger.warning("Replayed HMAC nonce from %s", client_ip)
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: replayed nonce"})
+                return False
+            return True
 
-        return True
+        provided = (self.headers.get("X-Pipa-Token") or "").strip()
+        if provided and (self.server.allow_legacy_token or is_loopback_ip(client_ip)):
+            if hmac.compare_digest(provided, self.server.expected_token):
+                return True
+
+        logger.warning("Unauthorized request from %s (missing valid HMAC signature)", client_ip)
+        self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: valid HMAC signature required"})
+        return False
 
     def do_GET(self) -> None:
-        if not self._authorize():
-            return
         path = self.path.split("?", 1)[0]
+        if not self._authorize("GET", path):
+            return
 
         if path == "/health":
             self._send_json(
@@ -531,7 +628,7 @@ class MyPCRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint: {path}"})
 
-    def _read_json_body(self) -> Optional[Dict[str, Any]]:
+    def _read_raw_body(self) -> Optional[bytes]:
         try:
             content_len = int(self.headers.get("Content-Length") or "0")
         except ValueError:
@@ -542,7 +639,17 @@ class MyPCRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid or oversized JSON body"})
             return None
 
-        raw = self.rfile.read(content_len)
+        try:
+            raw = self.rfile.read(content_len)
+        except socket.timeout:
+            self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"ok": False, "error": "Request body read timed out"})
+            return None
+        if len(raw) != content_len:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Incomplete request body"})
+            return None
+        return raw
+
+    def _parse_json_body(self, raw: bytes) -> Optional[Dict[str, Any]]:
         try:
             body = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -555,14 +662,22 @@ class MyPCRequestHandler(BaseHTTPRequestHandler):
         return body
 
     def do_POST(self) -> None:
-        if not self._authorize():
-            return
         path = self.path.split("?", 1)[0]
+        client_ip = self.client_address[0]
+        if not self.server.ip_validator(client_ip):
+            logger.warning("Rejected non-LAN client IP: %s", client_ip)
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Forbidden: client IP outside LAN"})
+            return
+        raw = self._read_raw_body()
+        if raw is None:
+            return
+        if not self._authorize("POST", path, raw):
+            return
         if path not in ("/action", "/clipboard"):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint: {path}"})
             return
 
-        body = self._read_json_body()
+        body = self._parse_json_body(raw)
         if body is None:
             return
 
@@ -590,6 +705,8 @@ class MyPCRequestHandler(BaseHTTPRequestHandler):
         try:
             result = self.server.executor.perform_action(action, body)
             self._send_json(HTTPStatus.OK, result)
+        except PermissionError as exc:
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
         except subprocess.TimeoutExpired:
@@ -604,11 +721,19 @@ def create_server(
     token: Optional[str] = None,
     executor: Optional[Any] = None,
     ip_validator: Any = is_allowed_client_ip,
+    allow_run_cmd: bool = False,
+    allow_legacy_token: bool = False,
 ) -> MyPCHTTPServer:
     if token is None:
         token, _, _ = ensure_token()
-    exec_impl = executor if executor is not None else WindowsSystemExecutor()
-    return MyPCHTTPServer((host, int(port)), token=token, executor=exec_impl, ip_validator=ip_validator)
+    exec_impl = executor if executor is not None else WindowsSystemExecutor(allow_run_cmd=allow_run_cmd)
+    return MyPCHTTPServer(
+        (host, int(port)),
+        token=token,
+        executor=exec_impl,
+        ip_validator=ip_validator,
+        allow_legacy_token=allow_legacy_token,
+    )
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -617,6 +742,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Listen port (default: {DEFAULT_PORT})")
     parser.add_argument("--token-file", type=Path, default=None, help="Path to shared token file")
     parser.add_argument("--print-token", action="store_true", help="Print token and exit")
+    parser.add_argument("--allow-run-cmd", action="store_true", help="Allow remote PowerShell run_cmd actions (disabled by default)")
+    parser.add_argument("--allow-legacy-token", action="store_true", help="Allow plaintext X-Pipa-Token over non-loopback LAN (not recommended)")
     return parser.parse_args(argv)
 
 
@@ -632,8 +759,14 @@ def main(argv: Optional[list[str]] = None) -> None:
     else:
         logger.info("Loaded X-Pipa-Token from %s", token_path)
 
-    server = create_server(host=args.host, port=args.port, token=token)
-    logger.info("Listening on http://%s:%d (LAN-only + X-Pipa-Token)", args.host, args.port)
+    server = create_server(
+        host=args.host,
+        port=args.port,
+        token=token,
+        allow_run_cmd=args.allow_run_cmd,
+        allow_legacy_token=args.allow_legacy_token,
+    )
+    logger.info("Listening on http://%s:%d (LAN-only + HMAC-SHA256 auth)", args.host, args.port)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

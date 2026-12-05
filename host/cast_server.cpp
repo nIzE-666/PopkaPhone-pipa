@@ -189,15 +189,23 @@ void CastServer::stop() {
     if (apiS != ~uintptr_t(0)) closesocket(SOCKET(apiS));
     uintptr_t medS = m_mediaListen.exchange(~uintptr_t(0));
     if (medS != ~uintptr_t(0)) closesocket(SOCKET(medS));
+    // Немедленно разрываем все активные клиентские медиа-сокеты ДО join(), чтобы stop() не вешал выход хоста до vdd.detach().
+    {
+        std::lock_guard<std::mutex> g(m_workersMutex);
+        for (uintptr_t sock : m_activeMediaSocks) {
+            shutdown(SOCKET(sock), SD_BOTH);
+            closesocket(SOCKET(sock));
+        }
+    }
     if (m_apiThread.joinable()) m_apiThread.join();
     if (m_mediaThread.joinable()) m_mediaThread.join();
-    std::vector<std::thread> workers;
+    std::vector<MediaWorker> workers;
     {
         std::lock_guard<std::mutex> g(m_workersMutex);
         workers.swap(m_mediaWorkers);
     }
-    for (auto &t : workers) {
-        if (t.joinable()) t.join();
+    for (auto &w : workers) {
+        if (w.thread.joinable()) w.thread.join();
     }
 }
 
@@ -276,7 +284,9 @@ void CastServer::handleApiClient(uintptr_t sock) {
     if (req.empty()) return;
 
     const std::string origin = findHeaderValue(hdrs, "Origin");
-    if (!isAllowedOrigin(origin)) {
+    const std::string castSrc = findHeaderValue(hdrs, "X-PopkaCast-Source");
+    const bool okOrigin = !origin.empty() ? isAllowedOrigin(origin) : (castSrc == "popkatv" || req.rfind("OPTIONS ", 0) == 0);
+    if (!okOrigin) {
         const char *r403 = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
         sendAllSock(c, r403, std::strlen(r403));
         shutdown(c, SD_SEND);
@@ -287,7 +297,8 @@ void CastServer::handleApiClient(uintptr_t sock) {
     if (!origin.empty()) {
         cors = "Access-Control-Allow-Origin: " + origin + "\r\nVary: Origin\r\n"
                "Access-Control-Allow-Methods: POST, OPTIONS\r\n"
-               "Access-Control-Allow-Headers: Content-Type\r\n";
+               "Access-Control-Allow-Headers: Content-Type, X-PopkaCast-Source\r\n"
+               "Access-Control-Allow-Private-Network: true\r\n";
     }
     cors += "Connection: close\r\n";
 
@@ -350,18 +361,40 @@ void CastServer::mediaLoop() {
     while (m_running.load(std::memory_order_relaxed)) {
         SOCKET c = accept(s, nullptr, nullptr);
         if (c == INVALID_SOCKET) break;
-        std::lock_guard<std::mutex> g(m_workersMutex);
-        // Ограничиваем накопление завершённых потоков
-        if (m_mediaWorkers.size() > 32) {
-            for (auto &t : m_mediaWorkers)
-                if (t.joinable()) t.join();
-            m_mediaWorkers.clear();
+        std::vector<std::thread> finished;
+        {
+            std::lock_guard<std::mutex> g(m_workersMutex);
+            // Собираем только уже завершившиеся потоки (без блокировки на живых потоках!).
+            for (auto it = m_mediaWorkers.begin(); it != m_mediaWorkers.end();) {
+                if (it->done && it->done->load(std::memory_order_acquire)) {
+                    finished.push_back(std::move(it->thread));
+                    it = m_mediaWorkers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (m_mediaWorkers.size() >= 16) {
+                closesocket(c);
+                continue;
+            }
+            auto doneFlag = std::make_shared<std::atomic<bool>>(false);
+            m_activeMediaSocks.insert(uintptr_t(c));
+            MediaWorker w;
+            w.done = doneFlag;
+            w.thread = std::thread([this, c, doneFlag] {
+                handleMediaClient(uintptr_t(c));
+                {
+                    std::lock_guard<std::mutex> lg(m_workersMutex);
+                    m_activeMediaSocks.erase(uintptr_t(c));
+                }
+                shutdown(c, SD_SEND);
+                closesocket(c);
+                doneFlag->store(true, std::memory_order_release);
+            });
+            m_mediaWorkers.push_back(std::move(w));
         }
-        m_mediaWorkers.emplace_back([this, c] {
-            handleMediaClient(uintptr_t(c));
-            shutdown(c, SD_SEND);
-            closesocket(c);
-        });
+        for (auto &t : finished)
+            if (t.joinable()) t.join();
     }
     if (m_mediaListen.exchange(~uintptr_t(0)) == uintptr_t(s))
         closesocket(s);
@@ -369,13 +402,18 @@ void CastServer::mediaLoop() {
 
 void CastServer::handleMediaClient(uintptr_t sock) {
     SOCKET c = SOCKET(sock);
-    DWORD t = 3000;
-    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&t), sizeof(t));
+    DWORD rcvTo = 3000;
+    DWORD sndTo = 5000;
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&rcvTo), sizeof(rcvTo));
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&sndTo), sizeof(sndTo));
+    std::string req;
     char buf[4096];
-    int n = recv(c, buf, sizeof(buf) - 1, 0);
-    if (n <= 0) return;
-    buf[n] = '\0';
-    std::string req(buf, size_t(n));
+    while (req.size() < 16384 && req.find("\r\n\r\n") == std::string::npos) {
+        int n = recv(c, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        req.append(buf, size_t(n));
+    }
+    if (req.empty()) return;
 
     // Разбираем первую строку строго: "<METHOD> <TARGET> HTTP/..."
     size_t sp1 = req.find(' ');
@@ -439,7 +477,15 @@ void CastServer::handleMediaClient(uintptr_t sock) {
                 }
             }
         }
-        start = std::clamp<int64_t>(start, 0, total - 1);
+        if (start >= total || start < 0) {
+            char r416[160];
+            int rlen = std::snprintf(r416, sizeof(r416),
+                                     "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%lld\r\n"
+                                     "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                                     (long long)total);
+            sendAllSock(c, r416, size_t(rlen));
+            return;
+        }
         end = std::clamp<int64_t>(end, start, total - 1);
     }
 

@@ -13,6 +13,7 @@ Item {
     property real maxHeight: 680
 
     signal closeRequested()
+    signal notificationActivated(var notification)
 
     onOpenChanged: {
         if (open && naomiTabletBridge)
@@ -59,10 +60,12 @@ Item {
         // Переключатель «Не беспокоить»
         Rectangle {
             Layout.alignment: Qt.AlignVCenter
-            Layout.preferredHeight: 40
-            Layout.preferredWidth: dndRow.implicitWidth + 20
+            Layout.preferredHeight: ThemePriliv.tapMin
+            Layout.preferredWidth: dndRow.implicitWidth + 24
             radius: 14
-            color: panel.dnd ? ThemePriliv.statusWarnSoft : ThemePriliv.surfaceRaised
+            scale: dndTap.pressed ? 0.96 : 1.0
+            color: dndTap.pressed ? ThemePriliv.surfacePressed
+                 : panel.dnd ? ThemePriliv.statusWarnSoft : ThemePriliv.surfaceRaised
             border.width: 1
             border.color: panel.dnd ? ThemePriliv.statusWarn : ThemePriliv.rimColor
 
@@ -88,6 +91,7 @@ Item {
             }
 
             TapHandler {
+                id: dndTap
                 onTapped: if (naomiTabletBridge) naomiTabletBridge.dnd = !naomiTabletBridge.dnd
             }
         }
@@ -96,9 +100,10 @@ Item {
         Rectangle {
             visible: panel.items.length > 0
             Layout.alignment: Qt.AlignVCenter
-            Layout.preferredWidth: 40
-            Layout.preferredHeight: 40
+            Layout.preferredWidth: ThemePriliv.tapMin
+            Layout.preferredHeight: ThemePriliv.tapMin
             radius: 14
+            scale: clearTap.pressed ? 0.96 : 1.0
             color: clearTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceRaised
             border.width: 1
             border.color: ThemePriliv.rimColor
@@ -169,6 +174,11 @@ Item {
                     onDismissed: (id) => {
                         if (naomiTabletBridge)
                             naomiTabletBridge.dismissNotification(id)
+                    }
+                    onActivated: (id) => {
+                        if (naomiTabletBridge)
+                            naomiTabletBridge.dismissNotification(id)
+                        panel.notificationActivated(modelData)
                     }
                 }
             }

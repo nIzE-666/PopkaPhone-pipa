@@ -18,16 +18,23 @@ Item {
         width: 56
         height: 32
         radius: 16
-        color: sw.checked ? ThemePriliv.accent : ThemePriliv.surfaceRaised
+        color: sw.checked
+               ? (area.pressed ? "#C8BBFF" : ThemePriliv.accent)
+               : (area.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceRaised)
         border.width: 1
-        border.color: sw.checked ? ThemePriliv.accent : ThemePriliv.rimColor
+        border.color: sw.checked ? ThemePriliv.accent : (area.pressed ? ThemePriliv.focus : ThemePriliv.rimColor)
+        scale: area.pressed ? 0.95 : 1.0
+        Behavior on scale {
+            enabled: !ThemePriliv.reducedMotion
+            NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
+        }
         Behavior on color {
             enabled: !ThemePriliv.reducedMotion
             ColorAnimation { duration: 150 }
         }
 
         Rectangle {
-            width: 24
+            width: area.pressed ? 28 : 24
             height: 24
             radius: 12
             y: 4
@@ -37,13 +44,17 @@ Item {
                 enabled: !ThemePriliv.reducedMotion
                 NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
             }
+            Behavior on width {
+                enabled: !ThemePriliv.reducedMotion
+                NumberAnimation { duration: 90 }
+            }
         }
     }
 
     MouseArea {
+        id: area
         anchors.fill: parent
         enabled: !sw.disabled
-        preventStealing: true
         onClicked: {
             if (typeof naomiHaptics !== "undefined" && naomiHaptics)
                 naomiHaptics.tap(10)

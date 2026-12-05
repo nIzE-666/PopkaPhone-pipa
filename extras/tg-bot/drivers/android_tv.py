@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import shlex
 from typing import Dict, List, Optional, Tuple
+
+ANDROID_PKG_RE = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$")
 
 
 ANDROID_KEYEVENTS: Dict[str, int] = {
@@ -82,8 +86,8 @@ def build_text_cmd(host: str, text: str, port: int = 5555) -> List[str]:
 
 
 def build_app_launch_cmd(host: str, app: str, port: int = 5555) -> List[str]:
-    pkg = ANDROID_TV_APPS.get(app.lower(), app)
-    if not pkg or any(c.isspace() or c in ";|&$`" for c in pkg):
+    pkg = ANDROID_TV_APPS.get(app.lower(), app).strip()
+    if not pkg or not ANDROID_PKG_RE.match(pkg):
         raise ValueError(f"Invalid Android package name: {app!r}")
     return [
         "adb",
@@ -101,7 +105,7 @@ def build_app_launch_cmd(host: str, app: str, port: int = 5555) -> List[str]:
 
 def build_open_url_cmd(host: str, url: str, port: int = 5555) -> List[str]:
     cleaned = url.strip()
-    if not cleaned.startswith(("http://", "https://")):
+    if not cleaned.startswith(("http://", "https://")) or any(ch in cleaned for ch in "\r\n\x00"):
         raise ValueError("URL must start with http:// or https://")
     return [
         "adb",
@@ -113,7 +117,7 @@ def build_open_url_cmd(host: str, url: str, port: int = 5555) -> List[str]:
         "-a",
         "android.intent.action.VIEW",
         "-d",
-        cleaned,
+        shlex.quote(cleaned),
     ]
 
 

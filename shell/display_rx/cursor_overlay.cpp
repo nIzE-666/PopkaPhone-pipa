@@ -81,6 +81,16 @@ void CursorOverlayItem::snapNow()
     update();
 }
 
+void CursorOverlayItem::setCursorScale(qreal scale)
+{
+    const qreal clamped = std::clamp<qreal>(scale, 0.25, 2.0);
+    if (std::abs(clamped - m_cursorScale) < 1e-4)
+        return;
+    m_cursorScale = clamped;
+    emit cursorChanged();
+    update();
+}
+
 void CursorOverlayItem::updatePosition(float normX, float normY, uint64_t shapeId,
                                        bool visible, bool localOwner, uint64_t nowNs)
 {
@@ -151,8 +161,8 @@ QSGNode *CursorOverlayItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDat
         m_shapeDirty = false;
     }
 
-    // Масштабируем курсор под логические dp планшета (0.75..1.0x от нативных пикселей формы)
-    const qreal scale = 1.0;
+    // Масштабируем растр курсора Windows пропорционально вписанному видео (fitScale)
+    const qreal scale = entry ? m_cursorScale : 1.0;
     const qreal px = m_smoothX * width() - hotX * scale;
     const qreal py = m_smoothY * height() - hotY * scale;
     node->setRect(QRectF(px, py, img.width() * scale, img.height() * scale));

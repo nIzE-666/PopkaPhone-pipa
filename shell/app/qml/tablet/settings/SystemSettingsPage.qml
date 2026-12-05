@@ -15,6 +15,18 @@ Column {
                                         ? naomiPhone.perf.profile
                                         : (naomiSystemTools.powerProfile || "balanced")
 
+    function formatTimezone(tz) {
+        const s = String(tz || "")
+        if (s === "Europe/Moscow") return "Москва (UTC+3)"
+        if (s === "Asia/Yekaterinburg") return "Екатеринбург (UTC+5)"
+        if (s === "Asia/Novosibirsk") return "Новосибирск (UTC+7)"
+        if (s === "Asia/Irkutsk") return "Иркутск (UTC+8)"
+        if (s === "Asia/Yakutsk") return "Якутск (UTC+9)"
+        if (s === "Asia/Vladivostok") return "Владивосток (UTC+10)"
+        if (s === "UTC" || s === "Etc/UTC") return "UTC"
+        return s || "—"
+    }
+
     onVisibleChanged: if (visible) naomiSystemTools.refreshSystemInfo()
     Component.onCompleted: if (visible) naomiSystemTools.refreshSystemInfo()
 
@@ -127,35 +139,43 @@ Column {
         badge: naomiSystemTools.sysInfo.ip || "Нет IP"
         badgeColor: naomiSystemTools.sysInfo.ip ? ThemePriliv.statusActive : ThemePriliv.textMuted
 
-        Flow {
+        Grid {
             width: parent.width
-            spacing: 10
+            columns: page.width >= 420 ? 2 : 1
+            columnSpacing: 10
+            rowSpacing: 10
+            readonly property real tileW: Math.floor((width - columnSpacing * (columns - 1)) / columns)
             Repeater {
                 model: [
-                    { k: "CPU / Корпус", v: (naomiSystemTools.sysInfo.cpuTemp || "—") + "° / "
-                                          + (naomiPhone.perf.skinTempC > 0 ? naomiPhone.perf.skinTempC.toFixed(1) : (naomiSystemTools.sysInfo.skinTemp || "—")) + "°C" },
+                    { k: "CPU / Корпус", v: (naomiSystemTools.sysInfo.cpuTemp || "—") + " / "
+                                          + (naomiPhone.perf.skinTempC > 0 ? naomiPhone.perf.skinTempC.toFixed(1) : (naomiSystemTools.sysInfo.skinTemp || "—")) + " °C" },
                     { k: "ZRAM", v: (naomiSystemTools.sysInfo.zramUsedMb || 0) + " / " + (naomiSystemTools.sysInfo.zramTotalMb || 0) + " МБ" },
                     { k: "Диск свободно", v: (naomiSystemTools.sysInfo.diskFreeGb || "—") + " / " + (naomiSystemTools.sysInfo.diskTotalGb || "—") + " ГБ" },
-                    { k: "Часовой пояс", v: naomiSystemTools.sysInfo.timezone || "—" }
+                    { k: "Часовой пояс", v: page.formatTimezone(naomiSystemTools.sysInfo.timezone) }
                 ]
                 delegate: Rectangle {
                     required property var modelData
-                    width: Math.max(150, Math.floor((page.width - 44 - 10) / 2))
+                    width: parent.tileW
                     height: 58
                     radius: 16
                     color: ThemePriliv.surfaceRaised
                     border.width: 1
                     border.color: ThemePriliv.rimSoft
                     Column {
-                        anchors.left: parent.left; anchors.leftMargin: 14
+                        anchors.left: parent.left; anchors.right: parent.right
+                        anchors.leftMargin: 14; anchors.rightMargin: 14
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 2
                         Text {
+                            width: parent.width
+                            elide: Text.ElideRight
                             text: modelData.k
                             font.family: ThemePriliv.fontBody; font.pixelSize: 12
                             color: ThemePriliv.textSecondary
                         }
                         Text {
+                            width: parent.width
+                            elide: Text.ElideRight
                             text: modelData.v
                             font.family: ThemePriliv.fontMono; font.pixelSize: 13; font.weight: Font.DemiBold
                             color: ThemePriliv.textPrimary

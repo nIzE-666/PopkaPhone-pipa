@@ -260,7 +260,7 @@ function createWindow() {
     useContentSize: true,
     minWidth: 180,
     minHeight: 180,
-    title: IS_WINDOWS ? 'NaomiPhone Mirror' : 'NaomiPhone',
+    title: IS_WINDOWS ? 'PopkaPhone Mirror' : 'PopkaPhone',
     backgroundColor: '#000000',
     ...(IS_WINDOWS ? { icon: windowIcon(), autoHideMenuBar: false } : {}),
     webPreferences: {
@@ -276,7 +276,7 @@ function createWindow() {
   // телефон сказал, что теперь идёт (Hello): окно — под него
   // заголовок: что смотрим и по чему идёт (кабель или Wi-Fi — окно переходит само, docs/STREAM.md)
   let shown = 'desktop', way = '';
-  const name = IS_WINDOWS ? 'NaomiPhone Mirror' : 'NaomiPhone';
+  const name = IS_WINDOWS ? 'PopkaPhone Mirror' : 'PopkaPhone';
   const title = () => {
     if (win.isDestroyed()) return;
     win.setTitle(name + (shown === 'phone' ? '' : ' — рабочий стол')
@@ -284,10 +284,12 @@ function createWindow() {
   };
   const onFit = (_e, mode, frame) => {
     if (win.isDestroyed()) return;
+    const modeChanged = winState.mode !== mode;
     shown = mode;
     winState.mode = mode;
     winState.frame = frame || null;
     title();
+    if (modeChanged) setMenu(win);
     if (win.isFullScreen()) return;
     if (IS_WINDOWS && prefs.windowMode === '1:1') {
       if (win.isMaximized()) win.unmaximize();
@@ -303,11 +305,17 @@ function createWindow() {
     way = v;
     title();
   };
+  const onHudState = (_e, on) => {
+    winState.hud = !!on;
+    if (!win.isDestroyed()) setMenu(win);
+  };
   ipcMain.on('fit', onFit);
   ipcMain.on('via', onVia);
+  ipcMain.on('hud-state', onHudState);
   win.on('closed', () => {
     ipcMain.removeListener('fit', onFit);
     ipcMain.removeListener('via', onVia);
+    ipcMain.removeListener('hud-state', onHudState);
     clearTimeout(dpiRefitTimer);
   });
   win.on('enter-full-screen', () => {
@@ -374,9 +382,10 @@ function setMenu(win) {
   const view = {
     label: 'Вид',
     submenu: [
-      { label: 'Рабочий стол', accelerator: SHORTCUTS.desktop, registerAccelerator: IS_MAC, click: () => show('desktop') },
-      { label: IS_WINDOWS ? 'Экран планшета' : 'Экран телефона', accelerator: SHORTCUTS.phone,
-        registerAccelerator: IS_MAC, click: () => show('phone') },
+      { label: 'Рабочий стол', type: 'radio', checked: winState.mode !== 'phone',
+        accelerator: SHORTCUTS.desktop, registerAccelerator: IS_MAC, click: () => show('desktop') },
+      { label: IS_WINDOWS ? 'Экран планшета' : 'Экран телефона', type: 'radio', checked: winState.mode === 'phone',
+        accelerator: SHORTCUTS.phone, registerAccelerator: IS_MAC, click: () => show('phone') },
       { type: 'separator' },
     ],
   };
@@ -434,7 +443,7 @@ function setMenu(win) {
       ],
     },
     { type: 'separator' },
-    { label: 'Статистика', accelerator: SHORTCUTS.hud, registerAccelerator: false,
+    { label: 'Статистика', type: 'checkbox', checked: !!winState.hud, accelerator: SHORTCUTS.hud, registerAccelerator: false,
       click: () => win.webContents.send('toggle-hud') },
     { label: 'Переподключить', click: () => win.webContents.reload() },
     { label: 'Инструменты разработчика', click: () => win.webContents.toggleDevTools() },
@@ -474,11 +483,18 @@ function setMenu(win) {
       },
       {
         label: 'Яркость экрана pipa',
-        submenu: [25, 50, 75, 100].map((pct) => ({
-          label: `${pct}%`,
-          enabled: st.running,
-          click: () => popkaLink.setBrightness(pct),
-        })),
+        submenu: [25, 50, 75, 100].map((pct) => {
+          const activePct = st.brightness != null
+            ? st.brightness
+            : (tel && typeof tel.brightness === 'number' ? Math.round(tel.brightness / 25) * 25 : null);
+          return {
+            label: `${pct}%`,
+            type: 'radio',
+            checked: activePct === pct,
+            enabled: st.running,
+            click: () => popkaLink.setBrightness(pct),
+          };
+        }),
       },
       { type: 'separator' },
       {
@@ -518,7 +534,7 @@ function setMenu(win) {
     submenu: [{
       label: 'Сочетания клавиш',
       click: () => dialog.showMessageBox(win, {
-        title: 'NaomiPhone Mirror & PopkaLink',
+        title: 'PopkaPhone Mirror & PopkaLink',
         message: 'Сочетания клавиш',
         detail: [
           'Win+Alt+P — переключить pipa: 2-й монитор Windows ↔ PopkaPhone OS',
@@ -625,10 +641,16 @@ if (app) {
   app.on('will-quit', (event) => {
     awdl.stop();
     awdl.set(true, true);
-    if (popkaLink.proc && !quittingCleanly) {
+    if ((popkaLink.proc || popkaLink._stoppingPromise) && !quittingCleanly) {
       event.preventDefault();
       quittingCleanly = true;
-      popkaLink.stop().finally(() => app.exit(0));
+      popkaLink.stop().finally(() => {
+        if (tray) { try { tray.destroy(); } catch {} tray = null; }
+        app.exit(0);
+      });
+    } else if (tray) {
+      try { tray.destroy(); } catch {}
+      tray = null;
     }
   });
 }

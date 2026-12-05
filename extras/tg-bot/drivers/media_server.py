@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import mimetypes
 import re
 import secrets
@@ -19,7 +20,27 @@ from urllib.parse import quote, unquote
 DEFAULT_MEDIA_HOST = "0.0.0.0"
 DEFAULT_MEDIA_PORT = 18766
 DEFAULT_MAX_ENTRIES = 64
-DEFAULT_TTL_SEC = 24 * 3600
+DEFAULT_TTL_SEC = 2 * 3600
+
+_LAN_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+def is_lan_client_ip(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address((ip_str or "").strip())
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return any(addr in net for net in _LAN_NETWORKS)
 
 _SAFE_MEDIA_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
@@ -95,6 +116,10 @@ class _StdlibMediaHandler(BaseHTTPRequestHandler):
         return
 
     def _handle_media(self, head_only: bool) -> None:
+        client_ip = self.client_address[0] if self.client_address else ""
+        if not is_lan_client_ip(client_ip):
+            self.send_error(HTTPStatus.FORBIDDEN, "LAN access only")
+            return
         raw_path = self.path.split("?", 1)[0]
         if ".." in raw_path or "%2e%2e" in raw_path.lower() or "\\" in raw_path or "%5c" in raw_path.lower():
             self.send_error(HTTPStatus.FORBIDDEN, "Path traversal rejected")
@@ -238,7 +263,7 @@ class LocalMediaServer:
         if not guessed:
             guessed = mimetypes.guess_type(safe_name)[0] or mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
 
-        token = secrets.token_hex(8)
+        token = secrets.token_hex(16)
         now = time.monotonic()
         entry = MediaEntry(
             token=token,
@@ -287,6 +312,8 @@ class LocalMediaServer:
 
             @web.middleware
             async def traversal_guard(request: web.Request, handler: Any) -> web.StreamResponse:
+                if not is_lan_client_ip(request.remote or ""):
+                    raise web.HTTPForbidden(text="LAN access only")
                 raw_target = request.raw_path.split("?", 1)[0]
                 if ".." in raw_target or "%2e%2e" in raw_target.lower() or "\\" in raw_target or "%5c" in raw_target.lower():
                     raise web.HTTPForbidden(text="Path traversal rejected")

@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -316,16 +317,24 @@ def load_config(
 
 
 class OwnerAuthManager:
-    """Strict owner access guard with zero-friction 6-digit one-time pairing."""
+    """Strict owner access guard with rate-limited 6-digit one-time pairing."""
+
+    MAX_FAILED_ATTEMPTS = 5
+    LOCKOUT_SECONDS = 300.0
+    CODE_TTL_SECONDS = 600.0
 
     def __init__(self, config: BotConfig) -> None:
         self.config = config
         self.pair_code: Optional[str] = None
+        self._code_created_at: float = 0.0
+        self._failed_attempts: int = 0
+        self._locked_until: float = 0.0
         if self.config.owner_id is None:
             self.pair_code = self._init_pair_code()
 
     def _init_pair_code(self) -> str:
         code = f"{secrets.randbelow(1_000_000):06d}"
+        self._code_created_at = time.monotonic()
         self.config.config_dir.mkdir(parents=True, exist_ok=True)
         path = self.config.pair_code_path
         path.write_text(code + "\n", encoding="utf-8")
@@ -351,10 +360,27 @@ class OwnerAuthManager:
                 return True, "Вы уже привязаны как владелец этого бота."
             return False, "🔒 Бот уже привязан к владельцу. Повторная привязка запрещена."
 
+        now = time.monotonic()
+        if now < self._locked_until:
+            wait_s = int(self._locked_until - now) + 1
+            return False, f"⏳ Слишком много неверных попыток привязки. Повторите через {wait_s} с."
+
+        if self.pair_code and (now - self._code_created_at) > self.CODE_TTL_SECONDS:
+            self.pair_code = self._init_pair_code()
+            return False, "🔄 Срок действия кода привязки истёк — сгенерирован новый код в ~/.config/pipa-bot/pair_code.txt."
+
         cleaned = submitted_code.strip()
         if not self.pair_code or not cleaned or not secrets.compare_digest(cleaned, self.pair_code):
+            self._failed_attempts += 1
+            if self._failed_attempts >= self.MAX_FAILED_ATTEMPTS:
+                self._failed_attempts = 0
+                self._locked_until = now + self.LOCKOUT_SECONDS
+                self.pair_code = self._init_pair_code()
+                return False, "🔒 Превышен лимит попыток привязки: код перегенерирован, пауза 5 минут."
             return False, "❌ Неверный код привязки. Проверьте код в журнале службы или ~/.config/pipa-bot/pair_code.txt."
 
+        self._failed_attempts = 0
+        self._locked_until = 0.0
         self.config.owner_id = int(user_id)
         self.config.save()
         self.pair_code = None

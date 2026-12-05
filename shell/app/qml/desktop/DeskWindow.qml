@@ -44,11 +44,16 @@ Item {
         shown = false
     }
     function toggleMaximize() {
+        if (tabletHosted)
+            return
         if (!maximized) {
             normal = Qt.rect(x, y, width, height)
             x = 0; y = 0; width = area.width; height = area.height
-        } else {
+        } else if (normal.width > 0 && normal.height > 0) {
             x = normal.x; y = normal.y; width = normal.width; height = normal.height
+        } else if (area) {
+            x = 0; y = 0; width = area.width; height = area.height
+            return
         }
         maximized = !maximized
     }
@@ -111,12 +116,12 @@ Item {
             property point from
             onPressed: (m) => { from = Qt.point(m.x, m.y) }
             onPositionChanged: (m) => {
-                if (win.maximized)
+                if (win.maximized || win.tabletHosted)
                     return
                 win.x += m.x - from.x
                 win.y = Math.max(0, win.y + m.y - from.y)
             }
-            onDoubleClicked: if (!win.tool) win.toggleMaximize()
+            onDoubleClicked: if (!win.tool && !win.tabletHosted) win.toggleMaximize()
         }
         Item {
             id: barArea
@@ -174,7 +179,7 @@ Item {
     component Edge: EdgeGrip {
         property rect start
         property point from
-        visible: !win.maximized && !win.tool && !win.chromeless
+        visible: !win.maximized && !win.tool && !win.chromeless && !win.tabletHosted
         onPressed: (m) => {
             win.activate()
             start = Qt.rect(win.x, win.y, win.width, win.height)

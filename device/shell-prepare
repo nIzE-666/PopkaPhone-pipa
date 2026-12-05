@@ -101,30 +101,32 @@ pipa_post_boot() {
     w /proc/sys/kernel/sched_coloc_downmigrate_ns 400000000
     w /proc/sys/kernel/sched_conservative_pl 1
 
-    # Кластеры CPU (автообнаружение policy*): на ядре Halium 4.19 (без uclamp) schedutil залипает на
-    # 100% MAX-частоте из-за RT threaded IRQ, поэтому ставим настроенный ondemand + аппаратный min_freq.
-    for dir in /sys/devices/system/cpu/cpufreq/policy*; do
-        [ -d "$dir" ] || continue
-        if grep -qw ondemand "$dir/scaling_available_governors" 2>/dev/null; then
-            w "$dir/scaling_governor" ondemand
-            w "$dir/ondemand/sampling_rate" 20000
-            w "$dir/ondemand/up_threshold" 70
-            w "$dir/ondemand/io_is_busy" 1
-            w "$dir/ondemand/sampling_down_factor" 2
-        else
-            w "$dir/scaling_governor" schedutil
-            w "$dir/schedutil/up_rate_limit_us" 500
-            w "$dir/schedutil/down_rate_limit_us" 20000
-            w "$dir/schedutil/pl" 0
-        fi
-        if [ -r "$dir/cpuinfo_min_freq" ]; then
-            w "$dir/scaling_min_freq" "$(cat "$dir/cpuinfo_min_freq" 2>/dev/null)"
-        fi
-    done
+    # Кластеры CPU (автообнаружение policy*): если naomid уже запущен, не затираем
+    # выбранный пользователем профиль питания (eco/balanced/performance).
+    if ! systemctl is-active --quiet naomid.service 2>/dev/null; then
+        for dir in /sys/devices/system/cpu/cpufreq/policy*; do
+            [ -d "$dir" ] || continue
+            if grep -qw ondemand "$dir/scaling_available_governors" 2>/dev/null; then
+                w "$dir/scaling_governor" ondemand
+                w "$dir/ondemand/sampling_rate" 20000
+                w "$dir/ondemand/up_threshold" 70
+                w "$dir/ondemand/io_is_busy" 1
+                w "$dir/ondemand/sampling_down_factor" 2
+            else
+                w "$dir/scaling_governor" schedutil
+                w "$dir/schedutil/up_rate_limit_us" 500
+                w "$dir/schedutil/down_rate_limit_us" 20000
+                w "$dir/schedutil/pl" 0
+            fi
+            if [ -r "$dir/cpuinfo_min_freq" ]; then
+                w "$dir/scaling_min_freq" "$(cat "$dir/cpuinfo_min_freq" 2>/dev/null)"
+            fi
+        done
 
-    # Двукластерный отклик на касание (Silver + Gold) и кнопку питания (без перегрева на 3.19 ГГц)
-    w /sys/devices/system/cpu/cpu_boost/input_boost_freq "0:1324800 4:1478400"
-    w /sys/devices/system/cpu/cpu_boost/input_boost_ms 80
+        # Двукластерный отклик на касание (Silver + Gold, Prime 7:0 явно сброшен) и кнопку питания
+        w /sys/devices/system/cpu/cpu_boost/input_boost_freq "0:1324800 4:1478400 7:0"
+        w /sys/devices/system/cpu/cpu_boost/input_boost_ms 80
+    fi
     w /sys/devices/system/cpu/cpu_boost/powerkey_input_boost_freq "0:1516800 1:0 2:0 3:0 4:1862400 5:0 6:0 7:0"
     w /sys/devices/system/cpu/cpu_boost/powerkey_input_boost_ms 250
 
@@ -349,7 +351,17 @@ case "$(cat /usr/local/lib/naomi/device.env 2>/dev/null)" in
             setprop ctl.start "$SERVICE" && wait_composer "$SERVICE" running
             exit $?
         fi
-        if SERVICE=$(pipa_composer); then
+        # При холодной загрузке Android init в LXC может создать свойства composer с задержкой — ждём до 20 с.
+        SERVICE=$(pipa_composer || true)
+        if [ -z "$SERVICE" ] && { [ -e /dev/hwbinder ] || [ -e /dev/binder ]; }; then
+            for _i in $(seq 1 40); do
+                if SERVICE=$(pipa_composer) && [ -n "$SERVICE" ]; then
+                    break
+                fi
+                sleep 0.5
+            done
+        fi
+        if [ -n "$SERVICE" ]; then
             wait_composer "$SERVICE" running || exit 1
         fi
         if BL_DIR=$(NAOMI_DEVICE=pipa /usr/local/lib/naomi/naomid --backlight) && [ -n "$BL_DIR" ]; then

@@ -25,7 +25,7 @@ $args = @(
     "-static-libgcc", "-static-libstdc++",
     "-ld3d11", "-ldxgi", "-lmfplat", "-lmfuuid", "-lmf",
     "-lole32", "-loleaut32", "-luuid",
-    "-lsetupapi", "-lbcrypt", "-lws2_32", "-luser32", "-lgdi32"
+    "-lsetupapi", "-lbcrypt", "-lws2_32", "-luser32", "-lgdi32", "-ladvapi32"
 )
 
 Write-Host "Building $out ..."

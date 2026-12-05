@@ -183,6 +183,11 @@ bool EvdevTouchReader::start(const Config &cfg)
     if (m_running.load(std::memory_order_acquire))
         return true;
 
+    // Clean up any prior exited reader thread / FDs (e.g. after POLLERR disconnect)
+    // before reusing m_thread or re-opening devices.
+    if (m_thread.joinable() || m_touchFd >= 0 || m_stylusFd >= 0 || m_wakeFd >= 0)
+        stop();
+
     const char *envDisable = std::getenv("NAOMI_EVDEV_TOUCH");
     if (envDisable && std::strcmp(envDisable, "0") == 0) {
         qCInfo(lcTouchEvdev, "evdev touch reader disabled via NAOMI_EVDEV_TOUCH=0 (using Qt libinput fallback)");
@@ -270,6 +275,7 @@ bool EvdevTouchReader::start(const Config &cfg)
     m_ignoreCurrentSlot = false;
     m_prevActiveCount = 0;
     m_seq = 0;
+    m_hasPendingDrop = false;
     m_wakeTouchPending.store(false, std::memory_order_relaxed);
     m_ring.clear();
     resyncTouchSlots();
@@ -386,13 +392,22 @@ void EvdevTouchReader::readerLoop()
             stylusIdx = nfds++;
         }
 
-        const int ret = ::poll(fds, nfds, -1);
+        const int ret = ::poll(fds, nfds, m_hasPendingDrop ? 4 : -1);
         if (ret < 0) {
             if (errno == EINTR)
                 continue;
             qCWarning(lcTouchEvdev, "poll error: %s", std::strerror(errno));
             break;
         }
+        if (m_hasPendingDrop) {
+            if (m_ring.push(m_pendingDropFrame)) {
+                m_hasPendingDrop = false;
+                if (m_wakeCallback)
+                    m_wakeCallback();
+            }
+        }
+        if (ret == 0)
+            continue;
         if (fds[wakeIdx].revents & POLLIN) {
             uint64_t val = 0;
             (void)!::read(m_wakeFd, &val, sizeof(val));
@@ -607,38 +622,39 @@ void EvdevTouchReader::commitTouchFrame(int64_t timestampNs)
         raw.dirty = false;
     }
 
-    // Map active/released stylus to slot 9 only when finger slot 9 isn't actively occupied.
+    // Map active/released stylus to slot 9 only when finger slot 9 isn't actively occupied or lifting.
     const bool stylusTransition = (m_stylusDown != m_prevStylusDown);
     if ((m_stylusDown || m_prevStylusDown) && m_stylusX.valid && m_stylusY.valid) {
         auto &st = frame.points[kMaxTouchSlots - 1];
-        const bool fingerWasInSlot9 = st.active;
-        st.slot = kMaxTouchSlots - 1;
-        st.trackingId = m_stylusDown ? 0x7FFF0001 : -1;
-        st.active = m_stylusDown;
-        st.down = m_stylusDown && !m_prevStylusDown;
-        st.up = !m_stylusDown && m_prevStylusDown;
-        st.isStylus = true;
-        if (enabled) {
-            st.panelX = m_stylusX.mapToSpan(m_stylusRawX, panelW);
-            st.panelY = m_stylusY.mapToSpan(m_stylusRawY, panelH);
-            panelToLogicalDp(st.panelX, st.panelY, panelW, panelH, rot, dpr, st.x, st.y);
-            st.pressure = m_stylusDown && m_stylusPressure.valid ? m_stylusPressure.normalize(m_stylusRawPressure)
-                                                                 : (m_stylusDown ? 1.0f : 0.0f);
+        const bool fingerInSlot9 = st.active || st.up;
+        if (!fingerInSlot9) {
+            st.slot = kMaxTouchSlots - 1;
+            st.trackingId = m_stylusDown ? 0x7FFF0001 : -1;
+            st.active = m_stylusDown;
+            st.down = m_stylusDown && !m_prevStylusDown;
+            st.up = !m_stylusDown && m_prevStylusDown;
+            st.isStylus = true;
+            if (enabled) {
+                st.panelX = m_stylusX.mapToSpan(m_stylusRawX, panelW);
+                st.panelY = m_stylusY.mapToSpan(m_stylusRawY, panelH);
+                panelToLogicalDp(st.panelX, st.panelY, panelW, panelH, rot, dpr, st.x, st.y);
+                st.pressure = m_stylusDown && m_stylusPressure.valid ? m_stylusPressure.normalize(m_stylusRawPressure)
+                                                                     : (m_stylusDown ? 1.0f : 0.0f);
+            }
+            if (m_stylusDown)
+                ++activeCount;
+            if (st.down)
+                anyDown = true;
+            if (stylusTransition)
+                anyTransition = true;
         }
-        if (m_stylusDown && !fingerWasInSlot9)
-            ++activeCount;
-        else if (!m_stylusDown && fingerWasInSlot9)
-            --activeCount;
-        if (st.down)
-            anyDown = true;
-        if (stylusTransition)
-            anyTransition = true;
     }
     m_prevStylusDown = m_stylusDown;
 
     frame.activeCount = activeCount;
     const int prevActive = m_prevActiveCount;
     m_prevActiveCount = activeCount;
+    m_activeCount.store(activeCount, std::memory_order_release);
 
     if (!enabled) {
         // Support tablet tap-to-wake while keeping EVIOCGRAB intact and slot states synchronized.
@@ -651,7 +667,18 @@ void EvdevTouchReader::commitTouchFrame(int64_t timestampNs)
     }
 
     if (activeCount > 0 || anyTransition || m_stylusHover) {
-        (void)m_ring.push(frame);
+        if (m_hasPendingDrop && m_ring.push(m_pendingDropFrame))
+            m_hasPendingDrop = false;
+        if (!m_ring.push(frame)) {
+            // Ring overflowed (e.g. compositor stalled > 1s): preserve transition/UP snapshot to retry.
+            if (anyTransition || activeCount == 0 || m_hasPendingDrop) {
+                m_pendingDropFrame = frame;
+                m_hasPendingDrop = true;
+            }
+        } else if (m_hasPendingDrop) {
+            // Current frame includes latest authoritative contact states; clear stale drop.
+            m_hasPendingDrop = false;
+        }
         if (m_wakeCallback)
             m_wakeCallback();
     }

@@ -20,20 +20,26 @@ Item {
     implicitWidth: 184
     implicitHeight: 74
     opacity: unavailable ? 0.55 : 1.0
+    scale: (tileTap.pressed || chevTap.pressed) ? 0.97 : 1.0
+    Behavior on scale {
+        enabled: !ThemePriliv.reducedMotion
+        NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
+    }
 
     readonly property color bgColor: {
         if (danger) return tileTap.pressed ? ThemePriliv.withAlpha(ThemePriliv.statusDanger, 0.34) : ThemePriliv.statusDangerSoft
-        if (active) return tileTap.pressed ? "#C8BBFF" : ThemePriliv.accent
         if (warning) return tileTap.pressed ? ThemePriliv.withAlpha(ThemePriliv.statusWarn, 0.28) : ThemePriliv.statusWarnSoft
+        if (active) return tileTap.pressed ? "#C8BBFF" : ThemePriliv.accent
         return tileTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceRaised
     }
-    readonly property color fgPrimary: active && !danger ? ThemePriliv.accentText : ThemePriliv.textPrimary
-    readonly property color fgSecondary: active && !danger ? Qt.rgba(24 / 255, 19 / 255, 52 / 255, 0.78)
+    readonly property color fgPrimary: active && !danger && !warning ? ThemePriliv.accentText : ThemePriliv.textPrimary
+    readonly property color fgSecondary: active && !danger && !warning ? Qt.rgba(24 / 255, 19 / 255, 52 / 255, 0.78)
                                        : danger ? ThemePriliv.statusDanger
                                        : warning ? ThemePriliv.statusWarn
                                        : ThemePriliv.textSecondary
     readonly property color edgeColor: {
         if (danger) return ThemePriliv.statusDanger
+        if (warning) return ThemePriliv.statusWarn
         if (active) return "#D4CAFF"
         if (expanded) return ThemePriliv.focus
         return ThemePriliv.rimColor
@@ -45,11 +51,6 @@ Item {
         color: tile.bgColor
         border.width: 1
         border.color: tile.edgeColor
-        scale: tileTap.pressed ? 0.97 : 1.0
-        Behavior on scale {
-            enabled: !ThemePriliv.reducedMotion
-            NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
-        }
         Behavior on color {
             enabled: !ThemePriliv.reducedMotion
             ColorAnimation { duration: 140 }
@@ -68,8 +69,9 @@ Item {
         Rectangle {
             anchors.fill: parent
             radius: 12
-            color: tile.active && !tile.danger ? Qt.rgba(24 / 255, 19 / 255, 52 / 255, 0.14)
-                 : tile.danger ? Qt.rgba(255 / 255, 156 / 255, 171 / 255, 0.16)
+            color: tile.danger ? Qt.rgba(255 / 255, 156 / 255, 171 / 255, 0.16)
+                 : tile.warning ? Qt.rgba(255 / 255, 210 / 255, 139 / 255, 0.16)
+                 : tile.active ? Qt.rgba(24 / 255, 19 / 255, 52 / 255, 0.14)
                  : Qt.rgba(156 / 255, 219 / 255, 255 / 255, 0.10)
         }
 
@@ -78,10 +80,10 @@ Item {
             text: tile.icon
             font.family: ThemePriliv.fontIcons
             font.pixelSize: 22
-            font.variableAxes: ({ "FILL": tile.active ? 1 : 0, "wght": 400 })
+            font.variableAxes: ({ "FILL": (tile.active || tile.warning) ? 1 : 0, "wght": 400 })
             color: tile.danger ? ThemePriliv.statusDanger
-                 : tile.active ? ThemePriliv.accentText
                  : tile.warning ? ThemePriliv.statusWarn
+                 : tile.active ? ThemePriliv.accentText
                  : ThemePriliv.focus
         }
     }
@@ -149,11 +151,19 @@ Item {
         width: 48
 
         Rectangle {
+            anchors.fill: parent
+            anchors.margins: 4
+            radius: 14
+            color: tile.fgPrimary
+            opacity: chevTap.pressed ? 0.14 : 0.0
+        }
+
+        Rectangle {
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
             width: 1
             height: 28
-            color: tile.active ? Qt.rgba(24 / 255, 19 / 255, 52 / 255, 0.22) : ThemePriliv.rimSoft
+            color: tile.active && !tile.warning && !tile.danger ? Qt.rgba(24 / 255, 19 / 255, 52 / 255, 0.22) : ThemePriliv.rimSoft
         }
 
         Text {
@@ -168,7 +178,6 @@ Item {
             id: chevTap
             anchors.fill: parent
             enabled: tile.expandable && !tile.unavailable
-            preventStealing: true
             onClicked: {
                 if (typeof naomiHaptics !== "undefined" && naomiHaptics)
                     naomiHaptics.tap(8)

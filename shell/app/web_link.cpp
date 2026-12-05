@@ -201,6 +201,7 @@ void WebLink::send(const QVariantMap &message)
 void WebLink::reset()
 {
     const bool was = m_browser;
+    const bool pendingFreeze = m_freezeReply.isActive();
     m_browser = nullptr;
     m_tabs.clear();
     m_bookmarks.clear();
@@ -208,8 +209,11 @@ void WebLink::reset()
     m_active = -1;
     m_fullscreen = false;
     m_cursorShape = Qt::ArrowCursor;
-    m_frozen = false;
+    // Do NOT clear m_frozen here: it tracks whether the desk cgroup + Waydroid are frozen.
+    // Clearing it when naomi-web exits during sleep prevented freeze(false) on wake from thawing the desk.
     m_freezeReply.stop();
+    if (pendingFreeze && m_frozen)
+        emit freezeDesk(true);
     emit tabsChanged();
     emit bookmarksChanged();
     emit cursorShapeChanged();

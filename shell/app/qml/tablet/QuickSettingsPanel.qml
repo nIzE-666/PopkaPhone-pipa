@@ -64,7 +64,10 @@ Item {
             }
         } else {
             detailSection = ""
+            moreExpanded = false
             wifiPassSsid = ""
+            wifiPwdInput.text = ""
+            contentFlick.contentY = 0
             if (naomiPhone.available && naomiPhone.bluetooth.discovering)
                 naomiPhone.bluetooth.call("StopScan")
         }
@@ -85,16 +88,19 @@ Item {
                                         ? naomiPhone.perf.profile
                                         : (naomiSystemTools.powerProfile || "balanced")
     readonly property bool vpnActive: {
+        if (naomiSystemTools.vpnActiveProfile !== "")
+            return true
         const s = (naomiSystemTools.vpnStatus || "").toLowerCase()
         return s !== "" && !s.includes("off") && !s.includes("выкл") && !s.includes("inactive") && !s.includes("not running")
     }
+    readonly property bool rxConnected: typeof naomiDisplayRx !== "undefined" && naomiDisplayRx && naomiDisplayRx.connected
     readonly property string mirrorSubtitle: {
-        if (!naomiStream.enabled) return "Выкл"
+        if (!naomiStream.enabled) return "2-й экран ПК"
         if (naomiStream.connected) {
             const via = naomiStream.route === "cable" ? "USB" : (naomiStream.route === "wifi" ? "Wi-Fi" : "Сеанс")
-            return via + " · " + Math.round(naomiStream.fps) + " к/с"
+            return "Зеркало · " + via
         }
-        return "Готово · ждёт ПК"
+        return "Открыть 2-й экран"
     }
 
     // Блокируем прохождение тапов на фон
@@ -271,17 +277,16 @@ Item {
                     onDetailsRequested: panel.detailSection = panel.detailSection === "profile" ? "" : "profile"
                 }
 
-                // 6. PopkaLink (2-й монитор Windows / USB-зеркало)
+                // 6. PopkaLink (2-й монитор Windows)
                 ControlTile {
                     width: tileGrid.tileW
-                    icon: (typeof naomiDisplayRx !== "undefined" && naomiDisplayRx && naomiDisplayRx.connected)
-                          ? "desktop_windows"
+                    icon: panel.rxConnected ? "desktop_windows"
                           : (naomiStream.connected ? (naomiStream.route === "cable" ? "usb" : "cast_connected") : "cast")
                     title: "PopkaLink"
-                    subtitle: (typeof naomiDisplayRx !== "undefined" && naomiDisplayRx && naomiDisplayRx.connected)
+                    subtitle: panel.rxConnected
                               ? ("2-й монитор · " + Math.round(naomiDisplayRx.fps) + " Гц")
                               : panel.mirrorSubtitle
-                    active: (typeof naomiDisplayRx !== "undefined" && naomiDisplayRx && naomiDisplayRx.connected) || naomiStream.enabled
+                    active: panel.rxConnected
                     expandable: true
                     onActivated: {
                         panel.closeRequested()
@@ -334,7 +339,9 @@ Item {
                                     width: Math.floor((parent.width - 16) / 3)
                                     height: ThemePriliv.tapMin
                                     radius: 14
-                                    color: panel.profileId === modelData.id ? ThemePriliv.accent : ThemePriliv.surfaceBase
+                                    scale: profChipTap.pressed ? 0.96 : 1.0
+                                    color: panel.profileId === modelData.id ? ThemePriliv.accent
+                                         : profChipTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceBase
                                     border.width: 1
                                     border.color: panel.profileId === modelData.id ? ThemePriliv.accent : ThemePriliv.rimColor
                                     Text {
@@ -343,7 +350,7 @@ Item {
                                         font.family: ThemePriliv.fontBody; font.pixelSize: 14; font.weight: Font.DemiBold
                                         color: panel.profileId === modelData.id ? ThemePriliv.accentText : ThemePriliv.textPrimary
                                     }
-                                    TapHandler { onTapped: naomiSystemTools.setPowerProfile(modelData.id) }
+                                    TapHandler { id: profChipTap; onTapped: naomiSystemTools.setPowerProfile(modelData.id) }
                                 }
                             }
                         }
@@ -374,7 +381,9 @@ Item {
                                     width: Math.floor((parent.width - 16) / 3)
                                     height: ThemePriliv.tapMin
                                     radius: 14
-                                    color: sel ? ThemePriliv.accent : ThemePriliv.surfaceBase
+                                    scale: modeChipTap.pressed ? 0.96 : 1.0
+                                    color: sel ? ThemePriliv.accent
+                                         : modeChipTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceBase
                                     border.width: 1
                                     border.color: sel ? ThemePriliv.accent : ThemePriliv.rimColor
                                     Text {
@@ -384,6 +393,7 @@ Item {
                                         color: sel ? ThemePriliv.accentText : ThemePriliv.textPrimary
                                     }
                                     TapHandler {
+                                        id: modeChipTap
                                         onTapped: if (naomiTabletBridge) naomiTabletBridge.setSecurityMode(modelData.id)
                                     }
                                 }
@@ -404,7 +414,7 @@ Item {
                         spacing: 6
                         Text {
                             width: parent.width
-                            text: naomiSystemTools.vpnStatus || "Статус VPN проверяется…"
+                            text: naomiSystemTools.vpnSummary || "Статус VPN проверяется…"
                             wrapMode: Text.WordWrap
                             font.family: ThemePriliv.fontBody; font.pixelSize: 13
                             color: ThemePriliv.textSecondary
@@ -413,27 +423,36 @@ Item {
                             model: naomiSystemTools.vpnProfiles
                             delegate: Rectangle {
                                 required property string modelData
+                                readonly property bool isCurrent: panel.vpnActive && naomiSystemTools.vpnActiveProfile === modelData
                                 width: parent.width
                                 height: ThemePriliv.tapMin
                                 radius: 12
-                                color: ThemePriliv.surfaceBase
+                                color: isCurrent ? ThemePriliv.accentSoft
+                                     : vpnRowTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceBase
                                 border.width: 1
-                                border.color: ThemePriliv.rimColor
+                                border.color: isCurrent ? ThemePriliv.accent : ThemePriliv.rimColor
                                 Text {
                                     anchors.left: parent.left; anchors.leftMargin: 14
+                                    anchors.right: vpnRowStatus.left; anchors.rightMargin: 8
                                     anchors.verticalCenter: parent.verticalCenter
+                                    elide: Text.ElideRight
                                     text: modelData
                                     font.family: ThemePriliv.fontBody; font.pixelSize: 15
+                                    font.weight: isCurrent ? Font.Bold : Font.Medium
                                     color: ThemePriliv.textPrimary
                                 }
                                 Text {
+                                    id: vpnRowStatus
                                     anchors.right: parent.right; anchors.rightMargin: 14
                                     anchors.verticalCenter: parent.verticalCenter
-                                    text: "Подключить"
+                                    text: isCurrent ? "Активен" : "Подключить"
                                     font.family: ThemePriliv.fontBody; font.pixelSize: 13; font.weight: Font.DemiBold
-                                    color: ThemePriliv.accent
+                                    color: isCurrent ? ThemePriliv.statusActive : ThemePriliv.accent
                                 }
-                                TapHandler { onTapped: naomiSystemTools.setVpn(modelData) }
+                                TapHandler {
+                                    id: vpnRowTap
+                                    onTapped: naomiSystemTools.setVpn(isCurrent ? "" : modelData)
+                                }
                             }
                         }
                         Rectangle {
@@ -441,7 +460,8 @@ Item {
                             width: parent.width
                             height: ThemePriliv.tapMin
                             radius: 12
-                            color: ThemePriliv.statusDangerSoft
+                            scale: vpnOffTap.pressed ? 0.97 : 1.0
+                            color: vpnOffTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.statusDangerSoft
                             border.width: 1
                             border.color: ThemePriliv.statusDanger
                             Text {
@@ -450,7 +470,7 @@ Item {
                                 font.family: ThemePriliv.fontBody; font.pixelSize: 14; font.weight: Font.DemiBold
                                 color: ThemePriliv.statusDanger
                             }
-                            TapHandler { onTapped: naomiSystemTools.setVpn("") }
+                            TapHandler { id: vpnOffTap; onTapped: naomiSystemTools.setVpn("") }
                         }
                     }
 
@@ -471,7 +491,8 @@ Item {
                                 width: parent.width
                                 height: ThemePriliv.tapMin
                                 radius: 12
-                                color: modelData.active ? ThemePriliv.accentSoft : ThemePriliv.surfaceBase
+                                color: modelData.active ? ThemePriliv.accentSoft
+                                     : wifiRowTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceBase
                                 border.width: 1
                                 border.color: modelData.active ? ThemePriliv.accent : ThemePriliv.rimColor
                                 Text {
@@ -492,64 +513,139 @@ Item {
                                     color: modelData.active ? ThemePriliv.statusActive : ThemePriliv.textSecondary
                                 }
                                 TapHandler {
+                                    id: wifiRowTap
                                     onTapped: {
                                         if (modelData.active)
                                             naomiPhone.wifi.call("Disconnect")
                                         else if (modelData.known || !modelData.secure)
                                             naomiPhone.wifi.call("Connect", [modelData.ssid, ""])
-                                        else
+                                        else {
                                             panel.wifiPassSsid = modelData.ssid
+                                            Qt.callLater(() => {
+                                                wifiPwdInput.forceActiveFocus()
+                                                if (typeof naomiKeyboard !== "undefined" && naomiKeyboard)
+                                                    naomiKeyboard.showManual()
+                                                else
+                                                    Qt.inputMethod.show()
+                                            })
+                                        }
                                     }
                                 }
                             }
                         }
                         // Ввод пароля для новой закрытой сети Wi-Fi
-                        Row {
+                        Column {
                             visible: panel.wifiPassSsid !== ""
                             width: parent.width
-                            spacing: 8
-                            Rectangle {
-                                width: parent.width - 108
-                                height: ThemePriliv.tapMin
-                                radius: 12
-                                color: ThemePriliv.bgNight
-                                border.width: 1
-                                border.color: ThemePriliv.focus
-                                TextInput {
-                                    id: wifiPwdInput
-                                    anchors.fill: parent
-                                    anchors.leftMargin: 12; anchors.rightMargin: 12
-                                    verticalAlignment: TextInput.AlignVCenter
-                                    echoMode: TextInput.Password
-                                    color: ThemePriliv.textPrimary
-                                    font.family: ThemePriliv.fontBody; font.pixelSize: 15
-                                    Text {
-                                        visible: !wifiPwdInput.text
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: "Пароль для " + panel.wifiPassSsid
-                                        font: wifiPwdInput.font
-                                        color: ThemePriliv.textMuted
+                            spacing: 6
+                            Row {
+                                width: parent.width
+                                spacing: 6
+                                Rectangle {
+                                    width: parent.width - 134
+                                    height: ThemePriliv.tapMin
+                                    radius: 12
+                                    color: ThemePriliv.bgNight
+                                    border.width: 1
+                                    border.color: ThemePriliv.focus
+                                    TextInput {
+                                        id: wifiPwdInput
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 12; anchors.rightMargin: 40
+                                        verticalAlignment: TextInput.AlignVCenter
+                                        echoMode: TextInput.Password
+                                        color: ThemePriliv.textPrimary
+                                        font.family: ThemePriliv.fontBody; font.pixelSize: 15
+                                        onAccepted: {
+                                            if (wifiPwdInput.text.length >= 8) {
+                                                naomiPhone.wifi.call("Connect", [panel.wifiPassSsid, wifiPwdInput.text])
+                                                wifiPwdInput.text = ""
+                                                panel.wifiPassSsid = ""
+                                                Qt.inputMethod.hide()
+                                            }
+                                        }
+                                        Text {
+                                            visible: !wifiPwdInput.text
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: "Пароль для " + panel.wifiPassSsid
+                                            font: wifiPwdInput.font
+                                            color: ThemePriliv.textMuted
+                                        }
                                     }
-                                }
-                            }
-                            Rectangle {
-                                width: 100; height: ThemePriliv.tapMin; radius: 12
-                                color: ThemePriliv.accent
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "Войти"
-                                    font.family: ThemePriliv.fontBody; font.pixelSize: 14; font.weight: Font.Bold
-                                    color: ThemePriliv.accentText
-                                }
-                                TapHandler {
-                                    onTapped: {
-                                        if (wifiPwdInput.text.length >= 8) {
-                                            naomiPhone.wifi.call("Connect", [panel.wifiPassSsid, wifiPwdInput.text])
-                                            wifiPwdInput.text = ""
-                                            panel.wifiPassSsid = ""
+                                    Rectangle {
+                                        anchors.right: parent.right; anchors.rightMargin: 4
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 34; height: 34; radius: 9
+                                        color: qsKbdTap.pressed ? ThemePriliv.surfacePressed : "transparent"
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "keyboard"
+                                            font.family: ThemePriliv.fontIcons; font.pixelSize: 19
+                                            color: ThemePriliv.focus
+                                        }
+                                        TapHandler {
+                                            id: qsKbdTap
+                                            onTapped: {
+                                                wifiPwdInput.forceActiveFocus()
+                                                if (typeof naomiKeyboard !== "undefined" && naomiKeyboard)
+                                                    naomiKeyboard.showManual()
+                                                else
+                                                    Qt.inputMethod.show()
+                                            }
                                         }
                                     }
                                 }
+                                Rectangle {
+                                    id: joinBtn
+                                    readonly property bool canJoin: wifiPwdInput.text.length >= 8
+                                    width: 78; height: ThemePriliv.tapMin; radius: 12
+                                    scale: joinTap.pressed && canJoin ? 0.96 : 1.0
+                                    opacity: canJoin ? 1.0 : 0.45
+                                    color: canJoin ? ThemePriliv.accent : ThemePriliv.surfaceBase
+                                    border.width: canJoin ? 0 : 1
+                                    border.color: ThemePriliv.rimColor
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "Войти"
+                                        font.family: ThemePriliv.fontBody; font.pixelSize: 14; font.weight: Font.Bold
+                                        color: joinBtn.canJoin ? ThemePriliv.accentText : ThemePriliv.textMuted
+                                    }
+                                    TapHandler {
+                                        id: joinTap
+                                        enabled: joinBtn.canJoin
+                                        onTapped: {
+                                            naomiPhone.wifi.call("Connect", [panel.wifiPassSsid, wifiPwdInput.text])
+                                            wifiPwdInput.text = ""
+                                            panel.wifiPassSsid = ""
+                                            Qt.inputMethod.hide()
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    width: 44; height: ThemePriliv.tapMin; radius: 12
+                                    color: cancelPwdTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceBase
+                                    border.width: 1; border.color: ThemePriliv.rimColor
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "close"
+                                        font.family: ThemePriliv.fontIcons; font.pixelSize: 20
+                                        color: ThemePriliv.textSecondary
+                                    }
+                                    TapHandler {
+                                        id: cancelPwdTap
+                                        onTapped: {
+                                            wifiPwdInput.text = ""
+                                            panel.wifiPassSsid = ""
+                                            Qt.inputMethod.hide()
+                                        }
+                                    }
+                                }
+                            }
+                            Text {
+                                visible: wifiPwdInput.text.length > 0 && wifiPwdInput.text.length < 8
+                                text: "Минимум 8 символов"
+                                font.family: ThemePriliv.fontBody; font.pixelSize: 12
+                                color: ThemePriliv.statusWarn
                             }
                         }
                     }
@@ -595,13 +691,16 @@ Item {
                                     visible: panel.btPairMode === "confirm"
                                     spacing: 8
                                     Rectangle {
-                                        width: 124; height: 40; radius: 12; color: ThemePriliv.accent
+                                        width: 124; height: 42; radius: 12
+                                        scale: btOkArea.pressed ? 0.96 : 1.0
+                                        color: btOkArea.pressed ? ThemePriliv.surfacePressed : ThemePriliv.accent
                                         Text {
                                             anchors.centerIn: parent; text: "Подтвердить"
                                             font.family: ThemePriliv.fontBody; font.pixelSize: 13; font.weight: Font.Bold
                                             color: ThemePriliv.accentText
                                         }
                                         MouseArea {
+                                            id: btOkArea
                                             anchors.fill: parent
                                             onClicked: {
                                                 naomiPhone.bluetooth.call("ConfirmPairing", [true])
@@ -610,7 +709,9 @@ Item {
                                         }
                                     }
                                     Rectangle {
-                                        width: 108; height: 40; radius: 12; color: ThemePriliv.statusDangerSoft
+                                        width: 108; height: 42; radius: 12
+                                        scale: btNoArea.pressed ? 0.96 : 1.0
+                                        color: btNoArea.pressed ? ThemePriliv.surfacePressed : ThemePriliv.statusDangerSoft
                                         border.width: 1; border.color: ThemePriliv.statusDanger
                                         Text {
                                             anchors.centerIn: parent; text: "Отклонить"
@@ -618,6 +719,7 @@ Item {
                                             color: ThemePriliv.statusDanger
                                         }
                                         MouseArea {
+                                            id: btNoArea
                                             anchors.fill: parent
                                             onClicked: {
                                                 naomiPhone.bluetooth.call("ConfirmPairing", [false])
@@ -635,7 +737,8 @@ Item {
                                 width: parent.width
                                 height: ThemePriliv.tapMin
                                 radius: 12
-                                color: modelData.connected ? ThemePriliv.accentSoft : ThemePriliv.surfaceBase
+                                color: modelData.connected ? ThemePriliv.accentSoft
+                                     : btRowTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceBase
                                 border.width: 1
                                 border.color: modelData.connected ? ThemePriliv.accent : ThemePriliv.rimColor
                                 Text {
@@ -656,6 +759,7 @@ Item {
                                     color: modelData.connected ? ThemePriliv.statusActive : ThemePriliv.textSecondary
                                 }
                                 TapHandler {
+                                    id: btRowTap
                                     onTapped: {
                                         if (modelData.connected)
                                             naomiPhone.bluetooth.call("Disconnect", [modelData.address])
@@ -761,22 +865,32 @@ Item {
                     width: parent.width
                     spacing: 8
                     Text {
-                        text: "Частота экрана · сейчас " + Math.round(naomiDisplay.refreshHz) + " Гц"
+                        readonly property int tgt: Math.round(naomiDisplay.targetRefreshHz || naomiDisplay.refreshHz)
+                        readonly property int cur: Math.round(naomiDisplay.refreshHz)
+                        text: tgt !== cur
+                              ? ("Частота экрана · цель " + tgt + " Гц (сейчас " + cur + " Гц)")
+                              : ("Частота экрана · " + cur + " Гц")
                         font.family: ThemePriliv.fontBody; font.pixelSize: 14; font.weight: Font.Medium
                         color: ThemePriliv.textSecondary
                     }
-                    Flow {
+                    Grid {
                         width: parent.width
-                        spacing: 8
+                        columns: 3
+                        columnSpacing: 8
+                        rowSpacing: 8
+                        readonly property real chipW: Math.floor((width - columnSpacing * 2) / 3)
                         Repeater {
                             model: naomiDisplay.refreshRates
                             delegate: Rectangle {
                                 required property int modelData
-                                readonly property bool current: Math.abs(naomiDisplay.refreshHz - modelData) < 0.8
-                                width: 70
+                                readonly property int activeTarget: Math.round(naomiDisplay.targetRefreshHz > 0 ? naomiDisplay.targetRefreshHz : naomiDisplay.refreshHz)
+                                readonly property bool current: Math.abs(activeTarget - modelData) < 1
+                                width: parent.chipW
                                 height: ThemePriliv.tapMin
                                 radius: 14
-                                color: current ? ThemePriliv.accent : ThemePriliv.surfaceRaised
+                                scale: hzTap.pressed ? 0.96 : 1.0
+                                color: current ? ThemePriliv.accent
+                                     : hzTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceRaised
                                 border.width: 1
                                 border.color: current ? ThemePriliv.accent : ThemePriliv.rimColor
                                 Text {
@@ -785,7 +899,7 @@ Item {
                                     font.family: ThemePriliv.fontBody; font.pixelSize: 14; font.weight: Font.DemiBold
                                     color: current ? ThemePriliv.accentText : ThemePriliv.textPrimary
                                 }
-                                TapHandler { onTapped: naomiDisplay.setRefresh(modelData) }
+                                TapHandler { id: hzTap; onTapped: naomiDisplay.setRefresh(modelData) }
                             }
                         }
                     }
@@ -833,7 +947,7 @@ Item {
                     ControlTile {
                         width: parent.w2
                         icon: "keyboard"
-                        title: "Автоклавиатура"
+                        title: "Клавиатура"
                         subtitle: (naomiKeyboard && naomiKeyboard.autoShow) ? "Авто (IME)" : "Вручную"
                         active: naomiKeyboard ? naomiKeyboard.autoShow : false
                         onActivated: if (naomiKeyboard) naomiKeyboard.setAutoShow(!naomiKeyboard.autoShow)
@@ -878,6 +992,24 @@ Item {
                     }
                 }
             }
+        }
+    }
+
+    // Тонкий вертикальный индикатор прокрутки
+    Rectangle {
+        visible: contentFlick.contentHeight > contentFlick.height + 4
+        anchors.right: parent.right
+        anchors.rightMargin: 6
+        width: 4
+        radius: 2
+        color: ThemePriliv.focus
+        opacity: contentFlick.moving ? 0.85 : 0.32
+        y: 20 + Math.max(0, Math.min(1, contentFlick.contentY / Math.max(1, contentFlick.contentHeight - contentFlick.height)))
+               * Math.max(0, contentFlick.height - height)
+        height: Math.max(32, Math.round(contentFlick.height * contentFlick.height / Math.max(1, contentFlick.contentHeight)))
+        Behavior on opacity {
+            enabled: !ThemePriliv.reducedMotion
+            NumberAnimation { duration: 180 }
         }
     }
 }

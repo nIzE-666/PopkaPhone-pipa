@@ -71,7 +71,12 @@ void WasapiLoopback::loop() {
             continue;
         }
 
-        const uint32_t rate = pwfx->nSamplesPerSec;
+        LPWSTR curDevId = nullptr;
+        device->GetId(&curDevId);
+        std::wstring activeDevId = curDevId ? std::wstring(curDevId) : std::wstring();
+        if (curDevId) CoTaskMemFree(curDevId);
+
+        const uint32_t srcRate = pwfx->nSamplesPerSec;
         const uint16_t srcCh = std::max<uint16_t>(1, pwfx->nChannels);
         const uint16_t bits = pwfx->wBitsPerSample;
         bool isFloat = (pwfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
@@ -82,10 +87,40 @@ void WasapiLoopback::loop() {
             isPcm = std::memcmp(&ext->SubFormat, &kSubTypePcm, sizeof(GUID)) == 0;
         }
 
+        // Если на Windows выбран DAC >96 кГц (например 192/384 кГц), децимируем до <=96 кГц (обычно 48 кГц),
+        // чтобы планшетный PulseAudio-приёмник не отбрасывал звук молча.
+        uint32_t decim = 1;
+        while (srcRate / decim > 96000 && decim < 8)
+            decim *= 2;
+        const uint32_t outRate = srcRate / decim;
+
         std::vector<int16_t> outStereo;
+        std::vector<int16_t> decimated;
         outStereo.reserve(4096);
+        decimated.reserve(2048);
+        ULONGLONG lastDevCheckMs = GetTickCount64();
 
         while (m_running.load(std::memory_order_relaxed)) {
+            // Раз в ~800 мс проверяем, не сменил ли пользователь аудиовыход по умолчанию в трее Windows
+            // (если старый выход остался физически включён, WASAPI не выдаст AUDCLNT_E_DEVICE_INVALIDATED!).
+            const ULONGLONG nowMs = GetTickCount64();
+            if (nowMs - lastDevCheckMs >= 800) {
+                lastDevCheckMs = nowMs;
+                IMMDevice *defDev = nullptr;
+                if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev) {
+                    LPWSTR defId = nullptr;
+                    if (SUCCEEDED(defDev->GetId(&defId)) && defId) {
+                        bool changed = (activeDevId != defId);
+                        CoTaskMemFree(defId);
+                        if (changed) {
+                            defDev->Release();
+                            break; // переинициализируем loopback на новое устройство по умолчанию!
+                        }
+                    }
+                    defDev->Release();
+                }
+            }
+
             UINT32 pktLen = 0;
             if (FAILED(capture->GetNextPacketSize(&pktLen)))
                 break;
@@ -103,6 +138,7 @@ void WasapiLoopback::loop() {
                 if (numFrames > 0 && !(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
                     outStereo.resize(size_t(numFrames) * 2);
                     int maxAbs = 0;
+                    bool decoded = true;
                     if (isFloat && bits == 32) {
                         const float *f = reinterpret_cast<const float *>(data);
                         for (UINT32 i = 0; i < numFrames; ++i) {
@@ -134,7 +170,7 @@ void WasapiLoopback::loop() {
                             outStereo[i * 2 + 1] = sr;
                             maxAbs = std::max(maxAbs, std::max(std::abs(int(sl)), std::abs(int(sr))));
                         }
-                    } else {
+                    } else if (isPcm && bits == 16) {
                         const int16_t *s = reinterpret_cast<const int16_t *>(data);
                         for (UINT32 i = 0; i < numFrames; ++i) {
                             int16_t sl = s[i * srcCh];
@@ -143,10 +179,39 @@ void WasapiLoopback::loop() {
                             outStereo[i * 2 + 1] = sr;
                             maxAbs = std::max(maxAbs, std::max(std::abs(int(sl)), std::abs(int(sr))));
                         }
+                    } else if (isPcm && bits == 8) {
+                        const uint8_t *u8 = reinterpret_cast<const uint8_t *>(data);
+                        for (UINT32 i = 0; i < numFrames; ++i) {
+                            int16_t sl = int16_t((int(u8[i * srcCh]) - 128) << 8);
+                            int16_t sr = srcCh >= 2 ? int16_t((int(u8[i * srcCh + 1]) - 128) << 8) : sl;
+                            outStereo[i * 2] = sl;
+                            outStereo[i * 2 + 1] = sr;
+                            maxAbs = std::max(maxAbs, std::max(std::abs(int(sl)), std::abs(int(sr))));
+                        }
+                    } else {
+                        decoded = false;
                     }
                     // Детектор тишины: не гоняем пустые нули по Wi-Fi/USB
-                    if (maxAbs > 16 && m_cb)
-                        m_cb(outStereo.data(), numFrames, rate, 2);
+                    if (decoded && maxAbs > 16 && m_cb) {
+                        if (decim == 1) {
+                            m_cb(outStereo.data(), numFrames, outRate, 2);
+                        } else {
+                            const UINT32 outFrames = numFrames / decim;
+                            if (outFrames > 0) {
+                                decimated.resize(size_t(outFrames) * 2);
+                                for (UINT32 i = 0; i < outFrames; ++i) {
+                                    int32_t sumL = 0, sumR = 0;
+                                    for (uint32_t k = 0; k < decim; ++k) {
+                                        sumL += outStereo[(i * decim + k) * 2];
+                                        sumR += outStereo[(i * decim + k) * 2 + 1];
+                                    }
+                                    decimated[i * 2] = int16_t(sumL / int32_t(decim));
+                                    decimated[i * 2 + 1] = int16_t(sumR / int32_t(decim));
+                                }
+                                m_cb(decimated.data(), outFrames, outRate, 2);
+                            }
+                        }
+                    }
                 }
                 capture->ReleaseBuffer(numFrames);
                 if (FAILED(capture->GetNextPacketSize(&pktLen)))

@@ -5,6 +5,9 @@
   "description": "Отправляет видео напрямую на аппаратный декодер Xiaomi Pad 6 (PopkaPhone) без перекодирования экрана ПК.",
   "permissions": ["activeTab"],
   "host_permissions": ["http://127.0.0.1:47205/*", "https://www.youtube.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
   "content_scripts": [
     {
       "matches": ["https://www.youtube.com/*", "https://m.youtube.com/*"],

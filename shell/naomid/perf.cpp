@@ -277,7 +277,7 @@ void Perf::applyTabletProfile()
     if (prof == QLatin1String("eco")) {
         ratios[0] = 0.75; ratios[1] = 0.65; ratios[2] = 0.55;
         sampleUs = 30000; upThresh = 85; ioBusy = 0; downFactor = 1;
-        boostFreq = "0:1036800 4:0"; boostMs = 40;
+        boostFreq = "0:1036800 4:0 7:0"; boostMs = 40;
         gpuMaxLvl = m_gpuLevels > 4 ? 4 : 0;   // ~441 MHz cap on Adreno 650
     } else if (prof == QLatin1String("performance")) {
         ratios[0] = 1.0; ratios[1] = 1.0; ratios[2] = 1.0;
@@ -292,7 +292,7 @@ void Perf::applyTabletProfile()
         ratios[1] = std::min(ratios[1], 0.65);
         ratios[2] = std::min(ratios[2], 0.55);
         gpuMaxLvl = std::max(gpuMaxLvl, m_gpuLevels > 3 ? 3 : 0);
-        boostFreq = "0:0 4:0";
+        boostFreq = "0:0 4:0 7:0";
         boostMs = 0;
     } else if (therm == 2) {
         ratios[0] = std::min(ratios[0], 0.92);
@@ -402,15 +402,23 @@ void Perf::applyInteractionFloors(bool on)
 void Perf::updateShellPid()
 {
     static const QByteArray kShellComm = QByteArrayLiteral("naomi-shell");
+    if (m_shellPid != 0 && isProcessComm(m_shellPid, kShellComm)) {
+        if (!calledFromDBus() || message().service() == m_shellBusName)
+            return;
+    }
     if (calledFromDBus()) {
-        const uint callerPid = bus().interface()->servicePid(message().service()).value();
+        const QString svc = message().service();
+        const uint callerPid = bus().interface()->servicePid(svc).value();
         if (isProcessComm(callerPid, kShellComm)) {
             m_shellPid = callerPid;
+            m_shellBusName = svc;
             return;
         }
     }
-    if (!isProcessComm(m_shellPid, kShellComm))
+    if (!isProcessComm(m_shellPid, kShellComm)) {
+        m_shellBusName.clear();
         m_shellPid = findProcessByComm(kShellComm);
+    }
 }
 
 void Perf::applyTabletSchedtune()
@@ -533,7 +541,7 @@ void Perf::updateWakeLock()
     }
     if (deepSuspend()) {
         if (!m_suspendTimer.isActive())
-            m_suspendTimer.start();
+            m_suspendTimer.start(15000);
     } else if (!m_wakeLockHeld) {
         if (writeFile(QStringLiteral("/sys/power/wake_lock"), kWakeLockName, true))
             m_wakeLockHeld = true;

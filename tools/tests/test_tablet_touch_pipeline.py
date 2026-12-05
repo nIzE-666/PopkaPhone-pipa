@@ -22,7 +22,7 @@ class TabletTouchPipelineTest(unittest.TestCase):
         src = (ROOT / "shell/touch/touch_resampler.cpp").read_text(encoding="utf-8")
         self.assertIn("slot.down = false;", src)
         self.assertIn("slot.up = false;", src)
-        self.assertIn("std::max(m_latest.timestampNs, sampleTimeNs)", src)
+        self.assertIn("aheadNs > 0 && aheadNs <= kMaxExtrapolationNs", src)
 
     def test_palm_rejector_calibrated_for_nvt_touchscreen(self):
         hdr = (ROOT / "shell/touch/palm_rejector.h").read_text(encoding="utf-8")

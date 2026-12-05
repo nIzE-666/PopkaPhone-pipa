@@ -195,12 +195,22 @@ bool WinHwEncoder::tryOpenCodec(const GUID &subtype, bool hardwareOnly, int widt
 void WinHwEncoder::drainAsyncEvents(bool waitOnce) {
     if (!m_isAsync || !m_evGen)
         return;
-    for (int step = 0; step < 16; ++step) {
+    const ULONGLONG deadline = waitOnce ? (GetTickCount64() + 200ULL) : 0ULL;
+    bool gotAny = false;
+    for (int step = 0; step < 32; ++step) {
         IMFMediaEvent *ev = nullptr;
-        DWORD flags = (waitOnce && step == 0) ? 0 : MF_EVENT_FLAG_NO_WAIT;
-        HRESULT hr = m_evGen->GetEvent(flags, &ev);
+        HRESULT hr = m_evGen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
+        if (hr == MF_E_NO_EVENTS_AVAILABLE) {
+            if (waitOnce && !gotAny && GetTickCount64() < deadline) {
+                Sleep(1);
+                --step;
+                continue;
+            }
+            break;
+        }
         if (FAILED(hr) || !ev)
             break;
+        gotAny = true;
         MediaEventType met = MEUnknown;
         ev->GetType(&met);
         ev->Release();
@@ -277,14 +287,25 @@ bool WinHwEncoder::encodeNv12(const uint8_t *nv12, size_t nv12Size, uint64_t pts
     MFT_OUTPUT_DATA_BUFFER odb{};
     odb.dwStreamID = 0;
     IMFSample *outSample = nullptr;
-    if (!m_mftProvidesSamples) {
+    auto allocOutSample = [&]() -> bool {
+        if (outSample) { outSample->Release(); outSample = nullptr; }
+        odb.pSample = nullptr;
+        if (m_mftProvidesSamples)
+            return true;
         IMFMediaBuffer *ob = nullptr;
-        MFCreateSample(&outSample);
-        MFCreateMemoryBuffer(std::max<DWORD>(m_outBufSize, 512 * 1024), &ob);
+        const DWORD cap = std::max<DWORD>(m_outBufSize, 2u * 1024u * 1024u);
+        if (FAILED(MFCreateSample(&outSample)) || !outSample || FAILED(MFCreateMemoryBuffer(cap, &ob)) || !ob) {
+            if (ob) ob->Release();
+            if (outSample) { outSample->Release(); outSample = nullptr; }
+            return false;
+        }
         outSample->AddBuffer(ob);
         ob->Release();
         odb.pSample = outSample;
-    }
+        return true;
+    };
+    if (!allocOutSample())
+        return false;
 
     DWORD status = 0;
     HRESULT hr = m_mft->ProcessOutput(0, 1, &odb, &status);
@@ -295,7 +316,13 @@ bool WinHwEncoder::encodeNv12(const uint8_t *nv12, size_t nv12Size, uint64_t pts
             m_mft->SetOutputType(0, newType, 0);
             newType->Release();
         }
-        hr = m_mft->ProcessOutput(0, 1, &odb, &status);
+        MFT_OUTPUT_STREAM_INFO osi{};
+        if (SUCCEEDED(m_mft->GetOutputStreamInfo(0, &osi))) {
+            m_outBufSize = osi.cbSize;
+            m_mftProvidesSamples = (osi.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+        }
+        if (allocOutSample())
+            hr = m_mft->ProcessOutput(0, 1, &odb, &status);
     }
     if (m_isAsync && m_haveOutputs > 0)
         --m_haveOutputs;

@@ -64,9 +64,9 @@ Column {
             label: "Ночной тёплый фильтр"
             value: Math.min(1.0, page.sw.ui.nightFilter / 0.60)
             fillColor: ThemePriliv.statusWarn
-            onIconClicked: page.sw.ui.nightFilter = page.sw.ui.nightFilter > 0.05 ? 0.0 : 0.30
-            onMoved: (v) => { page.sw.ui.nightFilter = Math.round(v * 12) * 0.05 }
-            onCommitted: (v) => { page.sw.ui.nightFilter = Math.round(v * 12) * 0.05 }
+            onIconClicked: page.sw.ui.nightFilter = page.sw.ui.nightFilter > 0.03 ? 0.0 : 0.24
+            onMoved: (v) => { page.sw.ui.nightFilter = Math.round(v * 20) * 0.03 }
+            onCommitted: (v) => { page.sw.ui.nightFilter = Math.round(v * 20) * 0.03 }
         }
 
         Flow {
@@ -75,13 +75,13 @@ Column {
             Repeater {
                 model: [
                     { v: 0.0, t: "Выкл" },
-                    { v: 0.2, t: "Мягкий (20%)" },
-                    { v: 0.4, t: "Ночной (40%)" }
+                    { v: 0.18, t: "Мягкий (30%)" },
+                    { v: 0.36, t: "Ночной (60%)" }
                 ]
                 PrilivChip {
                     required property var modelData
                     text: modelData.t
-                    active: Math.abs(page.sw.ui.nightFilter - modelData.v) < 0.03
+                    active: Math.abs(page.sw.ui.nightFilter - modelData.v) < 0.025
                     onClicked: page.sw.ui.nightFilter = modelData.v
                 }
             }
@@ -107,7 +107,7 @@ Column {
                 PrilivChip {
                     required property int modelData
                     text: modelData + " Гц"
-                    active: Math.abs(naomiDisplay.refreshHz - modelData) < 0.8
+                    active: naomiDisplay.targetRefreshHz === modelData
                     onClicked: naomiDisplay.setRefresh(modelData)
                 }
             }

@@ -402,6 +402,7 @@ void DisplayDecoder::onSample(GstSample *sample, int generation)
     const size_t needY = size_t(offY) + size_t(strideY) * size_t(h);
     const size_t needUV = size_t(offUV) + size_t(strideUV) * size_t((h + 1) / 2);
     if (hold->map.size < needY || hold->map.size < needUV) {
+        hold.reset(); // unmap GstBuffer BEFORE freeing owning GstSample
         gst_sample_unref(sample);
         return;
     }
@@ -467,7 +468,6 @@ public:
     {
         delete m_texture;
         m_texture = nullptr;
-        m_hold.reset();
     }
     void setSlot(std::shared_ptr<DisplayDecoder::FrameSlot> slot)
     {
@@ -517,7 +517,6 @@ public:
                 updates->uploadTexture(m_texture, QRhiTextureUploadEntry(0, 0, QRhiTextureSubresourceUploadDescription(black)));
                 m_blank = true;
             }
-            m_hold.reset();
             return;
         }
         if (frame->serial == m_serial)
@@ -525,13 +524,14 @@ public:
 
         const int stride = m_plane == 0 ? frame->strideY : frame->strideUV;
         const uint8_t *data = m_plane == 0 ? frame->y : frame->uv;
-        QRhiTextureSubresourceUploadDescription desc(
-            QByteArray::fromRawData(reinterpret_cast<const char *>(data), stride * size.height()));
+        // Copy plane bytes into an owning QByteArray so the GstSample/MediaCodec buffer is released
+        // immediately on exit (never pinned across frames in the scene graph during GST_STATE_NULL).
+        QByteArray copy(reinterpret_cast<const char *>(data), stride * size.height());
+        QRhiTextureSubresourceUploadDescription desc(copy);
         desc.setDataStride(quint32(stride));
         desc.setSourceSize(size);
         updates->uploadTexture(m_texture, QRhiTextureUploadEntry(0, 0, desc));
         m_serial = frame->serial;
-        m_hold = std::move(frame);
         m_blank = false;
     }
 
@@ -543,7 +543,6 @@ private:
     QSize m_size;
     quint64 m_serial = 0;
     bool m_blank = false;
-    std::shared_ptr<const DecodedNv12Frame> m_hold;
 };
 
 class CleanupProviderJob : public QRunnable
@@ -587,6 +586,15 @@ DisplayVideoPlane::~DisplayVideoPlane()
             delete m_provider;
         m_provider = nullptr;
     }
+}
+
+void DisplayVideoPlane::itemChange(ItemChange change, const ItemChangeData &value)
+{
+    if (change == ItemSceneChange && value.window) {
+        connect(value.window, &QQuickWindow::sceneGraphInvalidated,
+                this, &DisplayVideoPlane::invalidateSceneGraph, Qt::DirectConnection);
+    }
+    QQuickItem::itemChange(change, value);
 }
 
 void DisplayVideoPlane::releaseResources()

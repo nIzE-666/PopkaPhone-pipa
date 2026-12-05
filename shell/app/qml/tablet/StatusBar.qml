@@ -12,6 +12,7 @@ Item {
     property int dateFormat: 1
     property bool hasActiveApp: false
     property string activeAppTitle: ""
+    property string activeAppIcon: "apps"
     property bool quickSettingsOpen: false
     property bool notificationsOpen: false
     property bool immersive: false
@@ -44,11 +45,10 @@ Item {
         if (dateFormat === 0) return timeStr
         const ruDays = ["ВС", "ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ"]
         const ruMon = ["ЯНВ", "ФЕВ", "МАР", "АПР", "МАЯ", "ИЮН", "ИЮЛ", "АВГ", "СЕН", "ОКТ", "НОЯ", "ДЕК"]
-        const enDays = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
         const dd = d.getDate()
         const mo = d.getMonth() + 1
         if (dateFormat === 2) return timeStr + " · " + (dd < 10 ? "0" + dd : dd) + "." + (mo < 10 ? "0" + mo : mo)
-        if (dateFormat === 3) return timeStr + " · " + enDays[d.getDay()] + " " + dd
+        if (dateFormat === 3) return timeStr + " · " + ruDays[d.getDay()] + " " + dd
         return timeStr + " · " + ruDays[d.getDay()] + " " + dd + " " + ruMon[d.getMonth()]
     }
 
@@ -90,7 +90,6 @@ Item {
         StatusItem {
             id: clockItem
             label: bar.formatClock(bar.now)
-            highlighted: bar.notificationsOpen
             onClicked: bar.notificationsToggled()
         }
 
@@ -98,21 +97,26 @@ Item {
         Rectangle {
             visible: bar.hasActiveApp && bar.activeAppTitle !== ""
             anchors.verticalCenter: parent.verticalCenter
-            height: 32
+            height: 40
             width: Math.min(280, appTitleRow.implicitWidth + 24)
-            radius: 16
-            color: ThemePriliv.surfaceRaised
+            radius: 20
+            scale: activePillTap.pressed ? 0.96 : 1.0
+            color: activePillTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceRaised
             border.width: 1
             border.color: ThemePriliv.rimSoft
+            Behavior on scale {
+                enabled: !ThemePriliv.reducedMotion
+                NumberAnimation { duration: 100 }
+            }
 
             Row {
                 id: appTitleRow
                 anchors.centerIn: parent
                 spacing: 6
                 Text {
-                    text: "apps"
+                    text: bar.activeAppIcon || "apps"
                     font.family: ThemePriliv.fontIcons
-                    font.pixelSize: 16
+                    font.pixelSize: 17
                     color: ThemePriliv.accent
                     anchors.verticalCenter: parent.verticalCenter
                 }
@@ -129,6 +133,7 @@ Item {
             }
 
             TapHandler {
+                id: activePillTap
                 onTapped: bar.homeClicked()
             }
         }
@@ -146,6 +151,7 @@ Item {
             visible: naomiKeyboard !== null
             icon: "keyboard"
             active: naomiKeyboard !== null && naomiKeyboard.visible
+            highlighted: active
             iconColor: active ? ThemePriliv.accent : ThemePriliv.textSecondary
             onClicked: bar.keyboardClicked()
         }

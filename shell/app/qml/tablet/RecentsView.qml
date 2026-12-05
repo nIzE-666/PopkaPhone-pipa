@@ -283,6 +283,13 @@ Item {
                         }
 
                         // Тап по телу карточки активирует окно (строго ниже кнопок закрытия и Split/PiP!)
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: ThemePriliv.radiusCard
+                            color: ThemePriliv.surfacePressed
+                            opacity: cardTap.pressed ? 0.45 : 0.0
+                            z: 0
+                        }
                         MouseArea {
                             id: cardTap
                             anchors.fill: parent
@@ -333,30 +340,19 @@ Item {
                                     font.weight: Font.DemiBold
                                     color: ThemePriliv.textPrimary
                                 }
-                                Row {
-                                    spacing: 8
-                                    Text {
-                                        text: recents.kindLabel(modelData.kind)
-                                        font.family: ThemePriliv.fontBody
-                                        font.pixelSize: 13
-                                        color: ThemePriliv.textSecondary
+                                Text {
+                                    width: parent.width
+                                    elide: Text.ElideRight
+                                    text: {
+                                        const parts = [recents.kindLabel(modelData.kind)]
+                                        const sl = recents.slotLabel(modelData.slot)
+                                        if (sl !== "") parts.push(sl)
+                                        if (modelData.frozen) parts.push("Заморожено (0% CPU)")
+                                        return parts.join(" · ")
                                     }
-                                    Text {
-                                        visible: recents.slotLabel(modelData.slot) !== ""
-                                        text: "· " + recents.slotLabel(modelData.slot)
-                                        font.family: ThemePriliv.fontBody
-                                        font.pixelSize: 13
-                                        font.weight: Font.DemiBold
-                                        color: ThemePriliv.focus
-                                    }
-                                    Text {
-                                        visible: !!modelData.frozen
-                                        text: "· Заморожено (0% CPU)"
-                                        font.family: ThemePriliv.fontBody
-                                        font.pixelSize: 12
-                                        font.weight: Font.Medium
-                                        color: ThemePriliv.statusActive
-                                    }
+                                    font.family: ThemePriliv.fontBody
+                                    font.pixelSize: 13
+                                    color: modelData.frozen ? ThemePriliv.statusActive : ThemePriliv.textSecondary
                                 }
                             }
                         }

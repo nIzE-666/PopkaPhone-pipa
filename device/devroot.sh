@@ -53,7 +53,7 @@ in_env() {  # $1 — userspec, остальное — команда
 
 case "${1:-status}" in
     create)
-        if [ -e "$DR/etc/os-release" ]; then echo "среда уже есть: $DR"; exit 0; fi
+        if [ -e "$DR/.ready" ]; then echo "среда уже есть: $DR"; exit 0; fi
         mountpoint -q /userdata || { echo 'для копии корня нужно отдельное монтирование /userdata' >&2; exit 1; }
         mkdir -p "$DR"
         src=$(mktemp -d)
@@ -63,6 +63,7 @@ case "${1:-status}" in
         # службы при установке пакетов в среде не запускать
         printf '#!/bin/sh\nexit 101\n' > "$DR/usr/sbin/policy-rc.d"
         chmod 755 "$DR/usr/sbin/policy-rc.d"
+        touch "$DR/.ready"
         echo "создано: $DR ($(du -sh "$DR" | cut -f1))"
         ;;
     packages)
@@ -73,7 +74,11 @@ case "${1:-status}" in
     root) shift; in_env root "$@" ;;
     user) shift; in_env phablet:phablet "$@" ;;
     status)
-        [ -e "$DR/etc/os-release" ] && echo "среда: $DR ($(du -sh "$DR" 2>/dev/null | cut -f1))" || echo "среды нет"
+        if [ -e "$DR/.ready" ] || [ -e "$DR/usr/sbin/policy-rc.d" ]; then
+            echo "среда: $DR ($(du -sh "$DR" 2>/dev/null | cut -f1))"
+        else
+            echo "среды нет"
+        fi
         for d in $BINDS; do mounted "$d" && printf '%s ' "$d"; done; echo
         ;;
     *) echo "использование: $0 create|mount|umount|root|user|status" >&2; exit 2 ;;

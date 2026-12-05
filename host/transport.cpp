@@ -136,17 +136,21 @@ void DualTransport::usbLoop() {
             if (n <= 0) break;
             rx.insert(rx.end(), tmp, tmp + n);
             size_t off = 0;
+            bool framingError = false;
             while (rx.size() - off >= 4) {
                 uint32_t len = rd32(rx.data() + off);
-                if (len < 1 || len > kMaxTcpMessage) { off = rx.size(); break; }
+                if (len < 1 || len > kMaxTcpMessage) { framingError = true; break; }
                 if (rx.size() - off < 4 + len) break;
                 uint8_t type = rx[off + 4];
-                if (type == Nack)
+                if (type == Nack) {
                     handleNack(rx.data() + off + 5, len - 1);
-                else if (m_onMsg)
+                } else if (m_onMsg) {
+                    std::lock_guard<std::mutex> mg(m_msgMutex);
                     m_onMsg(type, rx.data() + off + 5, len - 1);
+                }
                 off += 4 + len;
             }
+            if (framingError) break;
             if (off > 0) rx.erase(rx.begin(), rx.begin() + ptrdiff_t(off));
         }
 
@@ -258,10 +262,12 @@ void DualTransport::udpLoop() {
                 continue;
             m_lastUdpRxMs = GetTickCount64();
             uint8_t type = plain[0];
-            if (type == Nack)
+            if (type == Nack) {
                 handleNack(plain.data() + 1, plain.size() - 1);
-            else if (m_onMsg)
+            } else if (m_onMsg) {
+                std::lock_guard<std::mutex> mg(m_msgMutex);
                 m_onMsg(type, plain.data() + 1, plain.size() - 1);
+            }
             continue;
         }
 
@@ -282,6 +288,10 @@ void DualTransport::udpLoop() {
             m_pendingCommitValid = true;
             std::string code = m_crypto.computeSixDigitCode(m_pendingPeerStatic, m_pendingPeerEph);
             if (m_onPairCode) m_onPairCode(code);
+        } else if (first == PairConfirm && m_pairingActive && n >= 2 && buf[1] == 0) {
+            // Планшет отклонил сопряжение — немедленно завершаем режим пейринга.
+            m_pairingActive = false;
+            m_pendingCommitValid = false;
         } else if (first == PairDone && m_pairingActive && m_pendingCommitValid && n >= 1 + 17 && buf[1] == 1) {
             if (!m_crypto.verifyPairDoneMac(m_pendingPeerStatic, m_pendingPeerEph, m_pendingCommit, buf + 2))
                 continue;
@@ -293,7 +303,8 @@ void DualTransport::udpLoop() {
                 m_udpConnected.store(true);
                 notifyState();
             }
-        } else if (first == AuthReply && !m_pairingActive && n >= 1 + 80) {
+        } else if (first == AuthReply && !m_pairingActive && !m_udpConnected.load()
+                   && m_crypto.awaitingAuthReply() && n >= 1 + 80) {
             std::array<uint8_t, 32> peerStatic{}, peerEph{};
             std::memcpy(peerStatic.data(), buf + 1, 32);
             std::memcpy(peerEph.data(), buf + 33, 32);
@@ -420,21 +431,25 @@ void DualTransport::sendVideoFrame(uint32_t frameId, uint64_t captureUs, uint8_t
 void DualTransport::handleNack(const uint8_t *body, size_t len) {
     if (len < 6) return;
     const uint32_t frameId = rd32(body + 0);
-    const uint16_t rcnt = rd16(body + 4);
+    const uint16_t rcnt = std::min<uint16_t>(rd16(body + 4), 64);
     if (len < 6 + size_t(rcnt) * 4) return;
 
     std::vector<std::vector<uint8_t>> toResend;
+    constexpr size_t kMaxResendPerNack = 64;
     {
         std::lock_guard<std::mutex> g(m_histMutex);
         for (const auto &f : m_frameHist) {
             if (f.frameId != frameId) continue;
-            for (uint16_t r = 0; r < rcnt; ++r) {
+            std::vector<bool> seen(f.chunks.size(), false);
+            for (uint16_t r = 0; r < rcnt && toResend.size() < kMaxResendPerNack; ++r) {
                 uint16_t start = rd16(body + 6 + r * 4);
                 uint16_t count = rd16(body + 8 + r * 4);
-                for (uint16_t k = 0; k < count; ++k) {
+                for (uint16_t k = 0; k < count && toResend.size() < kMaxResendPerNack; ++k) {
                     size_t idx = size_t(start) + k;
-                    if (idx < f.chunks.size())
+                    if (idx < f.chunks.size() && !seen[idx]) {
+                        seen[idx] = true;
                         toResend.push_back(f.chunks[idx]);
+                    }
                 }
             }
             break;

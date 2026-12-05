@@ -83,6 +83,7 @@ private:
     Gpu *m_gpu;
     QSet<QString> m_holders;
     QDBusServiceWatcher m_watch;
+    QString m_shellBusName;
     uint m_shellPid = 0;
     QFile m_cpuLatency;
     qint32 m_cpuLatencyUs = 0;

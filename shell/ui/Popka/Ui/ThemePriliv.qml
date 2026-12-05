@@ -45,10 +45,12 @@ QtObject {
     readonly property color glassPanel: Qt.rgba(20 / 255, 32 / 255, 58 / 255, 0.94)
     readonly property color scrim: Qt.rgba(7 / 255, 12 / 255, 24 / 255, 0.56)
 
-    // ---------- Типографика (безопасный fallback при отсутствии Manrope/Inter в системе) ----------
+    // ---------- Типографика (на pipa установлен Google Sans; Manrope/Inter используются при наличии) ----------
     readonly property var availableFonts: Qt.fontFamilies()
-    readonly property string fontDisplay: availableFonts.indexOf("Manrope") >= 0 ? "Manrope" : "Google Sans"
-    readonly property string fontBody: availableFonts.indexOf("Inter") >= 0 ? "Inter" : "Google Sans"
+    readonly property string fontDisplay: availableFonts.indexOf("Google Sans") >= 0 ? "Google Sans"
+                                        : (availableFonts.indexOf("Manrope") >= 0 ? "Manrope" : "Ubuntu")
+    readonly property string fontBody: availableFonts.indexOf("Google Sans") >= 0 ? "Google Sans"
+                                     : (availableFonts.indexOf("Inter") >= 0 ? "Inter" : "Ubuntu")
     readonly property string fontMono: "Ubuntu Sans Mono"
     readonly property string fontIcons: "Material Symbols Rounded"
 

@@ -39,7 +39,6 @@ Column {
                     visible: page.hasDisplayRx && page.rxActive
                     icon: "open_in_full"
                     text: "На весь экран"
-                    active: true
                     onClicked: {
                         if (page.sw && page.sw.desk && typeof page.sw.desk.openSecondDisplay === "function")
                             page.sw.desk.openSecondDisplay()
@@ -62,31 +61,56 @@ Column {
             }
         }
 
-        SettingsRow {
+        Rectangle {
             visible: page.hasDisplayRx && naomiDisplayRx.pairingCode !== ""
-            divider: true
             width: parent.width
-            title: "Код сопряжения Wi-Fi (X25519 + AES-256-GCM)"
-            subtitle: "Сравните 6 цифр на экране Windows и подтвердите"
-            Row {
+            height: rxPairCol.implicitHeight + 24
+            radius: 18
+            color: ThemePriliv.accentSoft
+            border.width: 1
+            border.color: ThemePriliv.accent
+
+            Column {
+                id: rxPairCol
+                x: 16; y: 12
+                width: parent.width - 32
                 spacing: 10
                 Text {
-                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: "Код сопряжения Wi-Fi (X25519 + AES-256-GCM)"
+                    font.family: ThemePriliv.fontBody; font.pixelSize: 14; font.weight: Font.Bold
+                    color: ThemePriliv.textPrimary
+                }
+                Text {
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: "Сравните 6 цифр на экране Windows и подтвердите"
+                    font.family: ThemePriliv.fontBody; font.pixelSize: 13
+                    color: ThemePriliv.textSecondary
+                }
+                Text {
                     text: page.hasDisplayRx ? naomiDisplayRx.pairingCode : ""
                     font.family: ThemePriliv.fontMono
-                    font.pixelSize: 22
+                    font.pixelSize: 28
                     font.weight: Font.Bold
                     color: ThemePriliv.accent
                 }
-                PrilivChip {
-                    active: true
-                    text: "Подтвердить"
-                    onClicked: if (page.hasDisplayRx) naomiDisplayRx.confirmPairing(true)
-                }
-                PrilivChip {
-                    danger: true
-                    text: "Отклонить"
-                    onClicked: if (page.hasDisplayRx) naomiDisplayRx.confirmPairing(false)
+                Flow {
+                    width: parent.width
+                    spacing: 10
+                    PrilivChip {
+                        active: true
+                        icon: "check"
+                        text: "Подтвердить"
+                        onClicked: if (page.hasDisplayRx) naomiDisplayRx.confirmPairing(true)
+                    }
+                    PrilivChip {
+                        danger: true
+                        icon: "close"
+                        text: "Отклонить"
+                        onClicked: if (page.hasDisplayRx) naomiDisplayRx.confirmPairing(false)
+                    }
                 }
             }
         }
@@ -145,7 +169,6 @@ Column {
             PrilivChip {
                 icon: "download"
                 text: "С ПК → Планшет"
-                active: true
                 disabled: naomiSystemTools.pcClipboardBusy
                 onClicked: naomiSystemTools.pullPcClipboard()
             }

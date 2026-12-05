@@ -707,16 +707,22 @@ class TabletDriver:
                         pass
                 await asyncio.sleep(0.25)
 
-        # Fallback 1: grim (Wayland)
-        tmp_grim = Path("/tmp/pipa-bot-grim.png")
+        # Fallback 1: grim (Wayland) using unique temp file to avoid symlink/race attacks
         env = self._session_env()
         env.setdefault("WAYLAND_DISPLAY", "wayland-naomi")
-        rc_g, _, _ = await self._run_cmd(["grim", str(tmp_grim)], timeout=5.0, env=env)
-        if rc_g == 0 and tmp_grim.is_file():
+        tmp_grim = Path(tempfile.gettempdir()) / f"pipa-bot-grim-{secrets.token_hex(8)}.png"
+        try:
+            rc_g, _, _ = await self._run_cmd(["grim", str(tmp_grim)], timeout=5.0, env=env)
+            if rc_g == 0 and tmp_grim.is_file():
+                try:
+                    data = tmp_grim.read_bytes()
+                    if data.startswith(PNG_MAGIC):
+                        return data, "Скриншот экрана планшета (grim)"
+                except OSError:
+                    pass
+        finally:
             try:
-                data = tmp_grim.read_bytes()
-                if data.startswith(PNG_MAGIC):
-                    return data, "Скриншот экрана планшета (grim)"
+                tmp_grim.unlink(missing_ok=True)
             except OSError:
                 pass
 
@@ -1126,7 +1132,7 @@ class TabletDriver:
             kwargs: Dict[str, Any] = {
                 "stdin": asyncio.subprocess.DEVNULL,
                 "stdout": asyncio.subprocess.DEVNULL,
-                "stderr": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.DEVNULL,
                 "env": self._camera_env(),
             }
             if os.name != "nt":
@@ -1135,10 +1141,21 @@ class TabletDriver:
             pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
             await asyncio.sleep(0.3)
             if proc.returncode is not None:
-                _, err_b = await proc.communicate()
+                await proc.wait()
                 pid_file.unlink(missing_ok=True)
-                err_txt = err_b.decode("utf-8", errors="replace").strip()[:200]
-                return False, f"Не удалось включить фонарик: {err_txt or f'код {proc.returncode}'}"
+                return False, f"Не удалось включить фонарик: код {proc.returncode}"
+            # Reap child asynchronously when torch finishes or is killed to avoid zombie processes.
+            async def _reap_torch(p: asyncio.subprocess.Process, pf: Path) -> None:
+                try:
+                    await p.wait()
+                finally:
+                    try:
+                        if pf.is_file() and pf.read_text(encoding="utf-8").strip() == str(p.pid):
+                            pf.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+            asyncio.create_task(_reap_torch(proc, pid_file))
             return True, "Фонарик включён."
         except FileNotFoundError:
             return False, f"Бинарник камеры не найден: {self.camera_bin}"

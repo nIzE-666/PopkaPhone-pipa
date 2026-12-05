@@ -20,7 +20,7 @@ Item {
         location: StandardPaths.writableLocation(StandardPaths.GenericConfigLocation) + "/naomi/keyboard.ini"
         category: "keyboard"
         property string langs: "ru-en"
-        property string style: (typeof naomiShellMode !== "undefined" && naomiShellMode === "tablet") ? "priliv" : "amber"
+        property string style: root.tablet ? "priliv" : "amber"
     }
     onLangsChanged: if (!bothLangs) {
         userLang = lang = langs   // один язык — сразу он
@@ -60,6 +60,8 @@ Item {
             pillDown: "#31587A",
             pillBorder: "#536784",
             voiceActive: "#FF9CAB",
+            voiceDown: "#FFB4C0",
+            voiceFg: "#181334",
             voiceSoft: "#2EFF9CAB",
             voiceBorder: "#99FF9CAB",
             voiceProc: "#7DE0B7",
@@ -93,6 +95,8 @@ Item {
             pillDown: "#2a2d35",
             pillBorder: "#18ffffff",
             voiceActive: "#e06452",
+            voiceDown: "#c95341",
+            voiceFg: "#ffffff",
             voiceSoft: "#2ae06452",
             voiceBorder: "#88e06452",
             voiceProc: "#63b6b0",
@@ -126,6 +130,8 @@ Item {
             pillDown: "#1a2946",
             pillBorder: "#2622d3ee",
             voiceActive: "#f43f5e",
+            voiceDown: "#e11d48",
+            voiceFg: "#ffffff",
             voiceSoft: "#2cf43f5e",
             voiceBorder: "#88f43f5e",
             voiceProc: "#a78bfa",
@@ -159,6 +165,8 @@ Item {
             pillDown: "#24242b",
             pillBorder: "#1cffffff",
             voiceActive: "#ef4444",
+            voiceDown: "#dc2626",
+            voiceFg: "#ffffff",
             voiceSoft: "#28ef4444",
             voiceBorder: "#88ef4444",
             voiceProc: "#94a3b8",
@@ -168,7 +176,7 @@ Item {
             hint: "#6a6a75"
         }
     })
-    readonly property var pal: palettes[style] ?? palettes.amber
+    readonly property var pal: palettes[style] ?? (tablet ? palettes.priliv : palettes.amber)
     function cycleStyle() {
         const idx = styleOrder.indexOf(style)
         style = styleOrder[(idx + 1) % styleOrder.length]
@@ -195,7 +203,7 @@ Item {
     readonly property real keyH: tablet ? Math.max(46, 130 * s) : 130 * s
     readonly property real keyRadius: tablet ? 10 : 15 * s
     readonly property real gap: tablet ? 8 : 33 * s
-    readonly property real barH: tablet ? 48 : 40
+    readonly property real barH: tablet ? 54 : 42
     readonly property real topPad: barH + (tablet ? 8 : 14 * s)
     readonly property real keysBottom: topPad + 4 * keyH + 3 * gap
     readonly property real touchLift: tablet ? 0 : 31 * s
@@ -782,9 +790,9 @@ Item {
 
                 Rectangle {
                     visible: root.tablet
-                    height: 32
-                    width: 34
-                    radius: 9
+                    height: 38
+                    width: 40
+                    radius: 10
                     color: leftTap.pressed ? root.pal.pillDown : root.pal.pillBg
                     border.width: 1
                     border.color: root.pal.pillBorder
@@ -797,16 +805,16 @@ Item {
                     }
                     TapHandler {
                         id: leftTap
-                        margin: 4
+                        margin: 5
                         onTapped: if (naomiKeyboard) naomiKeyboard.key(Qt.Key_Left)
                     }
                 }
 
                 Rectangle {
                     visible: root.tablet
-                    height: 32
-                    width: 34
-                    radius: 9
+                    height: 38
+                    width: 40
+                    radius: 10
                     color: rightTap.pressed ? root.pal.pillDown : root.pal.pillBg
                     border.width: 1
                     border.color: root.pal.pillBorder
@@ -819,18 +827,18 @@ Item {
                     }
                     TapHandler {
                         id: rightTap
-                        margin: 4
+                        margin: 5
                         onTapped: if (naomiKeyboard) naomiKeyboard.key(Qt.Key_Right)
                     }
                 }
             }
 
-            // По центру: переключатель стиля клавиатуры (Amber / Neon / Stealth)
+            // По центру: переключатель стиля клавиатуры (Прилив / Amber / Neon / Stealth)
             Rectangle {
                 anchors.centerIn: parent
-                height: 30
-                width: themeRow.implicitWidth + 18
-                radius: 15
+                height: root.tablet ? 38 : 32
+                width: themeRow.implicitWidth + 22
+                radius: 19
                 color: themeTap.pressed ? root.pal.pillDown : root.pal.pillBg
                 border.width: 1
                 border.color: root.pal.pillBorder
@@ -856,7 +864,7 @@ Item {
                 }
                 TapHandler {
                     id: themeTap
-                    margin: 4
+                    margin: 5
                     onTapped: root.cycleStyle()
                 }
             }
@@ -869,9 +877,9 @@ Item {
 
                 Rectangle {
                     visible: root.canUndoVoice
-                    height: 32
-                    width: undoRow.implicitWidth + 16
-                    radius: 9
+                    height: root.tablet ? 38 : 32
+                    width: undoRow.implicitWidth + 18
+                    radius: 10
                     color: undoTap.pressed ? root.pal.pillDown : root.pal.pillBg
                     border.width: 1
                     border.color: root.pal.accentBorder
@@ -898,16 +906,16 @@ Item {
                     }
                     TapHandler {
                         id: undoTap
-                        margin: 4
+                        margin: 5
                         onTapped: if (naomiKeyboard) naomiKeyboard.undoVoice()
                     }
                 }
 
                 Rectangle {
                     visible: root.tablet
-                    height: 32
-                    width: 36
-                    radius: 9
+                    height: 38
+                    width: 42
+                    radius: 10
                     color: pasteTap.pressed ? root.pal.pillDown : root.pal.pillBg
                     border.width: 1
                     border.color: root.pal.pillBorder
@@ -915,13 +923,13 @@ Item {
                         anchors.centerIn: parent
                         text: "content_paste"
                         font.family: "Material Symbols Rounded"
-                        font.pixelSize: 17
+                        font.pixelSize: 18
                         font.variableAxes: ({ "wght": 350 })
                         color: root.pal.fgSub
                     }
                     TapHandler {
                         id: pasteTap
-                        margin: 4
+                        margin: 5
                         onTapped: {
                             if (typeof naomiHaptics !== "undefined" && naomiHaptics)
                                 naomiHaptics.tap(10)
@@ -933,8 +941,8 @@ Item {
 
                 // Кнопка офлайн голосового ввода RU+EN
                 Rectangle {
-                    height: 32
-                    width: micRow.implicitWidth + (root.tablet ? 20 : 14)
+                    height: root.tablet ? 38 : 32
+                    width: micRow.implicitWidth + (root.tablet ? 22 : 14)
                     radius: 10
                     color: micTap.pressed ? root.pal.downBg : root.pal.accentSoft
                     border.width: 1
@@ -975,9 +983,9 @@ Item {
                 }
 
                 Rectangle {
-                    height: 32
-                    width: 36
-                    radius: 9
+                    height: root.tablet ? 38 : 32
+                    width: root.tablet ? 42 : 36
+                    radius: 10
                     color: hideTap.pressed ? root.pal.pillDown : root.pal.pillBg
                     border.width: 1
                     border.color: root.pal.pillBorder
@@ -991,7 +999,7 @@ Item {
                     }
                     TapHandler {
                         id: hideTap
-                        margin: 4
+                        margin: 5
                         onTapped: root.hideRequested()
                     }
                 }
@@ -1013,6 +1021,8 @@ Item {
             Row {
                 anchors.left: parent.left
                 anchors.leftMargin: 12
+                anchors.right: voiceBtnsRow.left
+                anchors.rightMargin: 10
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 10
 
@@ -1026,6 +1036,7 @@ Item {
                 }
 
                 Row {
+                    id: waveRow
                     visible: root.voiceState === "listening"
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 3
@@ -1047,6 +1058,8 @@ Item {
                 }
 
                 Text {
+                    width: Math.max(40, parent.width - 20 - (waveRow.visible ? (waveRow.width + 10) : 0))
+                    elide: Text.ElideRight
                     anchors.verticalCenter: parent.verticalCenter
                     text: root.voiceStatus !== "" ? root.voiceStatus
                         : (root.voiceState === "processing" ? "Распознаю RU+EN…" : "Слушаю…")
@@ -1059,6 +1072,7 @@ Item {
 
             // Справа: Отмена и Готово (остановить и распознать сразу)
             Row {
+                id: voiceBtnsRow
                 anchors.right: parent.right
                 anchors.rightMargin: 8
                 anchors.verticalCenter: parent.verticalCenter
@@ -1066,9 +1080,9 @@ Item {
 
                 Rectangle {
                     visible: root.voiceState === "listening" || root.voiceState === "processing"
-                    height: 28
-                    width: 32
-                    radius: 8
+                    height: root.tablet ? 36 : 30
+                    width: root.tablet ? 38 : 34
+                    radius: 9
                     color: cancelTap.pressed ? root.pal.pillDown : root.pal.pillBg
                     border.width: 1
                     border.color: root.pal.pillBorder
@@ -1081,17 +1095,17 @@ Item {
                     }
                     TapHandler {
                         id: cancelTap
-                        margin: 4
+                        margin: 5
                         onTapped: if (naomiKeyboard) naomiKeyboard.cancelVoice()
                     }
                 }
 
                 Rectangle {
                     visible: root.voiceState === "listening"
-                    height: 28
-                    width: doneRow.implicitWidth + 16
-                    radius: 8
-                    color: stopTap.pressed ? root.pal.enterDown : root.pal.voiceActive
+                    height: root.tablet ? 36 : 30
+                    width: doneRow.implicitWidth + 18
+                    radius: 9
+                    color: stopTap.pressed ? root.pal.voiceDown : root.pal.voiceActive
                     Row {
                         id: doneRow
                         anchors.centerIn: parent
@@ -1100,8 +1114,8 @@ Item {
                             text: "check"
                             font.family: "Material Symbols Rounded"
                             font.pixelSize: 16
-                            font.variableAxes: ({ "wght": 500 })
-                            color: "#ffffff"
+                            font.variableAxes: ({ "wght": 600 })
+                            color: root.pal.voiceFg
                             anchors.verticalCenter: parent.verticalCenter
                         }
                         Text {
@@ -1109,14 +1123,14 @@ Item {
                             text: "Готово"
                             font.family: Theme.sans
                             font.pixelSize: 12
-                            font.weight: Font.DemiBold
-                            color: "#ffffff"
+                            font.weight: Font.Bold
+                            color: root.pal.voiceFg
                             anchors.verticalCenter: parent.verticalCenter
                         }
                     }
                     TapHandler {
                         id: stopTap
-                        margin: 4
+                        margin: 5
                         onTapped: {
                             if (typeof naomiHaptics !== "undefined" && naomiHaptics)
                                 naomiHaptics.tap(14)

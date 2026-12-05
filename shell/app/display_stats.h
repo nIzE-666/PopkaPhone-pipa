@@ -15,6 +15,7 @@ class DisplayStats : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(double refreshHz READ refreshHz NOTIFY changed)
+    Q_PROPERTY(int targetRefreshHz READ targetRefreshHz NOTIFY changed)
     Q_PROPERTY(double fps READ fps NOTIFY changed)
     Q_PROPERTY(double medianMs READ medianMs NOTIFY changed)
     Q_PROPERTY(double p95Ms READ p95Ms NOTIFY changed)
@@ -34,6 +35,7 @@ public:
     explicit DisplayStats(QObject *parent = nullptr);
 
     double refreshHz() const { return m_s.refreshHz; }
+    int targetRefreshHz() const { return m_targetRefreshHz > 0 ? m_targetRefreshHz : qRound(m_s.refreshHz); }
     double fps() const { return m_s.fps; }
     double medianMs() const { return m_s.medianMs; }
     double p95Ms() const { return m_s.p95Ms; }
@@ -70,6 +72,7 @@ signals:
 
 private:
     int m_sceneRotation = 0;
+    int m_targetRefreshHz = 0;
     bool m_autoRotate = false;
     bool m_hardwareNightFilter = false;
     NaomiFrameSnapshotFn m_snapshot = nullptr;

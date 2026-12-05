@@ -7,27 +7,36 @@ Window {
     width: 1280
     height: 800
     visible: true
-    color: "#0e0f0c"
+    color: "#0B1120"
     title: "Камера"
 
-    readonly property color bgColor: "#0e0f0c"
-    readonly property color panelColor: "#161614"
-    readonly property color pillColor: "#1b1b18"
-    readonly property color borderColor: "#2d2b26"
-    readonly property color amberColor: "#d8b25a"
-    readonly property color textColor: "#ece9e3"
-    readonly property color mutedColor: "#9c968b"
-    readonly property color recordRed: "#d9705f"
+    readonly property color bgColor: "#0B1120"
+    readonly property color panelColor: "#131C32"
+    readonly property color pillColor: "#1E2C47"
+    readonly property color borderColor: "#334768"
+    readonly property color amberColor: "#B7A7FF"
+    readonly property color accentFg: "#181334"
+    readonly property color textColor: "#F3F6FF"
+    readonly property color mutedColor: "#AFBDD8"
+    readonly property color recordRed: "#FF6B7F"
+    readonly property bool compact: width < 880
 
     property int timerSetting: 0        // 0, 3, 10 seconds
     property int countdownLeft: 0
     property string toastText: ""
 
+    function flashIcon(mode) {
+        if (mode === 1) return "flash_auto"
+        if (mode === 2) return "flash_on"
+        if (mode === 3) return "flashlight_on"
+        return "flash_off"
+    }
+
     function flashLabel(mode) {
-        if (mode === 1) return "⚡ Авто"
-        if (mode === 2) return "⚡ Вкл"
-        if (mode === 3) return "🔦 Фонарик"
-        return "⚡ Выкл"
+        if (mode === 1) return "Авто"
+        if (mode === 2) return "Вкл"
+        if (mode === 3) return "Фонарик"
+        return "Выкл"
     }
 
     function formatRecTime(sec) {
@@ -98,29 +107,43 @@ Window {
     // Reusable top-bar pill button
     component PillButton: Rectangle {
         id: pill
+        property string icon: ""
         property string label: ""
         property bool active: false
         property bool danger: false
         signal clicked()
 
-        height: 40
-        implicitWidth: Math.max(72, pillText.implicitWidth + 26)
-        radius: 20
-        color: danger ? Qt.rgba(217 / 255, 112 / 255, 95 / 255, 0.22)
-             : active ? Qt.rgba(216 / 255, 178 / 255, 90 / 255, 0.18)
-             : win.pillColor
+        height: 44
+        implicitWidth: Math.max(54, pillRow.implicitWidth + 24)
+        radius: 22
+        color: danger ? Qt.rgba(1.0, 0.42, 0.50, pillTap.pressed ? 0.34 : 0.22)
+             : active ? Qt.rgba(0.718, 0.655, 1.0, pillTap.pressed ? 0.30 : 0.18)
+             : (pillTap.pressed ? "#2A3C5E" : win.pillColor)
         border.width: 1
         border.color: danger ? win.recordRed : (active ? win.amberColor : win.borderColor)
         scale: pillTap.pressed ? 0.96 : 1.0
         Behavior on scale { NumberAnimation { duration: 90 } }
 
-        Text {
-            id: pillText
+        Row {
+            id: pillRow
             anchors.centerIn: parent
-            text: pill.label
-            color: pill.danger ? win.recordRed : (pill.active ? win.amberColor : win.textColor)
-            font.pixelSize: 14
-            font.weight: Font.Medium
+            spacing: 6
+            Text {
+                visible: pill.icon !== ""
+                text: pill.icon
+                font.family: "Material Symbols Rounded"
+                font.pixelSize: 19
+                color: pill.danger ? win.recordRed : (pill.active ? win.amberColor : win.textColor)
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            Text {
+                visible: pill.label !== ""
+                text: pill.label
+                color: pill.danger ? win.recordRed : (pill.active ? win.amberColor : win.textColor)
+                font.pixelSize: 14
+                font.weight: Font.Medium
+                anchors.verticalCenter: parent.verticalCenter
+            }
         }
 
         TapHandler {
@@ -374,58 +397,67 @@ Window {
             color: win.borderColor
         }
 
-        Row {
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.leftMargin: 20
-            spacing: 10
+        Flickable {
+            anchors.fill: parent
+            anchors.leftMargin: 16
+            anchors.rightMargin: 16
+            contentWidth: Math.max(width, topRow.implicitWidth)
+            contentHeight: height
+            flickableDirection: Flickable.HorizontalFlick
+            boundsBehavior: Flickable.StopAtBounds
+            clip: true
 
-            PillButton {
-                label: "📷 " + camera.cameraLabel
-                active: true
-                onClicked: camera.switchCamera()
-            }
+            Row {
+                id: topRow
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 10
 
-            PillButton {
-                visible: camera.flashSupported
-                label: win.flashLabel(camera.flashMode)
-                active: camera.flashMode !== 0
-                onClicked: camera.cycleFlashMode()
-            }
-
-            PillButton {
-                label: "📐 " + camera.resolutionLabel
-                active: camera.resolutionPreset === 0
-                onClicked: camera.cycleResolution()
-            }
-        }
-
-        Row {
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.rightMargin: 20
-            spacing: 10
-
-            PillButton {
-                label: win.timerSetting === 0 ? "⏱ Выкл" : ("⏱ " + win.timerSetting + "с")
-                active: win.timerSetting > 0
-                onClicked: {
-                    if (win.timerSetting === 0) win.timerSetting = 3
-                    else if (win.timerSetting === 3) win.timerSetting = 10
-                    else win.timerSetting = 0
+                PillButton {
+                    icon: "cameraswitch"
+                    label: camera.cameraLabel
+                    active: true
+                    onClicked: camera.switchCamera()
                 }
-            }
 
-            PillButton {
-                label: "⇄ Зеркало"
-                active: camera.mirrored
-                onClicked: camera.toggleMirror()
-            }
+                PillButton {
+                    visible: camera.flashSupported
+                    icon: win.flashIcon(camera.flashMode)
+                    label: win.flashLabel(camera.flashMode)
+                    active: camera.flashMode !== 0
+                    onClicked: camera.cycleFlashMode()
+                }
 
-            PillButton {
-                label: camera.rotationDegrees === 0 ? "↻" : ("↻ " + camera.rotationDegrees + "°")
-                active: camera.rotationDegrees !== 0
-                onClicked: camera.rotatePreview()
+                PillButton {
+                    icon: "aspect_ratio"
+                    label: camera.resolutionLabel
+                    active: camera.resolutionPreset === 0
+                    onClicked: camera.cycleResolution()
+                }
+
+                PillButton {
+                    icon: "timer"
+                    label: win.timerSetting === 0 ? "Выкл" : (win.timerSetting + "с")
+                    active: win.timerSetting > 0
+                    onClicked: {
+                        if (win.timerSetting === 0) win.timerSetting = 3
+                        else if (win.timerSetting === 3) win.timerSetting = 10
+                        else win.timerSetting = 0
+                    }
+                }
+
+                PillButton {
+                    icon: "flip"
+                    label: win.compact ? "" : "Зеркало"
+                    active: camera.mirrored
+                    onClicked: camera.toggleMirror()
+                }
+
+                PillButton {
+                    icon: "rotate_right"
+                    label: camera.rotationDegrees === 0 ? "" : (camera.rotationDegrees + "°")
+                    active: camera.rotationDegrees !== 0
+                    onClicked: camera.rotatePreview()
+                }
             }
         }
     }
@@ -438,7 +470,7 @@ Window {
         anchors.bottom: parent.bottom
         anchors.left: parent.left
         anchors.right: parent.right
-        height: 128
+        height: win.compact ? 174 : 128
         color: win.panelColor
 
         Rectangle {
@@ -449,79 +481,184 @@ Window {
             color: win.borderColor
         }
 
-        // Left: Last photo thumbnail + filename
-        Row {
+        // Main row container (sits at bottom in compact mode so zoom strip fits above without overlap)
+        Item {
+            id: bottomMainRow
             anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.leftMargin: 24
-            spacing: 12
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            height: 118
 
-            Rectangle {
-                id: thumbBox
-                width: 68
-                height: 68
-                radius: 14
-                color: win.pillColor
-                border.color: camera.lastPhotoPath.length > 0 ? win.amberColor : win.borderColor
-                border.width: 1.5
-                clip: true
+            // Left: Last photo thumbnail + filename
+            Row {
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: win.compact ? 18 : 24
+                spacing: 12
 
-                Image {
-                    anchors.fill: parent
-                    anchors.margins: 2
-                    source: camera.lastPhotoPath.length > 0 ? camera.lastPhotoUrl : ""
-                    fillMode: Image.PreserveAspectCrop
-                    cache: false
-                    asynchronous: true
-                    visible: camera.lastPhotoPath.length > 0
+                Rectangle {
+                    id: thumbBox
+                    width: win.compact ? 58 : 68
+                    height: win.compact ? 58 : 68
+                    radius: 14
+                    color: win.pillColor
+                    border.color: camera.lastPhotoPath.length > 0 ? win.amberColor : win.borderColor
+                    border.width: 1.5
+                    clip: true
+
+                    Image {
+                        anchors.fill: parent
+                        anchors.margins: 2
+                        source: camera.lastPhotoPath.length > 0 ? camera.lastPhotoUrl : ""
+                        fillMode: Image.PreserveAspectCrop
+                        cache: false
+                        asynchronous: true
+                        visible: camera.lastPhotoPath.length > 0
+                    }
+
+                    Text {
+                        anchors.centerIn: parent
+                        visible: camera.lastPhotoPath.length === 0
+                        text: "photo_library"
+                        font.family: "Material Symbols Rounded"
+                        font.pixelSize: 26
+                        color: win.mutedColor
+                    }
+
+                    TapHandler {
+                        onTapped: camera.openLastPhoto()
+                    }
                 }
 
-                Text {
-                    anchors.centerIn: parent
-                    visible: camera.lastPhotoPath.length === 0
-                    text: "🖼"
-                    font.pixelSize: 24
-                    color: win.mutedColor
-                }
+                Column {
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 3
+                    width: 150
+                    visible: win.width >= 1080
 
-                TapHandler {
-                    onTapped: camera.openLastPhoto()
+                    Text {
+                        text: camera.lastPhotoPath.length > 0 ? "Последний кадр" : "Снимков нет"
+                        color: win.textColor
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                    }
+
+                    Text {
+                        width: parent.width
+                        elide: Text.ElideMiddle
+                        text: camera.lastPhotoPath.length > 0
+                              ? camera.lastPhotoPath.split("/").pop()
+                              : "~/Pictures/Camera"
+                        color: win.mutedColor
+                        font.pixelSize: 11
+                    }
                 }
             }
 
-            Column {
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: 3
-                width: 150
-                visible: win.width >= 960
+            // Center: Big Shutter / Record Button
+            Item {
+                id: shutterContainer
+                anchors.centerIn: parent
+                width: 84
+                height: 84
 
-                Text {
-                    text: camera.lastPhotoPath.length > 0 ? "Последний кадр" : "Снимков нет"
-                    color: win.textColor
-                    font.pixelSize: 13
-                    font.weight: Font.Medium
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 42
+                    color: "transparent"
+                    border.width: 4
+                    border.color: camera.mode === "video" ? win.recordRed : win.amberColor
+                    opacity: camera.ready ? 1.0 : 0.4
                 }
 
-                Text {
-                    width: parent.width
-                    elide: Text.ElideMiddle
-                    text: camera.lastPhotoPath.length > 0
-                          ? camera.lastPhotoPath.split("/").pop()
-                          : "~/Pictures/Camera"
-                    color: win.mutedColor
-                    font.pixelSize: 11
+                Rectangle {
+                    id: shutterInner
+                    anchors.centerIn: parent
+                    width: camera.recording ? 34 : 64
+                    height: camera.recording ? 34 : 64
+                    radius: camera.recording ? 9 : 32
+                    color: camera.mode === "video" ? win.recordRed : win.textColor
+                    scale: shutterTap.pressed ? 0.91 : 1.0
+                    opacity: camera.busy ? 0.6 : 1.0
+
+                    Behavior on width { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+                    Behavior on height { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+                    Behavior on radius { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+                    Behavior on scale { NumberAnimation { duration: 80 } }
+                }
+
+                TapHandler {
+                    id: shutterTap
+                    enabled: camera.ready
+                    onTapped: win.triggerShutter()
+                }
+            }
+
+            // Right: Photo / Video Mode Switcher
+            Rectangle {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.rightMargin: win.compact ? 18 : 24
+                height: 46
+                width: win.compact ? Math.min(152, Math.max(120, Math.floor((parent.width - 140) / 2))) : 196
+                radius: 23
+                color: win.bgColor
+                border.color: win.borderColor
+                border.width: 1
+
+                Row {
+                    anchors.fill: parent
+                    anchors.margins: 4
+                    spacing: 4
+
+                    Rectangle {
+                        width: (parent.width - 4) / 2
+                        height: parent.height
+                        radius: 19
+                        color: camera.mode === "photo" ? win.amberColor : "transparent"
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "Фото"
+                            color: camera.mode === "photo" ? win.accentFg : win.mutedColor
+                            font.pixelSize: 14
+                            font.weight: Font.DemiBold
+                        }
+
+                        TapHandler {
+                            onTapped: camera.setMode("photo")
+                        }
+                    }
+
+                    Rectangle {
+                        width: (parent.width - 4) / 2
+                        height: parent.height
+                        radius: 19
+                        color: camera.mode === "video" ? win.recordRed : "transparent"
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "Видео"
+                            color: camera.mode === "video" ? win.accentFg : win.mutedColor
+                            font.pixelSize: 14
+                            font.weight: Font.DemiBold
+                        }
+
+                        TapHandler {
+                            onTapped: camera.setMode("video")
+                        }
+                    }
                 }
             }
         }
 
-        // Center-left: Zoom Slider (1.0x .. 6.0x)
+        // Zoom Slider: top strip in compact/split mode, or center-left in wide mode
         Item {
             id: zoomBox
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.right: shutterContainer.left
-            anchors.rightMargin: 36
-            width: Math.min(260, Math.max(160, win.width * 0.21))
-            height: 62
+            x: win.compact ? 20 : Math.max(thumbBox.width + 44, bottomBar.width / 2 - 42 - width - 28)
+            y: win.compact ? 10 : Math.round((bottomBar.height - height) / 2)
+            width: win.compact ? (bottomBar.width - 40) : Math.min(240, Math.max(140, bottomBar.width / 2 - thumbBox.width - 116))
+            height: win.compact ? 48 : 62
 
             Row {
                 anchors.top: parent.top
@@ -548,7 +685,7 @@ Window {
                 anchors.bottom: parent.bottom
                 anchors.left: parent.left
                 anchors.right: parent.right
-                height: 36
+                height: 32
 
                 property real liveVal: -1
                 readonly property real currentNorm: liveVal >= 0
@@ -601,102 +738,6 @@ Window {
                     onTapped: (pt) => {
                         zoomSlider.applyX(pt.position.x)
                         zoomSlider.liveVal = -1
-                    }
-                }
-            }
-        }
-
-        // Center: Big Shutter / Record Button
-        Item {
-            id: shutterContainer
-            anchors.centerIn: parent
-            width: 84
-            height: 84
-
-            Rectangle {
-                anchors.fill: parent
-                radius: 42
-                color: "transparent"
-                border.width: 4
-                border.color: camera.mode === "video" ? win.recordRed : win.amberColor
-                opacity: camera.ready ? 1.0 : 0.4
-            }
-
-            Rectangle {
-                id: shutterInner
-                anchors.centerIn: parent
-                width: camera.recording ? 34 : 64
-                height: camera.recording ? 34 : 64
-                radius: camera.recording ? 9 : 32
-                color: camera.mode === "video" ? win.recordRed : win.textColor
-                scale: shutterTap.pressed ? 0.91 : 1.0
-                opacity: camera.busy ? 0.6 : 1.0
-
-                Behavior on width { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
-                Behavior on height { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
-                Behavior on radius { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
-                Behavior on scale { NumberAnimation { duration: 80 } }
-            }
-
-            TapHandler {
-                id: shutterTap
-                enabled: camera.ready
-                onTapped: win.triggerShutter()
-            }
-        }
-
-        // Right: Photo / Video Mode Switcher
-        Rectangle {
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.rightMargin: 24
-            height: 46
-            width: 196
-            radius: 23
-            color: win.bgColor
-            border.color: win.borderColor
-            border.width: 1
-
-            Row {
-                anchors.fill: parent
-                anchors.margins: 4
-                spacing: 4
-
-                Rectangle {
-                    width: (parent.width - 4) / 2
-                    height: parent.height
-                    radius: 19
-                    color: camera.mode === "photo" ? win.amberColor : "transparent"
-
-                    Text {
-                        anchors.centerIn: parent
-                        text: "Фото"
-                        color: camera.mode === "photo" ? win.bgColor : win.mutedColor
-                        font.pixelSize: 14
-                        font.weight: Font.DemiBold
-                    }
-
-                    TapHandler {
-                        onTapped: camera.setMode("photo")
-                    }
-                }
-
-                Rectangle {
-                    width: (parent.width - 4) / 2
-                    height: parent.height
-                    radius: 19
-                    color: camera.mode === "video" ? win.recordRed : "transparent"
-
-                    Text {
-                        anchors.centerIn: parent
-                        text: "Видео"
-                        color: camera.mode === "video" ? win.textColor : win.mutedColor
-                        font.pixelSize: 14
-                        font.weight: Font.DemiBold
-                    }
-
-                    TapHandler {
-                        onTapped: camera.setMode("video")
                     }
                 }
             }

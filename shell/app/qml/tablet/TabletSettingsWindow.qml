@@ -48,7 +48,8 @@ Item {
     }
 
     readonly property string sectionId: normalizeSection(page)
-    readonly property bool compact: width < 760
+    readonly property bool compact: width < 960
+    Keys.onEscapePressed: settingsRoot.close()
 
     readonly property var sections: [
         { id: "network",    icon: "wifi",            title: "Сеть и VPN",        sub: "Wi-Fi, Bluetooth, защита" },
@@ -66,7 +67,12 @@ Item {
         return sections[1]
     }
 
-    onSectionIdChanged: scroller.contentY = 0
+    onSectionIdChanged: {
+        scroller.contentY = 0
+        const idx = sections.findIndex(s => s.id === sectionId)
+        if (idx >= 0)
+            Qt.callLater(() => topNavList.positionViewAtIndex(idx, ListView.Contain))
+    }
 
     // Фон приложения в фирменной ночной палитре «Прилив»
     Rectangle {
@@ -75,21 +81,6 @@ Item {
             GradientStop { position: 0.0; color: ThemePriliv.bgNight }
             GradientStop { position: 0.55; color: ThemePriliv.bgDeep }
             GradientStop { position: 1.0; color: ThemePriliv.bgNight }
-        }
-    }
-
-    // Ненавязчивое свечение горизонта в правом верхнем углу
-    Rectangle {
-        x: parent.width * 0.45
-        y: -parent.height * 0.15
-        width: parent.width * 0.7
-        height: width * 0.55
-        radius: height / 2
-        opacity: 0.18
-        gradient: Gradient {
-            GradientStop { position: 0.0; color: ThemePriliv.accent }
-            GradientStop { position: 0.55; color: ThemePriliv.horizon }
-            GradientStop { position: 1.0; color: "transparent" }
         }
     }
 
@@ -336,6 +327,7 @@ Item {
         }
 
         ListView {
+            id: topNavList
             anchors.left: parent.left; anchors.right: parent.right
             anchors.top: compactHeader.bottom; anchors.topMargin: 10
             height: 48
@@ -369,6 +361,25 @@ Item {
         contentHeight: detailWrapper.implicitHeight + 48
         clip: true
         boundsBehavior: Flickable.DragOverBounds
+
+        // Тонкий вертикальный индикатор прокрутки для всех 7 длинных страниц Настроек
+        Rectangle {
+            z: 20
+            visible: scroller.contentHeight > scroller.height + 4
+            anchors.right: parent.right
+            anchors.rightMargin: 2
+            width: 4
+            radius: 2
+            color: ThemePriliv.focus
+            opacity: scroller.moving ? 0.85 : 0.34
+            y: Math.max(0, Math.min(1, scroller.contentY / Math.max(1, scroller.contentHeight - scroller.height)))
+               * Math.max(0, scroller.height - height)
+            height: Math.max(36, Math.round(scroller.height * scroller.height / Math.max(1, scroller.contentHeight)))
+            Behavior on opacity {
+                enabled: !ThemePriliv.reducedMotion
+                NumberAnimation { duration: 180 }
+            }
+        }
 
         Column {
             id: detailWrapper

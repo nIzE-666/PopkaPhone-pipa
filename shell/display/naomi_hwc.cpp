@@ -293,7 +293,7 @@ void NaomiHwcIntegration::platformInit()
         m_sceneRotation = profile.landscapeRotation;
         bool ok = false;
         const int rotation = qEnvironmentVariableIntValue("NAOMI_ROTATION", &ok);
-        if (ok && (rotation == 0 || rotation == 90 || rotation == 270))
+        if (ok && (rotation == 0 || rotation == 90 || rotation == 180 || rotation == 270))
             m_sceneRotation = rotation;
     }
 
@@ -509,7 +509,12 @@ void NaomiHwcIntegration::scheduleVsyncIdleOff()
                 m_vsyncIdleTimer->start(std::clamp(remainMs, 10, kVsyncIdleMs));
                 return;
             }
-            std::lock_guard<std::mutex> lock(m_hwcMutex);
+            std::unique_lock<std::mutex> lock(m_hwcMutex, std::try_to_lock);
+            if (!lock.owns_lock()) {
+                // Поток отрисовки занят в present() — не блокируем GUI на Binder IPC, повторим через 25 мс.
+                m_vsyncIdleTimer->start(25);
+                return;
+            }
             setVsyncEnabledLocked(false);
         });
     }
@@ -532,14 +537,12 @@ void NaomiHwcIntegration::boostFromTouch()
     if (needWakeHz)
         m_requestHz.store(fast, std::memory_order_release);
 
-    const bool needVsync = !m_vsyncEnabledAtomic.load(std::memory_order_acquire);
-    const int64_t lastPost = m_lastBoostPostNs.load(std::memory_order_relaxed);
-    if (!needWakeHz && !needVsync && nowNs - lastPost < 150000000LL)
+    // Из RT-потока SCHED_FIFO — только lock-free атомики (без malloc/QMetaObject::invokeMethod).
+    // GUI-поток просыпается через lock-free eventfd и сам вызывает boostFromTouch() уже на своём потоке.
+    if (QThread::currentThread() != m_gui.thread())
         return;
-    if (!m_touchBoostPosted.exchange(true, std::memory_order_acq_rel)) {
-        m_lastBoostPostNs.store(nowNs, std::memory_order_relaxed);
-        QMetaObject::invokeMethod(&m_gui, [this] { applyTouchBoostOnGui(); }, Qt::QueuedConnection);
-    }
+
+    applyTouchBoostOnGui();
 }
 
 void NaomiHwcIntegration::applyTouchBoostOnGui()
@@ -547,31 +550,14 @@ void NaomiHwcIntegration::applyTouchBoostOnGui()
     m_touchBoostPosted.store(false, std::memory_order_release);
     if (m_modeAtomic.load(std::memory_order_acquire) != NaomiDisplayOn)
         return;
-    const int64_t nowNs = monotonicNs();
-    bool kickFrame = false;
-    {
-        std::lock_guard<std::mutex> lock(m_hwcMutex);
-        if (m_mode != NaomiDisplayOn)
-            return;
-        setVsyncEnabledLocked(true);
-        m_lastBusyNs = std::max(m_lastBusyNs, nowNs);
-        m_busyStreak = 0;
-        const int user = m_userHz.load(std::memory_order_relaxed);
-        const int defHz = m_defaultHz.load(std::memory_order_relaxed);
-        const int fast = user ? user : defHz;
-        const int current = m_targetHz ? m_targetHz : defHz;
-        if (m_idleHz > 0 && fast > m_idleHz && current <= m_idleHz) {
-            m_requestHz.store(fast, std::memory_order_release);
-            if (m_presented >= 2) {
-                driveRefresh();
-                kickFrame = true;
-            }
-        }
-    }
+    // Никаких m_hwcMutex и Binder IPC на GUI-потоке: выставляем только таймеры и запрашиваем кадр,
+    // а поток отрисовки сам включит VSync и применит m_requestHz в present().
+    const bool needKick = (m_requestHz.load(std::memory_order_acquire) > 0)
+                          || !m_vsyncEnabledAtomic.load(std::memory_order_acquire);
     scheduleVsyncIdleOff();
     if (m_idleHz > 0 && !m_idleHold.load(std::memory_order_relaxed) && m_idleTimer)
         m_idleTimer->start(2200);
-    if (kickFrame)
+    if (needKick)
         requestFullFrame();
 }
 
@@ -690,7 +676,9 @@ void NaomiHwcIntegration::driveRefresh()
         m_targetHz = hz;
         m_recheckAt = 0;
         if (applyConfig(hz)) {
-            m_switch = Switch::Settling;
+            // При снижении в частоту покоя (30 Гц на pipa) не сжигаем 12-20 кадров GPU ради замера.
+            const bool enteringIdle = DeviceProfile::current().tablet && m_idleHz > 0 && hz == m_idleHz;
+            m_switch = enteringIdle ? Switch::Idle : Switch::Settling;
             setMeasuredHz(hz);
             m_activeHz.store(hz, std::memory_order_release);
         } else {
@@ -734,8 +722,12 @@ void NaomiHwcIntegration::driveRefresh()
     // экран ничем не занят или оболочка только стартует. По ним не судить — ждать сплошных кадров (любая анимация);
     // иначе после перезагрузки выходило «не включилась: 33 мс» при панели на 90 Гц
     const bool tablet = DeviceProfile::current().tablet;
-    if (panelMs > (tablet ? 38 : 25))
+    if (panelMs > (tablet ? 38 : 25)) {
+        // Не залипать навечно в Switch::Settling, если кадры редкие или VSync-период временно просел.
+        if (m_framesSinceSwitch >= kSettleFrames + kMeasureIntervals)
+            m_switch = Switch::Idle;
         return;
+    }
     const double wantedMs = 1000.0 / m_targetHz;
     if (std::fabs(panelMs - wantedMs) < (tablet ? 0.4 : 1.0)) {
         qCInfo(lcNaomiHwc, "частота %d Гц: период %.2f мс, кадр %.2f мс%s", m_targetHz, panelMs, measuredMs,
@@ -951,6 +943,7 @@ bool NaomiHwcIntegration::setDisplayMode(int mode)
     if (mode == m_mode)
         return true;
     // Гарантированно выключаем HWC2 VSync до перевода панели в OFF/DOZE (иначе возможны зависания или пробуждения HAL).
+    const bool wasVsync = m_vsyncEnabled;
     if (mode != NaomiDisplayOn)
         setVsyncEnabledLocked(false);
     const hwc2_power_mode_t hwcMode = mode == NaomiDisplayOn ? HWC2_POWER_MODE_ON
@@ -958,6 +951,8 @@ bool NaomiHwcIntegration::setDisplayMode(int mode)
     const hwc2_error_t err = hwc2_compat_display_set_power_mode(m_display, hwcMode);
     if (err != HWC2_ERROR_NONE) {
         qCWarning(lcNaomiHwc, "дисплей %s: ошибка %d", modeName(mode), err);
+        if (m_mode == NaomiDisplayOn && wasVsync)
+            setVsyncEnabledLocked(true);
         return false;
     }
     m_mode = mode;
@@ -1166,7 +1161,8 @@ void NaomiHwcIntegration::present(ANativeWindowBuffer *buffer)
     if (m_presented >= 2) {
         driveIdle(nowNs);
         driveRefresh();
-        if (tablet && m_switch != Switch::Idle && m_framesSinceSwitch < kSettleFrames + kMeasureIntervals)
+        if (tablet && m_switch != Switch::Idle && m_targetHz != m_idleHz
+            && m_framesSinceSwitch < kSettleFrames + kMeasureIntervals)
             requestFullFrame();
     } else if (m_requestHz.load(std::memory_order_acquire)) {
         requestFullFrame();
