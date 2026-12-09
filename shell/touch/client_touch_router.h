@@ -4,6 +4,7 @@
 #include "touch_types.h"
 #include "velocity_tracker.h"
 
+#include <QAbstractAnimation>
 #include <QObject>
 #include <QPointF>
 #include <QPointer>
@@ -38,6 +39,7 @@ public:
         Auto,
         NativeWaylandTouch,
         KineticPointerShim,
+        PointerShimNoFling,
     };
 
     explicit ClientTouchRouter(QWaylandQuickShellSurfaceItem *item, QObject *parent = nullptr);
@@ -116,9 +118,11 @@ private:
     qreal m_pinchAccum = 0.0;
     bool m_ctrlHeld = false;
 
+    class FlingTicker;
+
     Lsq2VelocityTracker m_velocity;
     SplineScroller2D m_scroller;
-    QTimer m_flingTimer;
+    FlingTicker *m_flingTicker = nullptr;
 };
 
 } // namespace naomi::touch

@@ -48,7 +48,11 @@
 #include "term_link.h"
 #include "term_view.h"
 #include "shell_compositor.h"
+#include "xdg_activation.h"
 #include "web_link.h"
+#include "app_scene_profile.h"
+#include "drop_shelf_model.h"
+#include "omni_search_model.h"
 #include "rotation_animator.h"
 #include "spring_engine.h"
 #include "tablet_status_bridge.h"
@@ -69,6 +73,7 @@
 #include <QQmlContext>
 #include <QQuickImageProvider>
 #include <QQuickWindow>
+#include <QThreadPool>
 #include <QWaylandCompositor>
 #include <QWaylandQuickOutput>
 #include <QWaylandViewporter>
@@ -121,6 +126,9 @@ int main(int argc, char **argv)
     naomi::touch::TouchPipeline touchPipeline;
     naomi::compositor::SpringEngine springEngine;
     naomi::compositor::RotationAnimator rotationAnimator;
+    naomi::compositor::AppSceneProfileRegistry appProfiles;
+    naomi::compositor::DropShelfModel dropShelf;
+    naomi::compositor::OmniSearchModel omniSearch;
     naomi::compositor::TabletWindowManager windowManager;
     naomi::compositor::TabletStatusBridge tabletBridge;
     rotationAnimator.snapToRotation(stats.sceneRotation());
@@ -143,10 +151,8 @@ int main(int argc, char **argv)
         QObject::connect(keyboard, &KeyboardContext::insetHeightChanged, &windowManager, [keyboard, &windowManager] {
             windowManager.setImeInsetHeight(keyboard->insetHeight());
         });
-        QObject::connect(keyboard, &KeyboardContext::cursorRectChanged, &windowManager, [keyboard, &windowManager] {
-            windowManager.setCursorRect(keyboard->cursorRect());
-        });
     }
+    systemTools.setRefreshHandler([&stats](int hz) { stats.setRefresh(hz); });
     AppLauncher apps(waylandSocket, density);
     AndroidApps android(waylandSocket);   // Android-приложения (Waydroid, docs/ANDROID.md)
     GameLibrary games;                    // игры стола (docs/GAMES.md)
@@ -250,6 +256,9 @@ int main(int argc, char **argv)
     ctx->setContextProperty("naomiGesture", touchPipeline.gestureRecognizer());
     ctx->setContextProperty("naomiSprings", &springEngine);
     ctx->setContextProperty("naomiRotation", &rotationAnimator);
+    ctx->setContextProperty("naomiProfiles", &appProfiles);
+    ctx->setContextProperty("naomiDropShelf", &dropShelf);
+    ctx->setContextProperty("naomiOmniSearch", &omniSearch);
     ctx->setContextProperty("naomiWM", &windowManager);
     ctx->setContextProperty("naomiTabletBridge", &tabletBridge);
     ctx->setContextProperty("naomiWaylandSocket", waylandSocket);
@@ -274,8 +283,43 @@ int main(int argc, char **argv)
     android.setCompositor(compositor);
     // wp_viewporter — окнам Android (docs/ANDROID.md): Waydroid кладёт слои приложения подповерхностями с обрезкой и
     // размером через него, без него — слои без обрезки, а фон окна не прозрачный (в QML этого типа нет)
-    if (compositor)
+    if (compositor) {
         (new QWaylandViewporter(compositor))->initialize();
+        // Родитель = compositor (а не &app), чтобы ~XdgActivationV1 уничтожил wl_global ДО wl_display_destroy()
+        auto *xdgActivation = new XdgActivationV1(compositor, compositor);
+        QObject::connect(xdgActivation, &XdgActivationV1::activationRequested, &windowManager,
+                         [&windowManager, &force](qint64 pid, const QString &appId, QWaylandSurface *) {
+                             const qint64 ownerPid = pid > 0 ? force.owner(pid) : -1;
+                             const QString normApp = appId.trimmed().toLower();
+                             const QVariantList list = windowManager.tasks();
+                             QString matchId;
+                             for (const QVariant &v : list) {
+                                 const QVariantMap t = v.toMap();
+                                 const qint64 tpid = t.value(QStringLiteral("pid")).toLongLong();
+                                 if ((pid > 0 && tpid == pid) || (ownerPid > 0 && tpid == ownerPid)) {
+                                     matchId = t.value(QStringLiteral("id")).toString();
+                                     break;
+                                 }
+                             }
+                             if (matchId.isEmpty() && !normApp.isEmpty()) {
+                                 for (const QVariant &v : list) {
+                                     const QVariantMap t = v.toMap();
+                                     const QString tid = t.value(QStringLiteral("id")).toString();
+                                     const QString taid = t.value(QStringLiteral("appId")).toString().trimmed().toLower();
+                                     if (taid.isEmpty())
+                                         continue;
+                                     if (taid == normApp
+                                         || taid.endsWith(QLatin1Char('.') + normApp)
+                                         || normApp.endsWith(QLatin1Char('.') + taid)) {
+                                         matchId = tid;
+                                         break;
+                                     }
+                                 }
+                             }
+                             if (!matchId.isEmpty())
+                                 windowManager.activateTask(matchId);
+                         });
+    }
     // Касания — программам в самом начале кадра. Qt Quick отдаёт их окну программы в начале кадра оболочки, но
     // Wayland копит события до простоя потока интерфейса, и касание порой уходило одним пакетом с «рисуй дальше»
     // (frame callback, после отрисовки): программа начинала кадр, не прочтя касания, — кадр без сдвига, следом
@@ -313,8 +357,22 @@ int main(int argc, char **argv)
             desktop.setNativeRefreshRate(stats.refreshHz());
             touchPipeline.setRefreshHz(stats.refreshHz());
         });
+        auto syncDesktopActive = [&] {
+            desktop.setDisplayActive(power.displayOn() || streamService.connected());
+        };
+        QObject::connect(&power, &Power::displayOnChanged, &desktop, syncDesktopActive);
+        QObject::connect(&streamService, &StreamService::changed, &desktop, syncDesktopActive);
+        syncDesktopActive();
         if (!desktop.showNative())
             return 1;
+        if (keyboard) {
+            auto syncCursorRect = [keyboard, &desktop, &windowManager] {
+                windowManager.setCursorRect(desktop.mapRectFromWindow(keyboard->cursorRect()));
+            };
+            QObject::connect(keyboard, &KeyboardContext::cursorRectChanged, &windowManager, syncCursorRect);
+            QObject::connect(&stats, &DisplayStats::sceneRotationChanged, &windowManager, syncCursorRect);
+            syncCursorRect();
+        }
         // Импульс производительности при касании/прокрутке/инерции (naomid Perf::BoostInteraction):
         // поднимает GPU (525+ МГц, force_no_nap=1) и CPU Big/Prime на 750 мс, затем полностью возвращает в покой.
         auto lastBoost = std::make_shared<QElapsedTimer>();
@@ -508,5 +566,7 @@ int main(int argc, char **argv)
         apps.closeAll();
     });
     const int code = app.exec();
+    // Дожидаемся завершения фоновых задач QThreadPool до разрушения стековых моделей main()
+    QThreadPool::globalInstance()->waitForDone(2000);
     return restart ? kRestartExitCode : code;
 }

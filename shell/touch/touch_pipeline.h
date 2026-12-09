@@ -54,8 +54,10 @@ public:
     SystemGestureRecognizer *gestureRecognizer() noexcept { return &m_gesture; }
     QObject *gestureObject() noexcept { return &m_gesture; }
 
-    // Lightweight hook for ClientTouchRouter fling ticks to keep interaction boost alive.
+    // Lightweight hook for ClientTouchRouter fling ticks to keep interaction & VRR boost alive.
     static void notifyInteraction();
+    // Exact nanosecond timestamp (CLOCK_MONOTONIC) of the latest evdev frame injected synchronously.
+    static int64_t lastInjectedTimestampNs() noexcept;
 
 signals:
     void statusChanged();
@@ -74,6 +76,8 @@ private:
     void onVsyncTick();
     void drainEvdevRing(bool fromVsync);
     void processEvdevFrame(const TouchFrame &frame, bool isResampled);
+    void flushEdgeDefer();
+    void clearEdgeDefer();
     void injectFrameToQt(const TouchFrame &frame);
     void cancelQtTouches();
     void startTicker();
@@ -107,6 +111,12 @@ private:
     int64_t m_lastDeliveredNs = 0;
     ulong m_lastInjectedTsMs = 0;
     TouchFrame m_pendingMoveFrame {};
+    static constexpr int kEdgeDeferCap = 4;
+    static constexpr int64_t kEdgeDeferMaxNs = 32'000'000LL; // <= 32 ms (~4 frames @ 120 Hz)
+    std::array<TouchFrame, kEdgeDeferCap> m_edgeDeferRing {};
+    int m_edgeDeferCount = 0;
+    int64_t m_edgeDeferStartNs = 0;
+    bool m_edgeDeferBypassed = false;
     std::array<bool, kMaxTouchSlots> m_qtSlotActive {};
     std::array<float, kMaxTouchSlots> m_qtSlotPanelX {};
     std::array<float, kMaxTouchSlots> m_qtSlotPanelY {};

@@ -1,9 +1,7 @@
-// Значок файла «Файлов» — перенос NfIcon НаомиОС (files-grid.c): в коробке 96 × 74. Папка — янтарный контур с язычком
-// и линией крышки; файл — лист с загнутым углом и типом моно-капсом (ZIP, TXT…); фото — миниатюрой, вписанной в
-// коробку; в избранном — янтарная звёздочка с тёмной обводкой в правом верхнем углу. k — масштаб (в строке списка —
-// 0,34: 33 × 25, без надписи и звёздочки); линии той же толщины при любом масштабе. dim — вполсилы (вырезано).
+// Значок файла «Файлов» — лёгкий GPU-рендер на Rectangle-примитивах без векторных кривых:
+// в коробке 96 × 74; папка — фирменный контур с язычком и линией крышки; файл — лист с
+// уголком и типом моно-капсом (ZIP, TXT…); фото — асинхронной миниатюрой; звёздочка — в углу.
 import QtQuick
-import QtQuick.Shapes
 import ".."
 
 Item {
@@ -18,48 +16,76 @@ Item {
     width: 96 * k
     height: 74 * k
     readonly property real a: dim ? 0.5 : 1
-    function pt(x, y) { return Qt.point(x * k, y * k) }
 
-    // папка: x 14…82, y 14…66, язычок 30 × 7
-    Shape {
+    // Папка (Rectangle + язычок, нулевая нагрузка кривых -> 120/144 Гц скролл в больших папках)
+    Item {
         visible: icon.dir
-        preferredRendererType: Shape.CurveRenderer
-        ShapePath {
-            strokeColor: Qt.rgba(216 / 255, 178 / 255, 90 / 255, 0.85 * icon.a)
-            fillColor: Qt.rgba(216 / 255, 178 / 255, 90 / 255, 0.07 * icon.a)
-            strokeWidth: 1.4
-            joinStyle: ShapePath.RoundJoin
-            PathPolyline {
-                path: [icon.pt(14, 16), icon.pt(16, 14), icon.pt(40, 14), icon.pt(46, 21), icon.pt(80, 21), icon.pt(82, 23),
-                       icon.pt(82, 64), icon.pt(80, 66), icon.pt(16, 66), icon.pt(14, 64), icon.pt(14, 16)]
+        anchors.fill: parent
+        opacity: icon.a
+
+        // Язычок папки
+        Rectangle {
+            x: 14 * icon.k
+            y: 14 * icon.k
+            width: 30 * icon.k
+            height: 11 * icon.k
+            radius: Math.max(2, 4 * icon.k)
+            color: DeskStyle.amberA(0.14)
+            border.width: 1.3
+            border.color: DeskStyle.amberA(0.85)
+        }
+        // Тело папки
+        Rectangle {
+            x: 14 * icon.k
+            y: 20 * icon.k
+            width: 68 * icon.k
+            height: 46 * icon.k
+            radius: Math.max(2, 5 * icon.k)
+            color: DeskStyle.amberA(0.09)
+            border.width: 1.4
+            border.color: DeskStyle.amberA(0.85)
+
+            // Внутренняя линия крышки
+            Rectangle {
+                x: 2
+                y: 8 * icon.k
+                width: parent.width - 4
+                height: 1
+                color: DeskStyle.amberA(0.35)
             }
         }
-        ShapePath {
-            strokeColor: Qt.rgba(216 / 255, 178 / 255, 90 / 255, 0.35 * icon.a)
-            fillColor: "transparent"
-            strokeWidth: 1
-            PathPolyline { path: [icon.pt(15, 28), icon.pt(81, 28)] }
-        }
     }
-    // лист: x 28…68, y 6…70, угол 11
-    Shape {
+
+    // Лист документа (Rectangle + уголок)
+    Item {
         visible: !icon.dir && !thumb.ready
-        preferredRendererType: Shape.CurveRenderer
-        ShapePath {
-            strokeColor: Qt.rgba(169 / 255, 164 / 255, 154 / 255, 0.55 * icon.a)
-            fillColor: Qt.rgba(169 / 255, 164 / 255, 154 / 255, 0.04 * icon.a)
-            strokeWidth: 1.2
-            joinStyle: ShapePath.RoundJoin
-            PathPolyline { path: [icon.pt(28, 6), icon.pt(57, 6), icon.pt(68, 17), icon.pt(68, 70), icon.pt(28, 70), icon.pt(28, 6)] }
-        }
-        ShapePath {
-            strokeColor: Qt.rgba(169 / 255, 164 / 255, 154 / 255, 0.55 * icon.a)
-            fillColor: "transparent"
-            strokeWidth: 1.2
-            joinStyle: ShapePath.RoundJoin
-            PathPolyline { path: [icon.pt(57, 6), icon.pt(57, 17), icon.pt(68, 17)] }
+        anchors.fill: parent
+        opacity: icon.a
+
+        Rectangle {
+            x: 28 * icon.k
+            y: 6 * icon.k
+            width: 40 * icon.k
+            height: 64 * icon.k
+            radius: Math.max(2, 4 * icon.k)
+            color: Qt.rgba(175 / 255, 189 / 255, 216 / 255, 0.06)
+            border.width: 1.2
+            border.color: Qt.rgba(175 / 255, 189 / 255, 216 / 255, 0.55)
+
+            // Загнутый уголок справа сверху
+            Rectangle {
+                anchors.right: parent.right
+                anchors.top: parent.top
+                width: 11 * icon.k
+                height: 11 * icon.k
+                radius: Math.max(1, 2 * icon.k)
+                color: Qt.rgba(175 / 255, 189 / 255, 216 / 255, 0.16)
+                border.width: 1
+                border.color: Qt.rgba(175 / 255, 189 / 255, 216 / 255, 0.55)
+            }
         }
     }
+
     Text {   // тип файла на листе: моно-капс, 10 (длинный — 8,5), разрядка 1
         visible: !icon.dir && !thumb.ready && icon.k === 1 && icon.ext !== ""
         x: 48 - implicitWidth / 2
@@ -68,9 +94,10 @@ Item {
         font.family: DeskStyle.mono
         font.pixelSize: icon.ext.length > 4 ? 8.5 : 10
         font.letterSpacing: 1
-        color: Qt.rgba(236 / 255, 233 / 255, 227 / 255, 0.82 * icon.a)
+        color: Qt.rgba(243 / 255, 246 / 255, 255 / 255, 0.85 * icon.a)
     }
-    // фото — миниатюрой, вписанной в коробку
+
+    // Фото — асинхронной миниатюрой, вписанной в коробку
     Image {
         id: thumb
         readonly property bool ready: status === Image.Ready
@@ -82,9 +109,11 @@ Item {
         source: icon.image ? "file://" + encodeURIComponent(icon.path).replace(/%2F/g, "/") : ""
         sourceSize: Qt.size(192, 144)
         asynchronous: true
+        cache: true
         opacity: icon.a
     }
-    // звёздочка «в избранном»: в углу папки, листа или фото
+
+    // Звёздочка «в избранном»: в углу папки, листа или фото
     Glyph {
         visible: icon.starred && icon.k === 1
         kind: "star"

@@ -48,8 +48,22 @@ Item {
     }
 
     readonly property string sectionId: normalizeSection(page)
+    property string profileAppId: ""
+    property int profileScrollRev: 0
+    property var visitedSections: ({ "screen": true })
     readonly property bool compact: width < 960
     Keys.onEscapePressed: settingsRoot.close()
+
+    function focusAppProfile(appId) {
+        page = "system"
+        if (appId)
+            profileAppId = appId
+        ++profileScrollRev
+        Qt.callLater(() => {
+            if (scroller.contentHeight > scroller.height)
+                scroller.contentY = Math.max(0, Math.min(scroller.contentHeight - scroller.height, scroller.contentHeight * 0.58))
+        })
+    }
 
     readonly property var sections: [
         { id: "network",    icon: "wifi",            title: "Сеть и VPN",        sub: "Wi-Fi, Bluetooth, защита" },
@@ -68,10 +82,22 @@ Item {
     }
 
     onSectionIdChanged: {
+        if (!visitedSections[sectionId]) {
+            const next = Object.assign({}, visitedSections)
+            next[sectionId] = true
+            visitedSections = next
+        }
         scroller.contentY = 0
         const idx = sections.findIndex(s => s.id === sectionId)
         if (idx >= 0)
             Qt.callLater(() => topNavList.positionViewAtIndex(idx, ListView.Contain))
+    }
+    Component.onCompleted: {
+        if (!visitedSections[sectionId]) {
+            const next = Object.assign({}, visitedSections)
+            next[sectionId] = true
+            visitedSections = next
+        }
     }
 
     // Фон приложения в фирменной ночной палитре «Прилив»
@@ -193,6 +219,9 @@ Item {
                 contentWidth: width
                 contentHeight: navCol.implicitHeight
                 clip: true
+                flickDeceleration: ThemePriliv.flickDecel
+                maximumFlickVelocity: ThemePriliv.flickMaxVelocity
+                pixelAligned: true
                 boundsBehavior: Flickable.StopAtBounds
 
                 Column {
@@ -334,6 +363,9 @@ Item {
             orientation: ListView.Horizontal
             spacing: 8
             clip: true
+            flickDeceleration: ThemePriliv.flickDecel
+            maximumFlickVelocity: ThemePriliv.flickMaxVelocity
+            pixelAligned: true
             boundsBehavior: Flickable.StopAtBounds
             model: settingsRoot.sections
             delegate: PrilivChip {
@@ -360,6 +392,9 @@ Item {
         contentWidth: width
         contentHeight: detailWrapper.implicitHeight + 48
         clip: true
+        flickDeceleration: ThemePriliv.flickDecel
+        maximumFlickVelocity: ThemePriliv.flickMaxVelocity
+        pixelAligned: true
         boundsBehavior: Flickable.DragOverBounds
 
         // Тонкий вертикальный индикатор прокрутки для всех 7 длинных страниц Настроек
@@ -407,47 +442,53 @@ Item {
                 }
             }
 
-            // Ленивые загрузчики разделов
+            // Кэшируемые загрузчики разделов: повторное переключение 0 мс, асинхронный прогрев неактивных страниц
             Loader {
                 width: detailWrapper.width
-                active: settingsRoot.sectionId === "network"
-                visible: active
+                active: !!settingsRoot.visitedSections["network"]
+                asynchronous: settingsRoot.sectionId !== "network"
+                visible: settingsRoot.sectionId === "network"
                 sourceComponent: NetworkSettingsPage { sw: settingsRoot; width: detailWrapper.width }
             }
             Loader {
                 width: detailWrapper.width
-                active: settingsRoot.sectionId === "screen"
-                visible: active
+                active: !!settingsRoot.visitedSections["screen"]
+                visible: settingsRoot.sectionId === "screen"
                 sourceComponent: DisplaySoundPage { sw: settingsRoot; width: detailWrapper.width }
             }
             Loader {
                 width: detailWrapper.width
-                active: settingsRoot.sectionId === "popkalink"
-                visible: active
+                active: !!settingsRoot.visitedSections["popkalink"]
+                asynchronous: settingsRoot.sectionId !== "popkalink"
+                visible: settingsRoot.sectionId === "popkalink"
                 sourceComponent: PopkaLinkSettingsPage { sw: settingsRoot; width: detailWrapper.width }
             }
             Loader {
                 width: detailWrapper.width
-                active: settingsRoot.sectionId === "appearance"
-                visible: active
+                active: !!settingsRoot.visitedSections["appearance"]
+                asynchronous: settingsRoot.sectionId !== "appearance"
+                visible: settingsRoot.sectionId === "appearance"
                 sourceComponent: AppearanceSettingsPage { sw: settingsRoot; width: detailWrapper.width }
             }
             Loader {
                 width: detailWrapper.width
-                active: settingsRoot.sectionId === "battery"
-                visible: active
+                active: !!settingsRoot.visitedSections["battery"]
+                asynchronous: settingsRoot.sectionId !== "battery"
+                visible: settingsRoot.sectionId === "battery"
                 sourceComponent: BatterySettingsPage { sw: settingsRoot; width: detailWrapper.width }
             }
             Loader {
                 width: detailWrapper.width
-                active: settingsRoot.sectionId === "input"
-                visible: active
+                active: !!settingsRoot.visitedSections["input"]
+                asynchronous: settingsRoot.sectionId !== "input"
+                visible: settingsRoot.sectionId === "input"
                 sourceComponent: InputGamepadPage { sw: settingsRoot; width: detailWrapper.width }
             }
             Loader {
                 width: detailWrapper.width
-                active: settingsRoot.sectionId === "system"
-                visible: active
+                active: !!settingsRoot.visitedSections["system"]
+                asynchronous: settingsRoot.sectionId !== "system"
+                visible: settingsRoot.sectionId === "system"
                 sourceComponent: SystemSettingsPage { sw: settingsRoot; width: detailWrapper.width }
             }
         }

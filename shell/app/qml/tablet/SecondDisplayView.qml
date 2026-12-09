@@ -11,19 +11,39 @@ import Naomi.DisplayRx
 Item {
     id: view
     property bool open: false
+    property bool tabletHosted: false
+    property bool active: true
+    property bool minimized: false
+    property bool closing: false
+    property bool maximized: true
+    property Item area
     property date now: new Date()
     property bool clock24h: true
 
+    signal activated()
+    signal closed()
     signal exitRequested()
     signal keyboardRequested()
 
-    visible: open
-    focus: open
+    function takeFocus() { forceActiveFocus() }
+    function close() {
+        if (closing) return
+        closing = true
+        exitRequested()
+        Qt.callLater(() => closed())
+    }
+
+    visible: tabletHosted ? !minimized : open
+    focus: tabletHosted ? (active && !minimized) : open
     onOpenChanged: {
         if (open)
             Qt.callLater(() => view.forceActiveFocus())
         else
             barVisible = false
+    }
+    onActiveChanged: {
+        if (tabletHosted && active && !minimized)
+            Qt.callLater(() => view.forceActiveFocus())
     }
 
     property bool hudVisible: false
@@ -552,13 +572,13 @@ Item {
 
     // Клавиатурный ввод -> Windows
     Keys.onPressed: (e) => {
-        if (naomiDisplayRx && view.open) {
+        if (naomiDisplayRx && (view.open || (view.tabletHosted && view.active && !view.minimized))) {
             naomiDisplayRx.sendKey(true, e.key, e.modifiers, e.text)
             e.accepted = true
         }
     }
     Keys.onReleased: (e) => {
-        if (naomiDisplayRx && view.open) {
+        if (naomiDisplayRx && (view.open || (view.tabletHosted && view.active && !view.minimized))) {
             naomiDisplayRx.sendKey(false, e.key, e.modifiers, "")
             e.accepted = true
         }

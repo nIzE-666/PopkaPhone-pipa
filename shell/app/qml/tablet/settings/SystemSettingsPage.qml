@@ -9,7 +9,20 @@ Column {
     spacing: 18
 
     property bool rebootArmed: false
+    property string selectedProfileApp: (sw && sw.profileAppId) ? sw.profileAppId : "telegram"
     Timer { id: rebootArmTimer; interval: 4000; onTriggered: page.rebootArmed = false }
+
+    Connections {
+        target: page.sw || null
+        function onProfileScrollRevChanged() {
+            if (page.sw && page.sw.profileAppId)
+                page.selectedProfileApp = page.sw.profileAppId
+        }
+    }
+
+    readonly property var selectedProfile: (typeof naomiProfiles !== "undefined" && naomiProfiles)
+                                           ? (naomiProfiles.version, naomiProfiles.profileFor(page.selectedProfileApp))
+                                           : null
 
     readonly property string profileId: (naomiPhone.available && naomiPhone.perf.profile)
                                         ? naomiPhone.perf.profile
@@ -232,6 +245,132 @@ Column {
                     disabled: naomiSystemTools.systemBusy || !modelData.controllable
                     onToggled: (v) => naomiSystemTools.toggleService(modelData.id, v)
                 }
+            }
+        }
+
+        PrilivChip {
+            visible: naomiSystemTools.localSendAvailable
+            icon: "share"
+            text: "Открыть LocalSend (передача файлов по LAN)"
+            onClicked: {
+                if (typeof naomiApps !== "undefined" && naomiApps && naomiSystemTools.localSendBin !== "")
+                    naomiApps.run("localsend", naomiSystemTools.localSendBin, naomiDesk.scale, [], false)
+                else
+                    naomiSystemTools.launchLocalSend()
+            }
+        }
+    }
+
+    // ---------- 3.5. Профили сцены приложений (Per-App VRR / Тач / Скролл / Заморозка) ----------
+    SettingsCard {
+        visible: typeof naomiProfiles !== "undefined" && naomiProfiles !== null
+        width: page.width
+        icon: "app_settings_alt"
+        iconColor: ThemePriliv.accent
+        title: "Профили приложений (Прилив 2.0)"
+        subtitle: "Индивидуальный режим касаний, множитель скролла, частота VRR и защита от заморозки"
+        badge: page.selectedProfile && page.selectedProfile.isCustom ? "Свой" : "Авто"
+        badgeColor: page.selectedProfile && page.selectedProfile.isCustom ? ThemePriliv.accent : ThemePriliv.focus
+
+        Flow {
+            width: parent.width
+            spacing: 8
+            Repeater {
+                model: (typeof naomiProfiles !== "undefined" && naomiProfiles) ? naomiProfiles.profiles : []
+                delegate: PrilivChip {
+                    required property var modelData
+                    icon: modelData.icon || "apps"
+                    text: modelData.title || modelData.appId
+                    active: page.selectedProfileApp === modelData.appId
+                    onClicked: page.selectedProfileApp = modelData.appId
+                }
+            }
+        }
+
+        Column {
+            visible: page.selectedProfile !== null
+            width: parent.width
+            spacing: 10
+
+            Text {
+                text: "Режим касаний и скролла"
+                font.family: ThemePriliv.fontBody; font.pixelSize: 13; font.weight: Font.DemiBold
+                color: ThemePriliv.textSecondary
+            }
+            Flow {
+                width: parent.width
+                spacing: 8
+                Repeater {
+                    model: [
+                        { id: "auto", label: "Авто" },
+                        { id: "native", label: "Нативный тач" },
+                        { id: "pointer", label: "Указатель + инерция" },
+                        { id: "pointer-no-fling", label: "Указатель (без инерции)" }
+                    ]
+                    PrilivChip {
+                        required property var modelData
+                        text: modelData.label
+                        active: page.selectedProfile && page.selectedProfile.touchMode === modelData.id
+                        onClicked: naomiProfiles.setOverride(page.selectedProfileApp, { touchMode: modelData.id })
+                    }
+                }
+            }
+
+            Text {
+                text: "Частота экрана VRR для приложения"
+                font.family: ThemePriliv.fontBody; font.pixelSize: 13; font.weight: Font.DemiBold
+                color: ThemePriliv.textSecondary
+            }
+            Flow {
+                width: parent.width
+                spacing: 8
+                Repeater {
+                    model: [
+                        { hz: 0, label: "Как система" },
+                        { hz: 60, label: "60 Гц" },
+                        { hz: 120, label: "120 Гц" },
+                        { hz: 144, label: "144 Гц" }
+                    ]
+                    PrilivChip {
+                        required property var modelData
+                        text: modelData.label
+                        active: page.selectedProfile && page.selectedProfile.targetVrrHz === modelData.hz
+                        onClicked: naomiProfiles.setOverride(page.selectedProfileApp, { targetVrrHz: modelData.hz })
+                    }
+                }
+            }
+
+            SettingsRow {
+                divider: true
+                width: parent.width
+                title: "Множитель скорости скролла"
+                subtitle: "Тонкая подстройка скорости прокрутки именно для этого приложения"
+                PrilivStepper {
+                    value: Math.round((page.selectedProfile ? (page.selectedProfile.scrollMultiplier || 1.0) : 1.0) * 100)
+                    from: 20
+                    to: 250
+                    step: 10
+                    unit: "%"
+                    onMoved: (v) => naomiProfiles.setOverride(page.selectedProfileApp, { scrollMultiplier: Math.round(v) / 100.0 })
+                }
+            }
+
+            SettingsRow {
+                divider: true
+                width: parent.width
+                title: "Не замораживать в фоне (Keep Awake)"
+                subtitle: "Отключает cgroup.freeze через 15 с после сворачивания"
+                PrilivSwitch {
+                    checked: page.selectedProfile ? !!page.selectedProfile.keepAwake : false
+                    onToggled: (v) => naomiProfiles.setOverride(page.selectedProfileApp, { keepAwake: v })
+                }
+            }
+
+            PrilivChip {
+                visible: page.selectedProfile && !!page.selectedProfile.isCustom
+                icon: "restart_alt"
+                text: "Сбросить профиль по умолчанию"
+                onClicked: naomiProfiles.resetOverride(page.selectedProfileApp)
             }
         }
     }

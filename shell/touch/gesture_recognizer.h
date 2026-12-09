@@ -126,7 +126,9 @@ signals:
     void quickSwitchUpdated(qreal dx, qreal progress);
     void quickSwitchFinished(int direction, qreal vx); // -1 prev, +1 next, 0 cancel
 
-    // Edge Back completed -> SmartBackDispatcher.
+    // Edge Back (Predictive Back 2.0) -> SmartBackDispatcher.
+    void backDragUpdated(int side, qreal progress, qreal y, bool triggered);
+    void backDragCanceled();
     void edgeBackCompleted();
     void smartBackHideKeyboard();
     void smartBackCloseOverlay();
@@ -138,8 +140,9 @@ signals:
     void shadeUpdated(const QString &side, qreal progress, qreal dy);
     void shadeFinished(const QString &side, bool open, qreal vy);
 
-    // 3-finger swipe down screenshot.
+    // 3-finger gestures: swipe down = screenshot, swipe left/right = quick workspace switch.
     void threeFingerScreenshot();
+    void threeFingerWorkspaceSwipe(int delta); // -1 prev workspace, +1 next workspace
 
 private:
     void setState(State next);
@@ -160,6 +163,7 @@ private:
     static constexpr int64_t kRecentsHoldNs = 180'000'000; // 180 ms
     static constexpr int64_t kEdgePendingTimeoutNs = 180'000'000; // 180 ms
     static constexpr float kThreeFingerSwipeDp = 56.0f;
+    static constexpr float kThreeFingerHorizDp = 76.0f;
     static constexpr int64_t kImmersiveGuardNs = 2'000'000'000;   // 2.0 s
 
     State m_state = State::Idle;

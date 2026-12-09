@@ -1,6 +1,8 @@
 #include "term_view.h"
 
 #include "term_link.h"
+#include "touch_pipeline.h"
+#include "touch_types.h"
 
 #include <QClipboard>
 #include <QFontMetricsF>
@@ -78,9 +80,29 @@ QSGTextNode::RenderType renderType()
 
 }   // namespace
 
+class TermView::FlingTicker final : public QAbstractAnimation
+{
+public:
+    explicit FlingTicker(TermView *view)
+        : QAbstractAnimation(view)
+        , m_view(view)
+    {
+    }
+    int duration() const override { return -1; }
+protected:
+    void updateCurrentTime(int) override
+    {
+        if (m_view)
+            m_view->onFlingTick();
+    }
+private:
+    TermView *m_view;
+};
+
 TermView::TermView(QQuickItem *parent)
     : QQuickItem(parent)
 {
+    m_flingTicker = new FlingTicker(this);
     setFlag(ItemHasContents);
     setFlag(ItemAcceptsInputMethod);
     setAcceptedMouseButtons(Qt::AllButtons);
@@ -137,6 +159,8 @@ void TermView::setSession(QObject *session)
     auto *ses = qobject_cast<TermSession *>(session);
     if (ses == m_session)
         return;
+    stopFling();
+    resetTouch();
     if (m_session)
         disconnect(m_session, nullptr, this, nullptr);
     m_session = ses;
@@ -228,8 +252,9 @@ void TermView::changed()
 {
     if (TermSession *ses = s()) {
         const bool alt = ses->screen().altScreen();
-        if (alt != m_lastAlt) {   // запасной экран включили или выключили — выделение больше ни к чему
+        if (alt != m_lastAlt) {   // запасной экран включили или выключили — остановить инерцию и снять выделение
             m_lastAlt = alt;
+            stopFling();
             clearSelection();
         }
     }
@@ -893,6 +918,7 @@ static int buttonCode(Qt::MouseButton b)
 
 void TermView::mousePressEvent(QMouseEvent *e)
 {
+    stopFling();
     forceActiveFocus(Qt::MouseFocusReason);
     e->accept();
     if (mouseToApp(e)) {
@@ -969,6 +995,7 @@ void TermView::mouseDoubleClickEvent(QMouseEvent *e)
 
 void TermView::wheelEvent(QWheelEvent *e)
 {
+    stopFling();
     TermSession *ses = s();
     e->accept();
     if (!ses)
@@ -994,6 +1021,50 @@ void TermView::wheelEvent(QWheelEvent *e)
     scrollLines(-px / m_cellH);
 }
 
+void TermView::stopFling()
+{
+    m_scroller.stop();
+    if (m_flingTicker && m_flingTicker->state() == QAbstractAnimation::Running)
+        m_flingTicker->stop();
+}
+
+void TermView::onFlingTick()
+{
+    if (m_scroller.isFinished() || !s() || !isVisible()) {
+        stopFling();
+        return;
+    }
+    const int64_t nowNs = naomi::touch::monotonicNowNs();
+    const float dy = m_scroller.advance(nowNs);
+    if (std::fabs(dy) > 0.05f) {
+        applyTouchScrollDelta(qreal(dy));
+        naomi::touch::TouchPipeline::notifyInteraction();
+    }
+    if (m_scroller.isFinished())
+        stopFling();
+}
+
+void TermView::applyTouchScrollDelta(qreal dy)
+{
+    TermSession *ses = s();
+    if (!ses || qFuzzyIsNull(dy))
+        return;
+    const term::Screen &sc = ses->screen();
+    if (sc.mouseMode() || (sc.altScreen() && sc.alternateScroll())) {
+        m_touchAltAcc += dy;
+        while (std::abs(m_touchAltAcc) >= m_cellH) {
+            const bool up = m_touchAltAcc > 0;
+            if (sc.mouseMode())
+                reportMouse(up ? 64 : 65, true, m_touchStart, Qt::NoModifier);
+            else
+                ses->input(sc.appCursor() ? (up ? "\x1bOA" : "\x1bOB") : (up ? "\x1b[A" : "\x1b[B"));
+            m_touchAltAcc -= up ? m_cellH : -m_cellH;
+        }
+    } else {
+        scrollLines(-dy / m_cellH);
+    }
+}
+
 void TermView::resetTouch()
 {
     m_touchId = -1;
@@ -1002,10 +1073,12 @@ void TermView::resetTouch()
     m_touchAltAcc = 0;
     m_pinchDist = 0;
     m_longPressTimer.stop();
+    m_velocity.clear();
 }
 
 void TermView::touchUngrabEvent()
 {
+    // Do NOT kill ongoing kinetic fling if a parent steals grab after release.
     resetTouch();
     QQuickItem::touchUngrabEvent();
 }
@@ -1014,15 +1087,23 @@ void TermView::touchEvent(QTouchEvent *e)
 {
     const auto type = e->type();
     if (type == QEvent::TouchCancel) {
+        stopFling();
         resetTouch();
         e->accept();
         return;
     }
     const auto &points = e->points();
-    if (points.size() >= 2) {
+    QList<const QEventPoint *> activePts;
+    activePts.reserve(points.size());
+    for (const QEventPoint &pt : points) {
+        if (pt.state() != QEventPoint::State::Released)
+            activePts.append(&pt);
+    }
+    if (activePts.size() >= 2) {
+        stopFling();
         m_longPressTimer.stop();
         m_touchScrolled = true;
-        const QPointF d = points[0].position() - points[1].position();
+        const QPointF d = activePts[0]->position() - activePts[1]->position();
         const qreal dist = std::hypot(d.x(), d.y());
         if (m_pinchDist > 0) {
             if (dist - m_pinchDist > 26) {
@@ -1038,9 +1119,24 @@ void TermView::touchEvent(QTouchEvent *e)
         e->accept();
         return;
     }
-    m_pinchDist = 0;
+    if (m_pinchDist > 0) {
+        // Выход из 2-пальцевого pinch обратно в 1 палец: перепривязываем якорь без скачка dy!
+        m_pinchDist = 0;
+        m_velocity.clear();
+        if (activePts.size() == 1) {
+            m_touchId = activePts[0]->id();
+            m_touchLast = activePts[0]->position();
+            m_touchStart = m_touchLast;
+        }
+        e->accept();
+        return;
+    }
+
+    const int64_t nowNs = naomi::touch::monotonicNowNs();
 
     if (type == QEvent::TouchBegin) {
+        const bool wasFlinging = !m_scroller.isFinished();
+        stopFling();
         resetTouch();
         if (points.isEmpty()) {
             e->ignore();
@@ -1050,7 +1146,10 @@ void TermView::touchEvent(QTouchEvent *e)
         const auto &p = points.constFirst();
         m_touchId = p.id();
         m_touchStart = m_touchLast = p.position();
-        m_longPressTimer.start();
+        m_touchScrolled = wasFlinging; // catch-to-stop during kinetic scroll doesn't trigger tap/menu
+        m_velocity.addMovement(m_touchId, nowNs, float(p.position().x()), float(p.position().y()));
+        if (!wasFlinging)
+            m_longPressTimer.start();
         e->accept();
         return;
     }
@@ -1083,29 +1182,24 @@ void TermView::touchEvent(QTouchEvent *e)
                 reportMouse(0, true, m_touchStart, Qt::NoModifier);
                 reportMouse(0, false, m_touchStart, Qt::NoModifier);
             }
+        } else if (m_touchScrolled && !m_touchLongFired) {
+            const auto vel = m_velocity.computeVelocity(m_touchId);
+            if (std::fabs(vel.vy) > 90.0f) {
+                const float clampedVy = std::clamp(vel.vy, -6500.0f, 6500.0f);
+                m_scroller.fling(0.0f, clampedVy, nowNs);
+                if (m_flingTicker && m_flingTicker->state() != QAbstractAnimation::Running)
+                    m_flingTicker->start();
+            }
         }
         resetTouch();
         return;
     }
 
+    m_velocity.addMovement(m_touchId, nowNs, float(pos.x()), float(pos.y()));
     const qreal dy = pos.y() - m_touchLast.y();
     m_touchLast = pos;
     if (!m_touchScrolled || qFuzzyIsNull(dy) || !s())
         return;
 
-    TermSession *ses = s();
-    const term::Screen &sc = ses->screen();
-    if (sc.mouseMode() || (sc.altScreen() && sc.alternateScroll())) {
-        m_touchAltAcc += dy;
-        while (std::abs(m_touchAltAcc) >= m_cellH) {
-            const bool up = m_touchAltAcc > 0;
-            if (sc.mouseMode())
-                reportMouse(up ? 64 : 65, true, m_touchStart, Qt::NoModifier);
-            else
-                ses->input(sc.appCursor() ? (up ? "\x1bOA" : "\x1bOB") : (up ? "\x1b[A" : "\x1b[B"));
-            m_touchAltAcc -= up ? m_cellH : -m_cellH;
-        }
-    } else {
-        scrollLines(-dy / m_cellH);
-    }
+    applyTouchScrollDelta(dy);
 }

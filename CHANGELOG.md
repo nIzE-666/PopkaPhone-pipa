@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.5.0-pipa — 2026-12-10
+
+Major **Priliv 2.0** performance, unified app-scene multitasking, productivity UX, and dual-audit QA hardening release — natively built (`53/53` ARM64 targets, 0 warnings/errors) and live-verified on Xiaomi Pad 6 (`pipa`, Snapdragon 870 / `SM8250`, Ubuntu Touch 26.04 Halium 13).
+
+### Wave 0 — Core Compositor, Power, Touch & GPU Bottlenecks (`shell/display/`, `shell/touch/`, `shell/app/`, `device/`)
+- **Eliminated Screen-Off Render & GPU Burn:** gated `NaomiHwcIntegration::scheduleUpdate`/`flushUpdates` and `DesktopScreen` `QSG` animation driver while display is off (preserving active streaming/PopkaLink hold), eliminating idle CPU/GPU drain during screen-off standby.
+- **VSync Touch Pipeline & 100% Scroll Speed:** aligned `TouchResampler` directly to HWC2 VSync timestamps with bounded extrapolation and 8-slot history, added `EvdevTouch` Gold **CPU 4** pinning (co-located with `NVT-ts` IRQ, off Wi-Fi IRQ Silver cores) at `SCHED_FIFO 15`, upgraded `QSGRenderThread` to `nice -8` on Gold/Prime (`CPU 4–7`) with `EGL_CONTEXT_PRIORITY_HIGH_IMG`, persistent RHI shader pipeline cache (`/userdata/naomi/cache/shaders/naomi_rhi.qsbcache`), `LimitNICE=-10`, and migrated tablet scroll speed to `100%` (`tabletTouchScrollPercent`) with per-app protection.
+- **Zero-Allocation `ShmRhiTexture` & Early-Z Window Cuts:** replaced per-frame 20 MB `wl_shm` texture re-creation in `WebSurface` with persistent `ShmRhiTexture` incremental dirty-rect uploads (`QWaylandSurface::damaged` + `wp_viewporter` `sourceRect` mapping) and split `outline_cut.cpp` into opaque Early-Z body + cached superellipse geometry.
+
+### Waves 1–3 — Priliv 2.0 Unified App Scene, Multitasking & Productivity (`shell/compositor/`, `shell/app/qml/tablet/`, `shell/apps/camera/`, `shell/display_rx/`)
+- **Unified App Scene & Per-App Profiles (`UnifiedSceneSurface.qml`, `AppSceneProfileRegistry`):** unified chrome for builtin, Linux Wayland, Android Waydroid, and PopkaLink windows with StatusBar active-app pill menu (tap for Split/Float/Pin-in-RAM/Profile, swipe down to float), late Wayland `app_id`/`title` profile resolution (`refreshLateProfile`), per-app `touchMode`, `scrollMultiplier` (`20%–250%` stepper), `targetVrrHz`, `imeStrategy`, `backStrategy`, and `keepAwake`.
+- **Android-Grade Gestures & Smart Multitasking (`TabletWindowManager`, `SplitStage.qml`, `RecentsView.qml`):** 4-frame `EdgeDeferRing`, contextual Predictive Back 2.0, Smart Split `35:65 / 50:50 / 65:35` with `SplitDividerPopover` + live resize snapshot (`hideSource: true`), Drag-to-Split from Dock (`PrilivDropZoneOverlay`), 1-tap **App Pairs**, **3 Quick Workspaces (`Сцена 1 / 2 / 3`)** with 3-finger swipe, aspect-locked **Floating PiP** with corner snap, pinch-to-resize & play/pause, **Pin-in-RAM** (cgroup.freeze + PSI immunity), `LastFrameCache` window snapshots in Recents 2.0, `xdg_activation_v1` Wayland protocol, and Waydroid LXC background auto-freeze.
+- **OmniSpotlight, DropShelf, Live Pill, Offline Screen Lens OCR & Keyboard 2.0:** native Qt6 launcher/calculator/file-index/command palette (`Meta+Space` global `ApplicationShortcut`, category filter chips, auto-keyboard show/hide, IME-aware layout), persistent multimedia **DropShelf** with async thumbnailing + 64 MB quota + PC sync, non-overlapping `LiveActivityCapsule` in StatusBar, 1-tap Quick Settings **Screen Lens OCR** (`takeTempOcr` in `/tmp`, scrollable selectable result card) & Area Screenshot, 3D Keyboard 2.0 with docked & floating magnetic-snap modes, Qt 6.10 IME cursor elevation (`inputItemTransform` + `mapRectFromWindow`), kinetic fling in `TermView`, persistent GPU `CameraRhiTexture` + mirrored front selfie, and triple-buffered NV12 `DisplayDecoder`.
+
+### Dual-Audit QA Hardening (`45/45` Bugs & `13` Improvements)
+- Fixed all 20 Core/C++/Wayland/OS findings and all 25 Priliv 2.0 UI/UX findings from two parallel deep audits: `XdgActivationV1` `wl_global` teardown & token security, 90°-rotated floating keyboard & dock drag coordinate mapping, portrait `900 dp` StatusBar & Dock Workspaces layout, `baseRefreshHz` persistence, `ShmRhiTexture` dirty accumulation, `EdgeDeferRing` re-arm stall & palm phantom click, Waydroid Freeze/Unfreeze serialization, `LocalSend` clean Wayland env, and `0600` JSON permissions.
+- **Verification:** **110/110** Python & C++ harness unit tests + **15/15** Node Mirror tests PASS; **0** compiler errors/warnings; **0** QML runtime warnings/errors in live walkthrough on `pipa`.
+
+---
+
 ## v0.4.1-pipa — 2026-12-05
 
 Comprehensive QA hardening & UI polish release fixing all 112 issues from the 3-agent deep audit (Core/OS, PopkaLink/Streaming/Security, and Priliv Tablet UI) — natively built and live-verified on Xiaomi Pad 6 (`pipa`) and Windows 11.

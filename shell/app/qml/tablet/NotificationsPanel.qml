@@ -133,6 +133,9 @@ Item {
         contentWidth: width
         contentHeight: listCol.implicitHeight
         boundsBehavior: Flickable.StopAtBounds
+        flickDeceleration: ThemePriliv.flickDecel
+        maximumFlickVelocity: ThemePriliv.flickMaxVelocity
+        pixelAligned: true
         clip: true
 
         Column {

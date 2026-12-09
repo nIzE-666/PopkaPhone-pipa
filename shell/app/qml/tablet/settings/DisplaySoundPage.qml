@@ -103,11 +103,20 @@ Column {
             width: parent.width
             spacing: 8
             Repeater {
-                model: naomiDisplay.refreshRates
+                model: {
+                    const out = []
+                    const list = naomiDisplay.refreshRates || []
+                    for (let i = 0; i < list.length; ++i) {
+                        // 30 Гц — автоматический idle-пол VRR; ручной выбор от 48 Гц и выше
+                        if (list[i] >= 48)
+                            out.push(list[i])
+                    }
+                    return out
+                }
                 PrilivChip {
                     required property int modelData
                     text: modelData + " Гц"
-                    active: naomiDisplay.targetRefreshHz === modelData
+                    active: naomiDisplay.baseRefreshHz === modelData
                     onClicked: naomiDisplay.setRefresh(modelData)
                 }
             }
@@ -191,9 +200,9 @@ Column {
             title: "Скорость прокрутки пальцем в Linux-приложениях"
             subtitle: "Множитель скорости скролла в Telegram, браузере и редакторах"
             PrilivStepper {
-                value: page.sw.screen.touchScrollSpeed
-                from: 10; to: 100; step: 5; unit: "%"
-                onMoved: (v) => { page.sw.screen.touchScrollSpeed = v }
+                value: page.sw.screen.tabletTouchScrollPercent !== undefined ? page.sw.screen.tabletTouchScrollPercent : 100
+                from: 20; to: 180; step: 5; unit: "%"
+                onMoved: (v) => { page.sw.screen.tabletTouchScrollPercent = v }
             }
         }
     }

@@ -13,7 +13,10 @@
 #pragma once
 
 #include "term_screen.h"
+#include "spline_scroller.h"
+#include "velocity_tracker.h"
 
+#include <QAbstractAnimation>
 #include <QColor>
 #include <QElapsedTimer>
 #include <QFont>
@@ -149,8 +152,13 @@ private:
     int m_mouseButton = -1;           // какая кнопка нажата у программы (режим мыши)
     double m_wheel = 0;
 
-    // Сенсорное управление на планшете: свайп — прокрутка, удержание — меню, щипок — масштаб шрифта
+    // Сенсорное управление на планшете: свайп + физическая инерция SplineScroller1D (VSync),
+    // удержание — меню, щипок — масштаб шрифта
+    class FlingTicker;
     void resetTouch();
+    void stopFling();
+    void onFlingTick();
+    void applyTouchScrollDelta(qreal dy);
     int m_touchId = -1;
     QPointF m_touchStart;
     QPointF m_touchLast;
@@ -159,4 +167,7 @@ private:
     double m_touchAltAcc = 0;
     qreal m_pinchDist = 0;
     QTimer m_longPressTimer;
+    naomi::touch::Lsq2VelocityTracker m_velocity;
+    naomi::touch::SplineScroller1D m_scroller;
+    FlingTicker *m_flingTicker = nullptr;
 };

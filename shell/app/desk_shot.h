@@ -33,10 +33,13 @@ public:
     bool busy() const { return m_busy; }
     // снять стол: area — в точках стола (рамка прицела), пустой — весь; false — прошлый снимок ещё не готов
     Q_INVOKABLE bool take(const QRectF &area);
+    // временный захват области для Screen Lens OCR в /tmp/naomi-ocr-*.png без записи в ~/Screenshots и буфер обмена
+    Q_INVOKABLE bool takeTempOcr(const QRectF &area);
 
 signals:
     // path — файл; thumb — миниатюра, size — её размер в точках стола; folderCreated — папку создал этот снимок
     void saved(const QString &path, const QString &thumb, const QSizeF &size, bool folderCreated);
+    void ocrReady(const QString &path);
     void failed(const QString &why);
     void busyChanged();
 
@@ -51,6 +54,7 @@ private:
     Provider *m_provider = nullptr;
     bool m_busy = false;
     bool m_waiting = false;    // ждём кадр (captureNext)
+    bool m_ephemeralOcr = false;
     QTimer m_timeout;          // кадра так долго нет — не получился
     QString m_path;
     bool m_folderCreated = false;

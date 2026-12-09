@@ -144,6 +144,7 @@ private:
     int m_plane = 0;
     class Provider;
     mutable Provider *m_provider = nullptr;
+    QMetaObject::Connection m_sgInvalidatedConn;
 };
 
 } // namespace popkalink

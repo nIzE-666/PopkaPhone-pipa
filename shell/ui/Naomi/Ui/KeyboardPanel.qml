@@ -16,17 +16,49 @@ import Naomi.Ui
 
 Item {
     id: panel
-    anchors.left: parent.left
-    anchors.right: parent.right
-    height: kb.implicitHeight + accessoryHeight
-    y: parent.height - visibleHeight
-
     property real accessoryHeight: 0
     property bool tablet: false
+    readonly property bool floatingMode: tablet && kb.floatingMode
+    property real floatX: -1
+    property real floatY: -1
+    property bool floatIdleDim: false
+
+    Timer {
+        id: floatIdleTimer
+        interval: 3500
+        onTriggered: if (panel.floatingMode && panel.open) panel.floatIdleDim = true
+    }
+
+    function wakeFloatOpacity() {
+        floatIdleDim = false
+        if (floatingMode && open)
+            floatIdleTimer.restart()
+        else
+            floatIdleTimer.stop()
+    }
+    onFloatingModeChanged: wakeFloatOpacity()
+
+    opacity: (floatingMode && floatIdleDim) ? 0.76 : 1.0
+    Behavior on opacity { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+
+    x: floatingMode
+       ? Math.max(16, Math.min((parent ? parent.width : 920) - width - 16,
+                               floatX >= 0 ? floatX : ((parent ? parent.width : 920) - width) / 2))
+       : (parent ? Math.round((parent.width - width) / 2) : 0)
+    width: floatingMode ? Math.min(440, parent ? parent.width - 32 : 440)
+                        : (tablet ? Math.min(920, parent ? parent.width : 920) : (parent ? parent.width : 920))
+    height: kb.implicitHeight + accessoryHeight
+    y: floatingMode
+       ? Math.max(64, Math.min((parent ? parent.height : 900) - height - 20,
+                               floatY >= 0 ? floatY : (parent ? parent.height : 900) - height - 48))
+         + (1 - Math.max(0, shown)) * 40
+       : ((parent ? parent.height : 900) - visibleHeight)
+
     readonly property real keyEdge: kb.edge
     readonly property real keyRadius: kb.keyRadius
     property real shown: 0
     readonly property real visibleHeight: height * Math.max(0, shown)
+    readonly property real effectiveInsetHeight: floatingMode ? 0 : visibleHeight
     readonly property bool open: naomiKeyboard !== null && naomiKeyboard.visible
     property bool dragging: false
     property real draggedAt: 0   // когда палец последний раз сдвинул клавиатуру (Date.now)
@@ -134,10 +166,40 @@ Item {
     Keyboard {
         id: kb
         tablet: panel.tablet
+        dragReferenceItem: panel.parent
         y: panel.accessoryHeight
         width: parent.width
         height: implicitHeight
         visible: panel.shown > 0
         onHideRequested: Qt.inputMethod.hide()
+        onBarDragDelta: (dx, dy) => {
+            panel.wakeFloatOpacity()
+            if (panel.floatingMode) {
+                const pw = panel.parent ? panel.parent.width : 920
+                const ph = panel.parent ? panel.parent.height : 900
+                if (panel.floatX < 0) panel.floatX = panel.x
+                if (panel.floatY < 0) panel.floatY = panel.y
+                panel.floatX = Math.max(16, Math.min(pw - panel.width - 16, panel.floatX + dx))
+                panel.floatY = Math.max(64, Math.min(ph - panel.height - 20, panel.floatY + dy))
+            } else if (dy > 0) {
+                panel.dragTo(dy)
+            }
+        }
+        onBarDragReleased: (vy) => {
+            panel.wakeFloatOpacity()
+            if (panel.floatingMode) {
+                // Мягкое примагничивание к левому/правому/нижнему краю экрана
+                const pw = panel.parent ? panel.parent.width : 920
+                const ph = panel.parent ? panel.parent.height : 900
+                if (panel.floatX >= 0) {
+                    if (panel.floatX < 44) panel.floatX = 16
+                    else if (panel.floatX + panel.width > pw - 44) panel.floatX = pw - panel.width - 16
+                }
+                if (panel.floatY >= 0 && panel.floatY + panel.height > ph - 52)
+                    panel.floatY = ph - panel.height - 20
+            } else if (panel.dragging) {
+                panel.release(vy)
+            }
+        }
     }
 }

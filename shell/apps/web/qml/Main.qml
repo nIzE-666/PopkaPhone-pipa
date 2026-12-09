@@ -287,7 +287,7 @@ Window {
         const url = going ? v.pendingUrl : isNewtab(v.url) ? "" : String(v.url)
         const title = going ? host(v.pendingUrl) : isNewtab(v.url) ? "Новая вкладка" : (v.title || url || "Новая вкладка")
         return { id: t.id, pinned: v.pinned, loading: v.loading, title: title, url: url,
-                 icon: url ? webStore.iconUrl(url) : "", draft: v.draft }
+                 icon: url ? webStore.iconUrl(url) : "", draft: v.draft, canGoBack: v.canGoBack }
     }
     function sendTabs() {
         webBridge.send({ type: "tabs", active: activeId, tabs: tabs.map(tabInfo) })

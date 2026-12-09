@@ -1,8 +1,10 @@
 #include "desktop_screen.h"
+#include "device_profile.h"
 #include "scene_rotation.h"
 #include "naomi_display.h"
 
 #include <QAbstractAnimation>
+#include <QDir>
 #include <QFocusEvent>
 #include <QGuiApplication>
 #include <QImage>
@@ -14,6 +16,7 @@
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QQmlIncubationController>
+#include <QQuickGraphicsConfiguration>
 #include <QQuickGraphicsDevice>
 #include <QQuickItem>
 #include <QQuickRenderControl>
@@ -34,16 +37,66 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <mutex>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <utility>
+#include <vector>
 #include <wayland-server-core.h>
 
 Q_LOGGING_CATEGORY(lcDesktop, "naomi.desktop")
+
+// Для главного EGL-контекста композитора naomi-shell (QSGRenderThread на eglfs_naomi) запрашиваем
+// EGL_CONTEXT_PRIORITY_HIGH_IMG, чтобы Adreno GMU вытеснял тяжёлые шейдеры браузера/игр в пользу оболочки.
+// На дочерние процессы не влияет (не LD_PRELOAD); отключается NAOMI_GPU_PRIORITY=0.
+extern "C" __attribute__((visibility("default")))
+EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config, EGLContext share_context, const EGLint *attrib_list)
+{
+    using RealFn = EGLContext (*)(EGLDisplay, EGLConfig, EGLContext, const EGLint *);
+    static RealFn realFn = []() -> RealFn {
+        auto fn = reinterpret_cast<RealFn>(dlsym(RTLD_NEXT, "eglCreateContext"));
+        if (!fn) {
+            if (void *h = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_NOLOAD))
+                fn = reinterpret_cast<RealFn>(dlsym(h, "eglCreateContext"));
+        }
+        return fn;
+    }();
+    if (!realFn)
+        return EGL_NO_CONTEXT;
+
+    const char *env = std::getenv("NAOMI_GPU_PRIORITY");
+    if (!env || std::strcmp(env, "0") != 0) {
+        const char *exts = eglQueryString(dpy, EGL_EXTENSIONS);
+        if (exts && std::strstr(exts, "EGL_IMG_context_priority")) {
+            bool hasPriority = false;
+            std::vector<EGLint> patched;
+            if (attrib_list) {
+                for (size_t i = 0; attrib_list[i] != EGL_NONE; i += 2) {
+                    if (attrib_list[i] == EGL_CONTEXT_PRIORITY_LEVEL_IMG)
+                        hasPriority = true;
+                    patched.push_back(attrib_list[i]);
+                    patched.push_back(attrib_list[i + 1]);
+                }
+            }
+            if (!hasPriority) {
+                patched.push_back(EGL_CONTEXT_PRIORITY_LEVEL_IMG);
+                patched.push_back(EGL_CONTEXT_PRIORITY_HIGH_IMG);
+                patched.push_back(EGL_NONE);
+                EGLContext ctx = realFn(dpy, config, share_context, patched.data());
+                if (ctx != EGL_NO_CONTEXT)
+                    return ctx;
+            }
+        }
+    }
+    return realFn(dpy, config, share_context, attrib_list);
+}
 
 namespace {
 
@@ -421,34 +474,112 @@ bool DesktopScreen::showNative()
         m_incubator = new DeskIncubator(this);
         m_engine->setIncubationController(m_incubator);
     }
+    // Реальный дисковый кэш шейдеров Qt 6 RHI (переменная QSG_RHI_SHADER_CACHE_PATH сама по себе в Qt 6 не читается).
+    const QString cacheDir = qEnvironmentVariable("QSG_RHI_SHADER_CACHE_PATH",
+                                                  QStringLiteral("/userdata/naomi/cache/shaders")).trimmed();
+    if (!cacheDir.isEmpty() && QDir().mkpath(cacheDir)) {
+        const QString cacheFile = cacheDir + QStringLiteral("/naomi_rhi.qsbcache");
+        QQuickGraphicsConfiguration gfx = m_window->graphicsConfiguration();
+        gfx.setAutomaticPipelineCache(true);
+        if (QFile::exists(cacheFile))
+            gfx.setPipelineCacheLoadFile(cacheFile);
+        gfx.setPipelineCacheSaveFile(cacheFile);
+        m_window->setGraphicsConfiguration(gfx);
+        qCInfo(lcDesktop, "кэш шейдеров RHI: %s", qPrintable(cacheFile));
+    }
     resizeNative();
     connect(m_window, &QWindow::widthChanged, this, &DesktopScreen::resizeNative);
     connect(m_window, &QWindow::heightChanged, this, &DesktopScreen::resizeNative);
     // В потоке отрисовки (пока GUI-поток заблокирован в sync):
-    // 1) один раз поднимаем приоритет QSGRenderThread до nice -5 (как у GUI-потока);
-    // 2) сразу после sync отдаём Wayland-клиентам frame callback и сбрасываем сокет, чтобы Stream Tube,
-    //    Telegram и браузер начинали следующий кадр параллельно с нашим рендером/HWC2 present.
+    // 1) один раз поднимаем приоритет QSGRenderThread до nice -8 (с откатом на -5),
+    //    привязываем его к Gold/Prime ядрам 4–7 на pipa и логируем реальный приоритет EGL-контекста;
+    // 2) сразу после sync отдаём Wayland-клиентам frame callback (только пока дисплей/стрим активны),
+    //    чтобы Stream Tube, Telegram и браузер начинали следующий кадр параллельно с HWC2 present,
+    //    но полностью замирали при выключенном экране.
     connect(m_window, &QQuickWindow::beforeSynchronizing, this, [this] {
         static std::once_flag prioOnce;
-        std::call_once(prioOnce, [] { (void)::setpriority(PRIO_PROCESS, 0, -5); });
+        std::call_once(prioOnce, [] {
+            int rc = ::setpriority(PRIO_PROCESS, 0, -8);
+            int targetNice = -8;
+            if (rc != 0) {
+                targetNice = -5;
+                rc = ::setpriority(PRIO_PROCESS, 0, -5);
+            }
+            if (rc == 0)
+                qCInfo(lcDesktop, "QSGRenderThread: nice=%d", targetNice);
+            else
+                qCWarning(lcDesktop, "QSGRenderThread: setpriority(%d) отклонён (%s)", targetNice, strerror(errno));
+
+            if (DeviceProfile::current().tablet) {
+                cpu_set_t cpuset;
+                CPU_ZERO(&cpuset);
+                for (int cpu = 4; cpu <= 7; ++cpu)
+                    CPU_SET(cpu, &cpuset);
+                const int affErr = ::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
+                if (affErr == 0)
+                    qCInfo(lcDesktop, "QSGRenderThread: affinity закреплён на Gold/Prime (CPU 4-7)");
+                else
+                    qCWarning(lcDesktop, "QSGRenderThread: affinity 4-7 не задан (%s)", strerror(affErr));
+            }
+
+            const EGLDisplay dpy = eglGetCurrentDisplay();
+            const EGLContext ctx = eglGetCurrentContext();
+            if (dpy != EGL_NO_DISPLAY && ctx != EGL_NO_CONTEXT) {
+                EGLint level = 0;
+                if (eglQueryContext(dpy, ctx, EGL_CONTEXT_PRIORITY_LEVEL_IMG, &level)) {
+                    qCInfo(lcDesktop, "видеочип: приоритет контекста QSGRenderThread — %s",
+                           level == EGL_CONTEXT_PRIORITY_HIGH_IMG ? "высокий (HIGH)"
+                           : level == EGL_CONTEXT_PRIORITY_MEDIUM_IMG ? "обычный (MEDIUM)" : "низкий (LOW)");
+                }
+            }
+        });
         if (m_output)
             m_output->frameStarted();
     }, Qt::DirectConnection);
     connect(m_window, &QQuickWindow::afterSynchronizing, this, [this] {
+        if (!m_displayActive.load(std::memory_order_acquire))
+            return;
         if (m_output)
             m_output->sendFrameCallbacks();
         if (m_compositor && m_compositor->display())
             wl_display_flush_clients(m_compositor->display());
     }, Qt::DirectConnection);
-    connect(m_window, &QQuickWindow::frameSwapped, this, [this] {
+    const auto lastVsyncFn = reinterpret_cast<NaomiLastVsyncNsFn>(
+        QGuiApplication::platformFunction(kNaomiLastVsyncNs));
+    connect(m_window, &QQuickWindow::frameSwapped, this, [this, lastVsyncFn] {
         const qint64 now = steadyUs();
         m_prevUs = now;
-        if (m_presentation)
-            m_presentation->sendFeedback(m_window, ++m_presented, quint64(now / 1000000), quint32(now % 1000000 * 1000));
+        if (m_presentation) {
+            int64_t vsyncNs = 0;
+            int64_t periodNs = 0;
+            if (lastVsyncFn)
+                lastVsyncFn(&vsyncNs, &periodNs);
+            const qint64 nowNs = now * 1000;
+            const int64_t presNs = (vsyncNs > 0 && std::llabs(nowNs - vsyncNs) < 50'000'000LL)
+                                       ? vsyncNs
+                                       : nowNs;
+            m_presentation->sendFeedback(m_window, ++m_presented,
+                                         quint64(presNs / 1'000'000'000LL),
+                                         quint32(presNs % 1'000'000'000LL));
+        }
     }, Qt::QueuedConnection);
     m_ready = m_active = true;
     m_window->showFullScreen();
     return true;
+}
+
+void DesktopScreen::setDisplayActive(bool on)
+{
+    const bool prev = m_displayActive.exchange(on, std::memory_order_acq_rel);
+    if (!m_native || !on || prev)
+        return;
+    // Дисплей проснулся: немедленно раздаём отложенные Wayland frame callbacks и просим свежий кадр.
+    if (m_output)
+        m_output->sendFrameCallbacks();
+    if (m_compositor && m_compositor->display())
+        wl_display_flush_clients(m_compositor->display());
+    if (m_window)
+        m_window->update();
 }
 
 void DesktopScreen::setSceneRotation(int rotation)
@@ -474,6 +605,13 @@ void DesktopScreen::resizeNative()
 QPointF DesktopScreen::mapToWindow(QPointF point) const
 {
     return m_native && m_root ? m_root->mapToScene(point) : point;
+}
+
+QRectF DesktopScreen::mapRectFromWindow(const QRectF &rect) const
+{
+    if (!rect.isValid())
+        return {};
+    return (m_native && m_root) ? m_root->mapRectFromScene(rect).normalized() : rect;
 }
 
 void DesktopScreen::setNativeRefreshRate(double hz)

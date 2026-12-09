@@ -16,7 +16,7 @@ namespace naomi::touch {
 // - Bounded linear extrapolation (max 4.0 ms, max 0.5x previous interval) when t0 < t_s.
 class TouchResampler {
 public:
-    static constexpr int kSlotHistory = 4;
+    static constexpr int kSlotHistory = 8;
 
     TouchResampler() = default;
 

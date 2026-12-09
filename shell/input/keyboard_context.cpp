@@ -110,7 +110,13 @@ void KeyboardContext::setInsetHeight(qreal height)
 
 void KeyboardContext::updateCursorRect()
 {
-    const QRectF r = query(Qt::ImCursorRectangle).toRectF();
+    QRectF r = query(Qt::ImCursorRectangle).toRectF();
+    if (r.isValid()) {
+        // В Qt 6 QQuickDeliveryAgent поддерживает актуальную матрицу преобразования фокусированного
+        // элемента прямо в QInputMethod::inputItemTransform() (без зависимости от Qt6::Quick).
+        if (const QInputMethod *im = QGuiApplication::inputMethod())
+            r = im->inputItemTransform().mapRect(r).normalized();
+    }
     if (r == m_cursorRect)
         return;
     m_cursorRect = r;

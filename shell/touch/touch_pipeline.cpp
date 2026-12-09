@@ -22,12 +22,25 @@ namespace naomi::touch {
 
 namespace {
 QPointer<TouchPipeline> g_activePipeline;
+std::atomic<int64_t> g_lastInjectedNs{0};
+int64_t g_lastNotifyBoostNs = 0;
 } // namespace
 
 void TouchPipeline::notifyInteraction()
 {
-    if (g_activePipeline)
-        emit g_activePipeline->interactionActivity();
+    if (!g_activePipeline)
+        return;
+    const int64_t nowNs = monotonicNowNs();
+    if (g_activePipeline->m_boostFn && (nowNs - g_lastNotifyBoostNs >= 200'000'000LL)) {
+        g_lastNotifyBoostNs = nowNs;
+        g_activePipeline->m_boostFn();
+    }
+    emit g_activePipeline->interactionActivity();
+}
+
+int64_t TouchPipeline::lastInjectedTimestampNs() noexcept
+{
+    return g_lastInjectedNs.load(std::memory_order_acquire);
 }
 
 class TouchPipeline::VsyncTicker final : public QAbstractAnimation {
@@ -171,6 +184,7 @@ void TouchPipeline::detach()
     m_hasPendingMove = false;
     m_suppressUntilAllUp = false;
     m_lastDeliveredNs = 0;
+    clearEdgeDefer();
     m_qtSlotActive.fill(false);
     m_qtSlotPanelX.fill(0.0f);
     m_qtSlotPanelY.fill(0.0f);
@@ -210,6 +224,7 @@ void TouchPipeline::setDisplayOn(bool on)
         m_hasPendingMove = false;
         m_suppressUntilAllUp = false;
         m_lastDeliveredNs = 0;
+        clearEdgeDefer();
         m_qtSlotIds.fill(-1);
         m_palm.reset();
         m_resampler.reset();
@@ -347,8 +362,14 @@ void TouchPipeline::drainEvdevRing(bool fromVsync)
         // tick recognizer for Recents hold (>180 ms) & EdgePending timeout.
         if (m_gesture.isActive() || m_gesture.state() == SystemGestureRecognizer::State::EdgePending) {
             const auto dec = m_gesture.tick(nowNs);
-            if (dec == SystemGestureRecognizer::Decision::Consumed && m_qtTouchesActive)
-                cancelQtTouches();
+            if (dec == SystemGestureRecognizer::Decision::Consumed) {
+                clearEdgeDefer();
+                if (m_qtTouchesActive)
+                    cancelQtTouches();
+            } else if (dec == SystemGestureRecognizer::Decision::PassToClient
+                       || (m_edgeDeferCount > 0 && (nowNs - m_edgeDeferStartNs) >= kEdgeDeferMaxNs)) {
+                flushEdgeDefer();
+            }
         }
     }
 
@@ -361,6 +382,25 @@ void TouchPipeline::drainEvdevRing(bool fromVsync)
         stopTicker();
 }
 
+void TouchPipeline::clearEdgeDefer()
+{
+    m_edgeDeferCount = 0;
+    m_edgeDeferStartNs = 0;
+    m_edgeDeferBypassed = false;
+}
+
+void TouchPipeline::flushEdgeDefer()
+{
+    if (m_edgeDeferCount <= 0)
+        return;
+    const int n = m_edgeDeferCount;
+    m_edgeDeferCount = 0;
+    m_edgeDeferStartNs = 0;
+    m_edgeDeferBypassed = true;
+    for (int i = 0; i < n; ++i)
+        injectFrameToQt(m_edgeDeferRing[size_t(i)]);
+}
+
 void TouchPipeline::processEvdevFrame(const TouchFrame &frame, bool isResampled)
 {
     // Raw 240 Hz monotonic samples are already recorded in drainEvdevRing() via m_gesture.recordVelocity(raw);
@@ -369,15 +409,39 @@ void TouchPipeline::processEvdevFrame(const TouchFrame &frame, bool isResampled)
     const auto decision = m_gesture.processFrame(frame, false);
 
     if (decision == SystemGestureRecognizer::Decision::Consumed) {
+        // Edge gesture locked in before defer timeout -> drop buffered edge touches so the client
+        // never receives a spurious click/hover at the bezel!
+        clearEdgeDefer();
         if (m_qtTouchesActive)
             cancelQtTouches();
         return;
     }
 
-    // Both PassToClient and DeferPending (narrow bezel pending check) flow directly to Qt
-    // for zero-latency taps near edges; if an actual edge swipe locks in (Consumed above),
-    // cancelQtTouches() cleanly cancels the in-flight client touch (matching Wayland/Android).
+    if (decision == SystemGestureRecognizer::Decision::DeferPending) {
+        // Hold up to 4 frames (<= 32 ms) ONCE per touch sequence while edge gesture disambiguates.
+        // Once flushed (m_edgeDeferBypassed), never re-arm mid-touch (avoids sawtooth 32 ms freezes).
+        if (!m_edgeDeferBypassed) {
+            if (m_edgeDeferCount == 0)
+                m_edgeDeferStartNs = frame.timestampNs;
+            const bool withinWindow = (m_edgeDeferCount < kEdgeDeferCap)
+                                      && ((frame.timestampNs - m_edgeDeferStartNs) <= kEdgeDeferMaxNs);
+            if (withinWindow) {
+                m_edgeDeferRing[size_t(m_edgeDeferCount++)] = frame;
+                return;
+            }
+            flushEdgeDefer();
+        }
+        injectFrameToQt(frame);
+        if (frame.activeCount == 0)
+            m_edgeDeferBypassed = false;
+        return;
+    }
+
+    // PassToClient: replay any buffered edge frames in FIFO order, then deliver current frame.
+    flushEdgeDefer();
     injectFrameToQt(frame);
+    if (frame.activeCount == 0)
+        m_edgeDeferBypassed = false;
 }
 
 void TouchPipeline::injectFrameToQt(const TouchFrame &frame)
@@ -450,20 +514,25 @@ void TouchPipeline::injectFrameToQt(const TouchFrame &frame)
     const ulong rawMs = ulong(frame.timestampNs / 1'000'000LL);
     const ulong tsMs = (rawMs >= m_lastInjectedTsMs) ? rawMs : m_lastInjectedTsMs;
     m_lastInjectedTsMs = tsMs;
+    g_lastInjectedNs.store(frame.timestampNs, std::memory_order_release);
 
-    QWindowSystemInterface::handleTouchEvent(m_window, tsMs, m_evdevDevice, pts);
+    QWindowSystemInterface::handleTouchEvent<QWindowSystemInterface::SynchronousDelivery>(
+        m_window, tsMs, m_evdevDevice, pts);
     m_qtTouchesActive = (activeSent > 0);
 }
 
 void TouchPipeline::cancelQtTouches()
 {
+    m_hasPendingMove = false;
+    clearEdgeDefer();
     m_qtSlotActive.fill(false);
     m_qtSlotIds.fill(-1);
     if (!m_qtTouchesActive || !m_window || !m_evdevDevice) {
         m_qtTouchesActive = false;
         return;
     }
-    QWindowSystemInterface::handleTouchCancelEvent(m_window, m_evdevDevice);
+    QWindowSystemInterface::handleTouchCancelEvent<QWindowSystemInterface::SynchronousDelivery>(
+        m_window, m_evdevDevice);
     m_qtTouchesActive = false;
 }
 

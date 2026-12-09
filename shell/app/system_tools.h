@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <QNetworkAccessManager>
 #include <QObject>
 #include <QProcess>
@@ -31,6 +32,11 @@ class SystemTools : public QObject
     Q_PROPERTY(QVariantMap sysInfo READ sysInfo NOTIFY systemChanged)
     Q_PROPERTY(QString systemStatus READ systemStatus NOTIFY systemChanged)
     Q_PROPERTY(bool systemBusy READ systemBusy NOTIFY systemChanged)
+    Q_PROPERTY(bool ocrBusy READ ocrBusy NOTIFY ocrChanged)
+    Q_PROPERTY(QString ocrResult READ ocrResult NOTIFY ocrChanged)
+    Q_PROPERTY(QString ocrError READ ocrError NOTIFY ocrChanged)
+    Q_PROPERTY(bool localSendAvailable READ localSendAvailable CONSTANT)
+    Q_PROPERTY(QString localSendBin READ localSendBin CONSTANT)
 
 public:
     explicit SystemTools(bool tablet);
@@ -56,11 +62,20 @@ public:
     const QVariantMap &sysInfo() const { return m_sysInfo; }
     const QString &systemStatus() const { return m_systemStatus; }
     bool systemBusy() const { return m_sysBusy; }
+    bool ocrBusy() const { return m_ocrBusy; }
+    const QString &ocrResult() const { return m_ocrResult; }
+    const QString &ocrError() const { return m_ocrError; }
+    bool localSendAvailable() const { return m_localSendAvailable; }
+    const QString &localSendBin() const { return m_localSendBin; }
+    void setRefreshHandler(std::function<void(int)> handler) { m_refreshHandler = std::move(handler); }
 
     Q_INVOKABLE void refreshVpn();
     Q_INVOKABLE void setVpn(const QString &profile);
     Q_INVOKABLE void bootAndroid();
-    Q_INVOKABLE void refreshLinuxApps();
+    Q_INVOKABLE void refreshLinuxApps(bool force = false);
+    Q_INVOKABLE void runScreenOcr(const QString &imagePath);
+    Q_INVOKABLE void clearOcrResult();
+    Q_INVOKABLE void launchLocalSend();
     Q_INVOKABLE void copyClipboard(const QString &text);
     Q_INVOKABLE void removeClipboardAt(int index);
     Q_INVOKABLE void clearClipboardHistory();
@@ -83,6 +98,7 @@ signals:
     void clipboardChanged();
     void hardwareChanged();
     void systemChanged();
+    void ocrChanged();
 
 private:
     enum class Operation { Idle, List, Status, VpnChange, Reboot };
@@ -96,6 +112,9 @@ private:
     void runSystemCommand(const QString &program, const QStringList &arguments, const QString &okMsg, const QString &errMsg);
 
     const bool m_vpnAvailable, m_androidAvailable;
+    bool m_localSendAvailable = false;
+    QString m_localSendBin;
+    std::function<void(int)> m_refreshHandler;
     Operation m_operation = Operation::Idle;
     QProcess m_process;
     QTimer m_timeout;
@@ -105,6 +124,10 @@ private:
     QStringList m_profiles;
     QString m_status, m_activeProfile, m_vpnError, m_androidError;
     QVariantList m_linuxApps;
+    QString m_linuxAppsStamp;
+    bool m_linuxAppsRefreshing = false;
+    bool m_linuxAppsQueued = false;
+    bool m_hwRefreshing = false;
     QStringList m_clipboardHistory;
     QString m_pcClipboardStatus;
     bool m_pcClipboardBusy = false;
@@ -118,4 +141,7 @@ private:
     bool m_sysBusy = false;
     bool m_sysRefreshing = false;
     bool m_sysRefreshQueued = false;
+    bool m_ocrBusy = false;
+    QString m_ocrResult;
+    QString m_ocrError;
 };

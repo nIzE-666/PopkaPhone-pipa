@@ -91,6 +91,9 @@ QtObject {
     readonly property real springDamping: 0.92
     readonly property real homeSpringResponse: 0.30
     readonly property real homeSpringDamping: 0.86
+    // Плавный инерционный скролл уровня Android 14/15 для всех Flickable / GridView / ListView
+    readonly property real flickDecel: 2600
+    readonly property real flickMaxVelocity: 6500
 
     // ---------- Хелперы ----------
     function withAlpha(c, a) {

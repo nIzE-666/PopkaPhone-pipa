@@ -39,7 +39,7 @@ Item {
     readonly property real barH: barShown ? DeskStyle.webBarH : 0
     readonly property rect frame: fullscreen ? Qt.rect(0, -area.y, area.width, area.height + area.y)
                                 : panelMode || maximized ? Qt.rect(0, 0, area.width, area.height) : box
-    readonly property real e: fullscreen ? 0 : DeskStyle.corner(width, height)
+    readonly property real e: (fullscreen || (tabletHosted && maximized)) ? 0 : DeskStyle.corner(width, height)
     x: frame.x; y: frame.y; width: frame.width; height: frame.height
 
     function activate() { activated() }
@@ -82,13 +82,15 @@ Item {
         color: DeskStyle.bg
         visible: win.e <= 0
     }
-    Shape {
-        visible: win.e > 0
-        preferredRendererType: Shape.CurveRenderer
-        ShapePath {
-            fillColor: DeskStyle.bg
-            strokeColor: "transparent"
-            PathPolyline { path: DeskStyle.outline(0, 0, win.width, win.height, win.e) }
+    Loader {
+        active: win.e > 0
+        sourceComponent: Shape {
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                fillColor: DeskStyle.bg
+                strokeColor: "transparent"
+                PathPolyline { path: DeskStyle.outline(0, 0, win.width, win.height, win.e) }
+            }
         }
     }
 
@@ -254,15 +256,17 @@ Item {
     }
 
     // ---------- рамка ----------
-    Shape {
-        visible: !win.panelMode && !win.fullscreen
+    Loader {
+        active: !win.panelMode && !win.fullscreen && win.e > 0
         z: 999
-        preferredRendererType: Shape.CurveRenderer
-        ShapePath {
-            fillColor: "transparent"
-            strokeColor: DeskStyle.amberA(DeskStyle.line)
-            strokeWidth: 1
-            PathPolyline { path: DeskStyle.outline(0.5, 0.5, win.width - 1, win.height - 1, Math.max(0, win.e - 0.5)) }
+        sourceComponent: Shape {
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                fillColor: "transparent"
+                strokeColor: DeskStyle.amberA(DeskStyle.line)
+                strokeWidth: 1
+                PathPolyline { path: DeskStyle.outline(0.5, 0.5, win.width - 1, win.height - 1, Math.max(0, win.e - 0.5)) }
+            }
         }
     }
 

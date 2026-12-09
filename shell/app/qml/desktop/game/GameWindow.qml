@@ -44,10 +44,11 @@ Item {
     signal closeClicked()
     signal saveRequested()
 
+    property bool tabletHosted: false
     readonly property bool barShown: !panelMode
     readonly property real barH: barShown ? DeskStyle.webBarH : 0
     readonly property rect frame: panelMode || maximized ? Qt.rect(0, 0, area.width, area.height) : box
-    readonly property real e: panelMode ? 0 : DeskStyle.corner(width, height)   // в доке — во всю область, углы прямые
+    readonly property real e: (panelMode || (tabletHosted && maximized)) ? 0 : DeskStyle.corner(width, height)   // в доке и Приливе — углы прямые
     readonly property size minSize: Qt.size(320, 280)
     x: frame.x; y: frame.y; width: frame.width; height: frame.height
 
@@ -88,7 +89,7 @@ Item {
     // ---------- высота картинки → игре (по ней она выбирает, во сколько раз увеличить кадр) ----------
     readonly property size viewPixels: Qt.size(Math.round(screen.fitW * naomiDesk.scale), Math.round(screen.fitH * naomiDesk.scale))
     onViewPixelsChanged: fitLater.restart()
-    Timer { id: fitLater; interval: 120; onTriggered: win.fit() }
+    Timer { id: fitLater; interval: 33; onTriggered: win.fit() }
     function fit() {
         if (system === "win")
             return   // окну Windows размер не навязываем: оно само знает свой
@@ -127,13 +128,20 @@ Item {
     }
 
     // ---------- фон (полоса) ----------
-    Shape {
-        visible: !win.panelMode
-        preferredRendererType: Shape.CurveRenderer
-        ShapePath {
-            fillColor: DeskStyle.bg
-            strokeColor: "transparent"
-            PathPolyline { path: DeskStyle.outline(0, 0, win.width, win.height, win.e) }
+    Rectangle {
+        anchors.fill: parent
+        color: DeskStyle.bg
+        visible: !win.panelMode && win.e <= 0
+    }
+    Loader {
+        active: !win.panelMode && win.e > 0
+        sourceComponent: Shape {
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                fillColor: DeskStyle.bg
+                strokeColor: "transparent"
+                PathPolyline { path: DeskStyle.outline(0, 0, win.width, win.height, win.e) }
+            }
         }
     }
 
@@ -147,16 +155,18 @@ Item {
         Rectangle {
             anchors.fill: parent
             color: "black"
-            visible: win.e <= 0
+            visible: win.e <= 0 && (!view.surface || screen.fitW < screen.width - 1 || screen.fitH < screen.height - 1)
         }
-        Shape {
-            visible: win.e > 0
-            y: -win.barH
-            preferredRendererType: Shape.CurveRenderer
-            ShapePath {
-                fillColor: "black"
-                strokeColor: "transparent"
-                PathPolyline { path: DeskStyle.outline(0, 0, win.width, win.height, win.e) }
+        Loader {
+            active: win.e > 0
+            sourceComponent: Shape {
+                y: -win.barH
+                preferredRendererType: Shape.CurveRenderer
+                ShapePath {
+                    fillColor: "black"
+                    strokeColor: "transparent"
+                    PathPolyline { path: DeskStyle.outline(0, 0, win.width, win.height, win.e) }
+                }
             }
         }
         // место картинки в окне: по высоте или ширине, с пропорциями экрана системы, по сетке пикселей кадра стола
@@ -330,15 +340,17 @@ Item {
     }
 
     // ---------- рамка ----------
-    Shape {
-        visible: !win.panelMode
+    Loader {
+        active: !win.panelMode && win.e > 0
         z: 999
-        preferredRendererType: Shape.CurveRenderer
-        ShapePath {
-            fillColor: "transparent"
-            strokeColor: DeskStyle.amberA(DeskStyle.line)
-            strokeWidth: 1
-            PathPolyline { path: DeskStyle.outline(0.5, 0.5, win.width - 1, win.height - 1, Math.max(0, win.e - 0.5)) }
+        sourceComponent: Shape {
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                fillColor: "transparent"
+                strokeColor: DeskStyle.amberA(DeskStyle.line)
+                strokeWidth: 1
+                PathPolyline { path: DeskStyle.outline(0.5, 0.5, win.width - 1, win.height - 1, Math.max(0, win.e - 0.5)) }
+            }
         }
     }
 

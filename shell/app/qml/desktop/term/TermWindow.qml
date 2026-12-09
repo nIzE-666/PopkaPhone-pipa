@@ -38,7 +38,7 @@ Item {
     readonly property bool extraKeysShown: DeskStyle.tablet && (extraKeysMode === 1 || (extraKeysMode === 0 && !hwKeyboard))
     readonly property real extraBarH: extraKeysShown ? 48 : 0
     readonly property rect frame: panelMode || maximized ? Qt.rect(0, 0, area.width, area.height) : box
-    readonly property real e: DeskStyle.corner(width, height)
+    readonly property real e: (panelMode || (tabletHosted && maximized)) ? 0 : DeskStyle.corner(width, height)
     readonly property size minSize: Qt.size(480, 280)
     x: frame.x; y: frame.y; width: frame.width; height: frame.height
 
@@ -88,12 +88,20 @@ Item {
     onActiveChanged: if (active && !minimized && !(st && st.renaming >= 0)) takeFocus()
 
     // ---------- фон ----------
-    Shape {
-        preferredRendererType: Shape.CurveRenderer
-        ShapePath {
-            fillColor: DeskStyle.bg
-            strokeColor: "transparent"
-            PathPolyline { path: DeskStyle.outline(0, 0, win.width, win.height, win.e) }
+    Rectangle {
+        anchors.fill: parent
+        color: DeskStyle.bg
+        visible: win.e <= 0
+    }
+    Loader {
+        active: win.e > 0
+        sourceComponent: Shape {
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                fillColor: DeskStyle.bg
+                strokeColor: "transparent"
+                PathPolyline { path: DeskStyle.outline(0, 0, win.width, win.height, win.e) }
+            }
         }
     }
 
@@ -148,6 +156,9 @@ Item {
             contentHeight: height
             flickableDirection: Flickable.HorizontalFlick
             boundsBehavior: Flickable.StopAtBounds
+            flickDeceleration: 2600
+            maximumFlickVelocity: 6500
+            pixelAligned: true
             clip: true
             Row {
                 id: keyRow
@@ -329,14 +340,17 @@ Item {
     }
 
     // ---------- рамка ----------
-    Shape {
+    Loader {
         z: 999
-        preferredRendererType: Shape.CurveRenderer
-        ShapePath {
-            fillColor: "transparent"
-            strokeColor: DeskStyle.amberA(DeskStyle.line)
-            strokeWidth: 1
-            PathPolyline { path: DeskStyle.outline(0.5, 0.5, win.width - 1, win.height - 1, Math.max(0, win.e - 0.5)) }
+        active: win.e > 0
+        sourceComponent: Shape {
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                fillColor: "transparent"
+                strokeColor: DeskStyle.amberA(DeskStyle.line)
+                strokeWidth: 1
+                PathPolyline { path: DeskStyle.outline(0.5, 0.5, win.width - 1, win.height - 1, Math.max(0, win.e - 0.5)) }
+            }
         }
     }
 

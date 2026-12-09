@@ -37,6 +37,7 @@ AppLauncher::AppLauncher(const QString &waylandSocket, double density)
     // показывает окно в своих логических точках — без размытия (docs/SHELL.md, «Окна программ»).
     m_env.insert("QT_SCALE_FACTOR", QString::number(density));
     m_env.insert("QT_SCALE_FACTOR_ROUNDING_POLICY", "PassThrough");
+    m_env.insert("NAOMI_SCROLL_NORMALIZED", "1");
     for (const char *name : {"QT_QPA_EGLFS_INTEGRATION", "QT_PLUGIN_PATH", "NAOMI_TRACE",
                              "NAOMI_FRAMESTATS", "NAOMI_QML"})
         m_env.remove(name);
@@ -440,10 +441,14 @@ qint64 AppLauncher::run(const QString &app, const QString &program, double scale
     //   все процессы Chromium и вставал с оболочкой вровень (рентген 19 ноября 2026, docs/XRAY.md);
     // — программа стола — в свою подгруппу (и в группу подъёма schedtune) ещё до exec, со всеми будущими процессами
     //   Chromium. «0» — сам процесс, который пишет
+    const QByteArray fgCpuset = (::access("/dev/cpuset/foreground/cgroup.procs", W_OK) == 0)
+                                    ? QByteArrayLiteral("/dev/cpuset/foreground/cgroup.procs")
+                                    : QByteArray();
     proc->setChildProcessModifier([procs = group.isEmpty() ? QByteArray() : group + "/cgroup.procs",
-                                   boost = desk && !m_boostGroup.isEmpty() ? m_boostGroup + "/cgroup.procs" : QByteArray()] {
+                                   boost = desk && !m_boostGroup.isEmpty() ? m_boostGroup + "/cgroup.procs" : QByteArray(),
+                                   fgCpuset] {
         ::setpriority(PRIO_PROCESS, 0, 0);
-        for (const QByteArray &path : {procs, boost}) {
+        for (const QByteArray &path : {procs, boost, fgCpuset}) {
             if (path.isEmpty())
                 continue;
             const int fd = ::open(path.constData(), O_WRONLY | O_CLOEXEC);

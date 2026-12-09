@@ -124,6 +124,7 @@ private:
     void sessionAppeared();
     void androidReady();
     void applyFreeze();
+    void unfreezeSyncForStop();
     void sessionGone();
     void restart(const char *why, QStringList apps);
     QTimer m_startTimeout;              // включается дольше 180 с — встал (служба вывода не отметилась)
@@ -136,12 +137,16 @@ private:
     QProcess *m_session = nullptr;
     QDBusServiceWatcher *m_watch = nullptr;
     QStringList m_pending;       // приложения, ждущие сессии
-    bool m_wantFrozen = false;   // стол не смотрят — Android должен стоять
+    QStringList m_launchAfterUnfreeze; // приложения, ждущие завершения D-Bus Unfreeze
+    bool m_deskFrozen = false;   // стол не смотрят — Android должен стоять
+    bool m_bgFrozen = false;     // окна Android скрыты в фоне > 15 с — авто-заморозка LXC (0% CPU)
     bool m_frozen = false;
+    bool m_freezeInFlight = false;
     void sleep(bool on);
     void sendSleep();
     void updateIdleStop();
     QTimer m_sleepTimer;         // окон Android не видно — отсчёт до сна
+    QTimer m_bgFreezeTimer;      // после сна — авто-заморозка LXC контейнера через 15 с
     QTimer m_idleStopTimer;      // все окна Android закрыты 10 мин — остановить сессию, чтобы не сажать батарею
     bool m_windows = false;      // у Android есть окна на столе
     bool m_asleep = false;       // так решил стол

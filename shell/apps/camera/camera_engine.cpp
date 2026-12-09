@@ -1,6 +1,7 @@
 #include "camera_engine.h"
 #include "hybris_camera.h"
 
+#include <QBuffer>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -939,6 +940,22 @@ void CameraEngine::restartPreviewOnWorker()
 void CameraEngine::saveJpegBytes(std::vector<uint8_t> bytes)
 {
     const QString outPath = uniqueMediaPath(picturesCameraDir(), QStringLiteral("IMG"), QStringLiteral("jpg"));
+    if (m_mirrored.load() && !bytes.empty()) {
+        QImage img;
+        if (img.loadFromData(bytes.data(), int(bytes.size()), "JPG")) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+            QImage flipped = img.flipped(Qt::Horizontal);
+#else
+            QImage flipped = img.mirrored(true, false);
+#endif
+            QByteArray out;
+            QBuffer buf(&out);
+            if (buf.open(QIODevice::WriteOnly) && flipped.save(&buf, "JPG", 92) && !out.isEmpty()) {
+                bytes.assign(reinterpret_cast<const uint8_t *>(out.constData()),
+                             reinterpret_cast<const uint8_t *>(out.constData()) + out.size());
+            }
+        }
+    }
     QString err;
     if (writeFileAtomic(outPath, bytes.data(), bytes.size(), &err)) {
         const QString fileName = QFileInfo(outPath).fileName();

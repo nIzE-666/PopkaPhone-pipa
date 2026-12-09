@@ -192,9 +192,9 @@ Column {
             title: "Скорость прокрутки пальцем"
             subtitle: "Чувствительность свайпа в браузере, Telegram и DeepSeek"
             PrilivStepper {
-                value: page.screenCfg ? page.screenCfg.touchScrollSpeed : 35
-                from: 10; to: 100; step: 5; unit: "%"
-                onMoved: (v) => { if (page.screenCfg) page.screenCfg.touchScrollSpeed = v }
+                value: page.screenCfg && page.screenCfg.tabletTouchScrollPercent !== undefined ? page.screenCfg.tabletTouchScrollPercent : 100
+                from: 20; to: 180; step: 5; unit: "%"
+                onMoved: (v) => { if (page.screenCfg) page.screenCfg.tabletTouchScrollPercent = v }
             }
         }
 

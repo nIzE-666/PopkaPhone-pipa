@@ -16,6 +16,7 @@ class DisplayStats : public QObject
     Q_OBJECT
     Q_PROPERTY(double refreshHz READ refreshHz NOTIFY changed)
     Q_PROPERTY(int targetRefreshHz READ targetRefreshHz NOTIFY changed)
+    Q_PROPERTY(int baseRefreshHz READ baseRefreshHz NOTIFY changed)
     Q_PROPERTY(double fps READ fps NOTIFY changed)
     Q_PROPERTY(double medianMs READ medianMs NOTIFY changed)
     Q_PROPERTY(double p95Ms READ p95Ms NOTIFY changed)
@@ -36,6 +37,7 @@ public:
 
     double refreshHz() const { return m_s.refreshHz; }
     int targetRefreshHz() const { return m_targetRefreshHz > 0 ? m_targetRefreshHz : qRound(m_s.refreshHz); }
+    int baseRefreshHz() const { return m_baseRefreshHz > 0 ? m_baseRefreshHz : targetRefreshHz(); }
     double fps() const { return m_s.fps; }
     double medianMs() const { return m_s.medianMs; }
     double p95Ms() const { return m_s.p95Ms; }
@@ -55,6 +57,7 @@ public:
     Q_INVOKABLE void chooseOrientation(int rotation);
     Q_INVOKABLE void toggleOrientation();
     Q_INVOKABLE bool setRefresh(int hz);
+    Q_INVOKABLE bool setAppRefreshOverride(int hz);
     Q_INVOKABLE bool setNightWarmth(qreal warmth);
     // ширина кадра (1080 — во всю панель, 720 — 720 × 1560): запомнить и перезапустить оболочку
     Q_INVOKABLE void setRenderWidth(int width);
@@ -73,6 +76,8 @@ signals:
 private:
     int m_sceneRotation = 0;
     int m_targetRefreshHz = 0;
+    int m_baseRefreshHz = 0;
+    int m_appOverrideHz = 0;
     bool m_autoRotate = false;
     bool m_hardwareNightFilter = false;
     NaomiFrameSnapshotFn m_snapshot = nullptr;

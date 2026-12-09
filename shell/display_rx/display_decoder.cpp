@@ -383,15 +383,19 @@ void DisplayDecoder::onSample(GstSample *sample, int generation)
     }
     hold->mapped = true;
 
-    int strideY = w;
-    int strideUV = w;
+    // По правилам GstVideoInfo (NV12) при отсутствии GstVideoMeta строки выровнены по 4 байта,
+    // а плоскость UV начинается с strideY * GST_ROUND_UP_2(h) (исключает сдвиг на некратных 4 ширинах).
+    const int alignedW = (w + 3) & ~3;
+    const int alignedH = (h + 1) & ~1;
+    int strideY = alignedW;
+    int strideUV = alignedW;
     gsize offY = 0;
-    gsize offUV = gsize(w) * gsize(h);
+    gsize offUV = gsize(strideY) * gsize(alignedH);
 
     static const GType videoMetaApi = g_type_from_name("GstVideoMetaAPI");
     if (videoMetaApi != 0) {
         auto *vm = reinterpret_cast<VideoMetaMirror *>(gst_buffer_get_meta(buf, videoMetaApi));
-        if (vm && vm->n_planes >= 2 && vm->stride[0] > 0 && vm->stride[1] > 0) {
+        if (vm && vm->n_planes >= 2 && vm->stride[0] >= w && vm->stride[1] >= w) {
             strideY = vm->stride[0];
             strideUV = vm->stride[1];
             offY = vm->offset[0];
@@ -401,10 +405,18 @@ void DisplayDecoder::onSample(GstSample *sample, int generation)
 
     const size_t needY = size_t(offY) + size_t(strideY) * size_t(h);
     const size_t needUV = size_t(offUV) + size_t(strideUV) * size_t((h + 1) / 2);
-    if (hold->map.size < needY || hold->map.size < needUV) {
-        hold.reset(); // unmap GstBuffer BEFORE freeing owning GstSample
-        gst_sample_unref(sample);
-        return;
+    if (strideY < w || strideUV < w || hold->map.size < needY || hold->map.size < needUV) {
+        // Fallback для плотно упакованного буфера без 4-байтового выравнивания
+        if (hold->map.size >= size_t(w) * size_t(h) + size_t(w) * size_t((h + 1) / 2)) {
+            strideY = w;
+            strideUV = w;
+            offY = 0;
+            offUV = gsize(w) * gsize(h);
+        } else {
+            hold.reset(); // unmap GstBuffer BEFORE freeing owning GstSample
+            gst_sample_unref(sample);
+            return;
+        }
     }
 
     auto f = std::make_shared<DecodedNv12Frame>();
@@ -524,10 +536,15 @@ public:
 
         const int stride = m_plane == 0 ? frame->strideY : frame->strideUV;
         const uint8_t *data = m_plane == 0 ? frame->y : frame->uv;
-        // Copy plane bytes into an owning QByteArray so the GstSample/MediaCodec buffer is released
-        // immediately on exit (never pinned across frames in the scene graph during GST_STATE_NULL).
-        QByteArray copy(reinterpret_cast<const char *>(data), stride * size.height());
-        QRhiTextureSubresourceUploadDescription desc(copy);
+        const qsizetype bytes = qsizetype(stride) * qsizetype(size.height());
+        // Zero-alloc triple NV12 ring buffer: avoids QByteArray heap churn at 120 Hz even when
+        // QRhiResourceUpdateBatch keeps a reference across 2 frames in flight.
+        m_ringIdx = (m_ringIdx + 1) % 3;
+        QByteArray &staging = m_staging[m_ringIdx];
+        if (!staging.isDetached() || staging.size() != bytes)
+            staging = QByteArray(bytes, Qt::Uninitialized);
+        std::memcpy(staging.data(), data, size_t(bytes));
+        QRhiTextureSubresourceUploadDescription desc(staging);
         desc.setDataStride(quint32(stride));
         desc.setSourceSize(size);
         updates->uploadTexture(m_texture, QRhiTextureUploadEntry(0, 0, desc));
@@ -543,6 +560,8 @@ private:
     QSize m_size;
     quint64 m_serial = 0;
     bool m_blank = false;
+    QByteArray m_staging[3];
+    int m_ringIdx = 0;
 };
 
 class CleanupProviderJob : public QRunnable
@@ -590,9 +609,13 @@ DisplayVideoPlane::~DisplayVideoPlane()
 
 void DisplayVideoPlane::itemChange(ItemChange change, const ItemChangeData &value)
 {
-    if (change == ItemSceneChange && value.window) {
-        connect(value.window, &QQuickWindow::sceneGraphInvalidated,
-                this, &DisplayVideoPlane::invalidateSceneGraph, Qt::DirectConnection);
+    if (change == ItemSceneChange) {
+        if (m_sgInvalidatedConn)
+            disconnect(m_sgInvalidatedConn);
+        if (value.window) {
+            m_sgInvalidatedConn = connect(value.window, &QQuickWindow::sceneGraphInvalidated,
+                                          this, &DisplayVideoPlane::invalidateSceneGraph, Qt::DirectConnection);
+        }
     }
     QQuickItem::itemChange(change, value);
 }

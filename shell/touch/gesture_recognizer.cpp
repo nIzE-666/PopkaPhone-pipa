@@ -119,6 +119,7 @@ void SystemGestureRecognizer::notifySettling(bool settling)
 
 void SystemGestureRecognizer::reset()
 {
+    const bool wasBack = (m_state == State::BackDrag);
     m_primaryId = -1;
     m_pendingZone = EdgeZone::None;
     m_recentsLowSpeedSinceNs = 0;
@@ -126,6 +127,8 @@ void SystemGestureRecognizer::reset()
     m_velocity.clear();
     clearBackVisual();
     setState(State::Idle);
+    if (wasBack)
+        emit backDragCanceled();
 }
 
 void SystemGestureRecognizer::setState(State next)
@@ -265,8 +268,11 @@ SystemGestureRecognizer::Decision SystemGestureRecognizer::processFrame(const To
             m_velocity.clearPointer(s.trackingId);
     }
 
-    // 3-finger downward swipe for screenshot (can trigger even from PassToClient).
-    if (validCount == 3 && !isActive()) {
+    // 3-finger gestures: swipe down = screenshot; swipe left/right = switch Quick Workspace
+    // (disabled when immersiveMode or stylus is active so games/drawing never misfire).
+    const bool anyStylus = std::any_of(frame.points.cbegin(), frame.points.cend(),
+                                       [](const TouchSlot &s) { return s.active && s.isStylus; });
+    if (validCount == 3 && !isActive() && !anyStylus) {
         const float cx = sumX / 3.0f;
         const float cy = sumY / 3.0f;
         if (!m_threeFingerTracking) {
@@ -275,12 +281,21 @@ SystemGestureRecognizer::Decision SystemGestureRecognizer::processFrame(const To
             m_threeFingerStartY = cy;
         } else {
             const float dy = cy - m_threeFingerStartY;
-            const float dx = std::fabs(cx - m_threeFingerStartX);
-            if (dy > kThreeFingerSwipeDp && dy > dx * 1.3f) {
+            const float dx = cx - m_threeFingerStartX;
+            const float absDx = std::fabs(dx);
+            const float absDy = std::fabs(dy);
+            if (!m_immersiveMode && dy > kThreeFingerSwipeDp && dy > absDx * 1.3f) {
                 m_threeFingerTracking = false;
                 setState(State::ThreeFingerShot);
                 emit hapticRequested(18);
                 emit threeFingerScreenshot();
+                return Decision::Consumed;
+            }
+            if (!m_immersiveMode && absDx > kThreeFingerHorizDp && absDx > absDy * 1.35f) {
+                m_threeFingerTracking = false;
+                setState(State::ThreeFingerShot); // consume remainder until release
+                emit hapticRequested(12);
+                emit threeFingerWorkspaceSwipe(dx < 0.0f ? +1 : -1);
                 return Decision::Consumed;
             }
         }
@@ -360,8 +375,25 @@ SystemGestureRecognizer::Decision SystemGestureRecognizer::processFrame(const To
     if (m_state == State::PassToClient)
         return Decision::PassToClient;
 
-    if (!primary)
-        primary = firstValid;
+    if (!primary) {
+        // Ведущий палец оторвался при наличии второго пальца — завершаем/отменяем активный жест,
+        // а не телепортируем координаты к второму пальцу (исключает ложные скачки dx/dy).
+        if (isActive()) {
+            TouchSlot releasedSlot {};
+            releasedSlot.x = m_lastX;
+            releasedSlot.y = m_lastY;
+            releasedSlot.trackingId = m_primaryId;
+            finishActiveGesture(releasedSlot, frame.timestampNs);
+            m_primaryId = -1;
+            m_pendingZone = EdgeZone::None;
+            m_velocity.clear();
+            return Decision::Consumed;
+        }
+        m_primaryId = -1;
+        m_pendingZone = EdgeZone::None;
+        setState(State::PassToClient);
+        return Decision::PassToClient;
+    }
 
     const float dx = primary->x - m_startX;
     const float dy = primary->y - m_startY;
@@ -491,6 +523,7 @@ SystemGestureRecognizer::Decision SystemGestureRecognizer::processFrame(const To
         }
         m_backTriggered = nowTriggered;
         emit backChanged();
+        emit backDragUpdated(m_backSide, qreal(m_backProgress), qreal(m_backY), m_backTriggered);
         return Decision::Consumed;
     }
 
@@ -578,6 +611,8 @@ void SystemGestureRecognizer::finishActiveGesture(const TouchSlot &primary, int6
         if (commit) {
             emit edgeBackCompleted();
             triggerSmartBack();
+        } else {
+            emit backDragCanceled();
         }
         break;
     }

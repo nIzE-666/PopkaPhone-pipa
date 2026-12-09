@@ -30,9 +30,29 @@ constexpr qreal kDoubleTapSlopDp = 24.0;
 constexpr int64_t kDoubleTapWindowNs = 300'000'000; // 300 ms
 constexpr int kLongPressMs = 450;
 constexpr uint32_t kXkbLeftCtrl = 37;
-constexpr int kFlingTickMs = 8; // 125 Hz independent fling ticker (avoids QSG frameSwapped ping-pong)
 constexpr int kSubpixelStepsPerUnit = 16; // 1/16 axis unit = 16 wl_fixed_t (qRound(1/16*12)=1 for Qt clients)
+constexpr qreal kPinchStepDp = 6.0;
 } // namespace
+
+// VSync-locked fling animation driver: advances SplineScroller2D strictly once per display frame
+// (120 Hz / 144 Hz / 60 Hz) via Qt's unified animation driver, eliminating 125 Hz vs 120/144 Hz beat.
+class ClientTouchRouter::FlingTicker final : public QAbstractAnimation {
+public:
+    explicit FlingTicker(ClientTouchRouter *router)
+        : QAbstractAnimation(router)
+        , m_router(router)
+    {
+    }
+    int duration() const override { return -1; }
+protected:
+    void updateCurrentTime(int) override
+    {
+        if (m_router)
+            m_router->stepFling();
+    }
+private:
+    ClientTouchRouter *m_router;
+};
 
 ClientTouchRouter::ClientTouchRouter(QWaylandQuickShellSurfaceItem *item, QObject *parent)
     : QObject(parent ? parent : item)
@@ -42,9 +62,7 @@ ClientTouchRouter::ClientTouchRouter(QWaylandQuickShellSurfaceItem *item, QObjec
     m_longPressTimer.setInterval(kLongPressMs);
     connect(&m_longPressTimer, &QTimer::timeout, this, &ClientTouchRouter::onLongPressTimeout);
 
-    m_flingTimer.setTimerType(Qt::PreciseTimer);
-    m_flingTimer.setInterval(kFlingTickMs);
-    connect(&m_flingTimer, &QTimer::timeout, this, &ClientTouchRouter::stepFling);
+    m_flingTicker = new FlingTicker(this);
 }
 
 ClientTouchRouter::~ClientTouchRouter()
@@ -207,14 +225,14 @@ void ClientTouchRouter::sendScrollDelta(QWaylandSeat *seat, const QPointF &delta
 
 void ClientTouchRouter::startFlingTicker()
 {
-    if (!m_flingTimer.isActive())
-        m_flingTimer.start();
+    if (m_flingTicker && m_flingTicker->state() != QAbstractAnimation::Running)
+        m_flingTicker->start();
 }
 
 void ClientTouchRouter::stopFlingTicker()
 {
-    if (m_flingTimer.isActive())
-        m_flingTimer.stop();
+    if (m_flingTicker && m_flingTicker->state() == QAbstractAnimation::Running)
+        m_flingTicker->stop();
 }
 
 void ClientTouchRouter::stopFling(bool sendStop)
@@ -313,7 +331,8 @@ bool ClientTouchRouter::handleTouchEvent(QTouchEvent *event)
         return false;
     }
 
-    if (resolveEffectiveMode(seat) == Mode::NativeWaylandTouch) {
+    const Mode effectiveMode = resolveEffectiveMode(seat);
+    if (effectiveMode == Mode::NativeWaylandTouch) {
         // Direct 10-finger native wl_touch via QWaylandQuickShellSurfaceItem.
         if (m_primaryId >= 0 || isFlinging())
             reset();
@@ -330,8 +349,13 @@ bool ClientTouchRouter::handleTouchEvent(QTouchEvent *event)
 
     const auto &points = event->points();
     const int64_t nowNs = monotonicNowNs();
+    const int64_t pipeNs = TouchPipeline::lastInjectedTimestampNs();
+    // Prefer exact nanosecond CLOCK_MONOTONIC timestamp from TouchPipeline when synchronous delivery
+    // matches this event's millisecond bucket, eliminating ±12–25% velocity quantization at 120/144 Hz.
     const int64_t sampleNs = (event->timestamp() > 0)
-        ? (int64_t(event->timestamp()) * 1'000'000LL)
+        ? ((pipeNs > 0 && std::llabs(pipeNs / 1'000'000LL - int64_t(event->timestamp())) <= 1)
+               ? pipeNs
+               : int64_t(event->timestamp()) * 1'000'000LL)
         : nowNs;
 
     // 2-finger pinch zoom -> Ctrl + vertical axis scroll.
@@ -373,17 +397,18 @@ bool ClientTouchRouter::handleTouchEvent(QTouchEvent *event)
             m_pinchAccum = 0.0;
             seat->sendMouseMoveEvent(m_item->view(), m_item->mapToSurface(midLocal), midScene);
             sendPointerFrameForSeat(seat);
+            setCtrlModifier(seat, true);
         } else {
             const qreal dDist = dist - m_pinchLastDist;
             m_pinchLastDist = dist;
             m_pinchAccum += dDist;
-            if (std::fabs(m_pinchAccum) >= 12.0) {
-                const int step = int(m_pinchAccum / 12.0);
-                m_pinchAccum -= qreal(step) * 12.0;
+            if (std::fabs(m_pinchAccum) >= kPinchStepDp) {
+                const int step = int(m_pinchAccum / kPinchStepDp);
+                m_pinchAccum -= qreal(step) * kPinchStepDp;
                 setCtrlModifier(seat, true);
-                seat->sendMouseWheelEvent(Qt::Vertical, step * 120);
+                seat->sendMouseWheelEvent(Qt::Vertical, step * 60);
                 sendPointerFrameForSeat(seat);
-                setCtrlModifier(seat, false);
+                flushWaylandDisplay();
             }
         }
         event->accept();
@@ -524,23 +549,29 @@ bool ClientTouchRouter::handleTouchEvent(QTouchEvent *event)
             sendPointerFrameForSeat(seat);
             flushWaylandDisplay();
         } else if (m_scrolling) {
-            // Launch Android SplineOverScroller inertia from item-local LSQ2 velocity
-            // (rotation-invariant across 0/90/180/270 deg and matching stepLocal coordinates).
-            const auto vel = m_velocity.computeVelocity(m_primaryId);
-            const QPointF origin = m_item->mapToScene(QPointF(0.0, 0.0));
-            const QPointF ux = m_item->mapToScene(QPointF(1.0, 0.0)) - origin;
-            const QPointF uy = m_item->mapToScene(QPointF(0.0, 1.0)) - origin;
-            const float sx = std::max(0.05f, float(std::hypot(ux.x(), ux.y())));
-            const float sy = std::max(0.05f, float(std::hypot(uy.x(), uy.y())));
-            const float sceneSpeed = std::hypot(vel.vx * sx, vel.vy * sy);
-            if (sceneSpeed >= 65.0f) {
-                m_scroller.fling(vel.vx, vel.vy, nowNs);
-                if (!m_scroller.isFinished())
-                    startFlingTicker();
-                else
-                    sendAxisStop(seat, uint32_t(nowNs / 1'000'000LL));
-            } else {
+            if (effectiveMode == Mode::PointerShimNoFling) {
+                // Client owns its own kinetic inertia (e.g. StreamTube GPUI with STREAMTUBE_TOUCH_INERTIA=1):
+                // emit clean axis_stop without launching a duplicate compositor fling.
                 sendAxisStop(seat, uint32_t(nowNs / 1'000'000LL));
+            } else {
+                // Launch Android SplineOverScroller inertia from item-local LSQ2 velocity
+                // (rotation-invariant across 0/90/180/270 deg and matching stepLocal coordinates).
+                const auto vel = m_velocity.computeVelocity(m_primaryId);
+                const QPointF origin = m_item->mapToScene(QPointF(0.0, 0.0));
+                const QPointF ux = m_item->mapToScene(QPointF(1.0, 0.0)) - origin;
+                const QPointF uy = m_item->mapToScene(QPointF(0.0, 1.0)) - origin;
+                const float sx = std::max(0.05f, float(std::hypot(ux.x(), ux.y())));
+                const float sy = std::max(0.05f, float(std::hypot(uy.x(), uy.y())));
+                const float sceneSpeed = std::hypot(vel.vx * sx, vel.vy * sy);
+                if (sceneSpeed >= 65.0f) {
+                    m_scroller.fling(vel.vx, vel.vy, nowNs);
+                    if (!m_scroller.isFinished())
+                        startFlingTicker();
+                    else
+                        sendAxisStop(seat, uint32_t(nowNs / 1'000'000LL));
+                } else {
+                    sendAxisStop(seat, uint32_t(nowNs / 1'000'000LL));
+                }
             }
         }
 

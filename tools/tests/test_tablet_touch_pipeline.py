@@ -51,21 +51,38 @@ class TabletTouchPipelineTest(unittest.TestCase):
             "shell/app/qml/tablet/AppDrawer.qml",
             "shell/app/qml/tablet/RecentsView.qml",
             "shell/app/qml/tablet/HomeDashboard.qml",
+            "shell/app/qml/tablet/UnifiedSceneSurface.qml",
+            "shell/app/qml/tablet/SplitDividerPopover.qml",
+            "shell/app/qml/tablet/PrilivDropZoneOverlay.qml",
+            "shell/app/qml/tablet/LiveActivityCapsule.qml",
+            "shell/app/qml/tablet/DropShelf.qml",
+            "shell/app/qml/tablet/OmniSpotlight.qml",
+            "shell/app/qml/tablet/SecondDisplayView.qml",
+            "shell/app/qml/tablet/TabletSettingsWindow.qml",
+            "shell/app/qml/tablet/settings/SystemSettingsPage.qml",
+            "shell/app/qml/desktop/ShotSelect.qml",
+            "shell/app/qml/desktop/files/FileIcon.qml",
+            "shell/ui/Naomi/Ui/Keyboard.qml",
+            "shell/ui/Naomi/Ui/KeyboardPanel.qml",
         ):
             with self.subTest(file=rel):
                 txt = (ROOT / rel).read_text(encoding="utf-8")
                 self.assertTrue(check_balanced_delimiters(txt), f"Unbalanced delimiters in {rel}")
 
-        split = (ROOT / "shell/app/qml/tablet/SplitStage.qml").read_text(encoding="utf-8")
-        self.assertGreaterEqual(split.count("enabled: stage.splitActive"), 2)
+        surface = (ROOT / "shell/app/qml/tablet/UnifiedSceneSurface.qml").read_text(encoding="utf-8")
+        self.assertIn("enabled: surface.splitActive", surface)
 
         bar = (ROOT / "shell/app/qml/tablet/StatusBar.qml").read_text(encoding="utf-8")
         self.assertIn("visible: naomiKeyboard !== null", bar)
+        self.assertIn("compactBar", bar)
 
         shell = (ROOT / "shell/app/qml/tablet/TabletShell.qml").read_text(encoding="utf-8")
         self.assertIn('appId: "streamtube"', shell)
         self.assertNotIn('appId: "streamtube", title: title || "Stream Tube", icon: "smart_display", accent: "#FF9CAB", kind: "linux", nativeTouch: true', shell)
         self.assertNotIn('lower.includes("stream")', shell)
+        self.assertIn("refreshLateProfile", shell)
+        self.assertIn("windowThumbnails", shell)
+        self.assertIn("takeTempOcr", shell)
 
 
 if __name__ == "__main__":

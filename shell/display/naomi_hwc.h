@@ -82,6 +82,7 @@ private:
     int configForHz(int hz) const;
     int kickHz(int hz) const;
     void setMeasuredHz(double hz);
+    void applyConfigLockedPrePresent(int64_t nowNs);
     bool applyConfig(int hz);
     void driveRefresh();
     void onVsync(int64_t timestampNs);
@@ -146,6 +147,10 @@ private:
     int m_framesSinceSwitch = 0;
     int m_rechecks = 0;                   // «не включилась» — проверить заново (замер сразу после старта врёт)
     int64_t m_recheckAt = 0;              // когда, нс CLOCK_MONOTONIC
+    bool m_renderWhileOff = false;        // NAOMI_RENDER_WHILE_OFF=1 — аварийный возврат рендера при выкл. экране
+    bool m_sessionVerified = false;       // целевая частота уже подтверждена в текущей сессии экрана (под m_hwcMutex)
+    int m_verifiedHz = 0;                 // подтверждённая частота (под m_hwcMutex)
+    uint64_t m_quickVerifyAtFrame = 0;    // одиночная проверка getDisplayVsyncPeriod после штатного выхода из 30 Гц
 
     // Частота в покое (pipa): 2 с без частых кадров — панель на m_idleHz, касание (boostFromTouch) или частый кадр —
     // мгновенно назад к выбранной. Кадры проверки частоты (driveRefresh) работой не считаются.

@@ -187,6 +187,134 @@ class TabletOptimizationsTest(unittest.TestCase):
             self.assertIn(sym, st_h)
             self.assertIn(sym, st_cpp)
 
+    def test_wave0_screen_off_gate_vrr_resampler_shm_and_priorities(self):
+        hwc_cpp = (ROOT / "shell/display/naomi_hwc.cpp").read_text(encoding="utf-8")
+        self.assertIn("m_renderWhileOff", hwc_cpp)
+        self.assertIn("applyConfigLockedPrePresent", hwc_cpp)
+        self.assertIn("m_sessionVerified", hwc_cpp)
+
+        desk_cpp = (ROOT / "shell/app/desktop_screen.cpp").read_text(encoding="utf-8")
+        self.assertIn("setPipelineCacheSaveFile", desk_cpp)
+        self.assertIn("pthread_setaffinity_np", desk_cpp)
+        self.assertIn("m_displayActive", desk_cpp)
+        self.assertIn("EGL_CONTEXT_PRIORITY_HIGH_IMG", desk_cpp)
+
+        resampler = (ROOT / "shell/touch/touch_resampler.cpp").read_text(encoding="utf-8")
+        self.assertIn("frameVsyncNs", resampler)
+        self.assertIn("clampedAheadNs", resampler)
+
+        pipe_cpp = (ROOT / "shell/touch/touch_pipeline.cpp").read_text(encoding="utf-8")
+        self.assertIn("QWindowSystemInterface::SynchronousDelivery", pipe_cpp)
+        self.assertIn("lastInjectedTimestampNs", pipe_cpp)
+
+        surf_cpp = (ROOT / "shell/app/web_surface.cpp").read_text(encoding="utf-8")
+        self.assertIn("ShmRhiTexture", surf_cpp)
+        self.assertIn("QWaylandSurface::damaged", surf_cpp)
+        self.assertIn("PointerShimNoFling", surf_cpp)
+
+        cut_cpp = (ROOT / "shell/app/outline_cut.cpp").read_text(encoding="utf-8")
+        self.assertIn("unitSuperellipse", cut_cpp)
+        self.assertIn("CutCacheKey", cut_cpp)
+        self.assertIn("opaqueMat", cut_cpp)
+
+        inst_sh = (ROOT / "device/install-shell.sh").read_text(encoding="utf-8")
+        self.assertIn("LimitNICE=-10", inst_sh)
+
+        prep = (ROOT / "device/shell-prepare").read_text(encoding="utf-8")
+        self.assertIn("WLAN_CE_*", prep)
+        self.assertIn("/dev/cpuset/system-background/cgroup.procs", prep)
+
+        shell_qml = (ROOT / "shell/app/qml/tablet/TabletShell.qml").read_text(encoding="utf-8")
+        self.assertIn("property int tabletTouchScrollPercent: 100", shell_qml)
+        self.assertIn('touchMode: "pointer-no-fling", scrollMultiplier: 0.30', shell_qml)
+        self.assertIn("naomiProfiles.profileFor", shell_qml)
+        self.assertIn("occludedByFullscreen", shell_qml)
+
+        prof_cpp = (ROOT / "shell/compositor/app_scene_profile.cpp").read_text(encoding="utf-8")
+        self.assertIn('QStringLiteral("deepseek")', prof_cpp)
+        self.assertIn('QStringLiteral("streamtube")', prof_cpp)
+        self.assertIn('QStringLiteral("pointer-no-fling"), 0.30', prof_cpp)
+
+    def test_waves_1_to_3_priliv2_architecture_and_features(self):
+        # Wave 1: EdgeDeferRing, Predictive Back 2.0, Keyboard 2.0, TermView fling, async SystemTools, GPU FileIcon
+        pipe_h = (ROOT / "shell/touch/touch_pipeline.h").read_text(encoding="utf-8")
+        pipe_cpp = (ROOT / "shell/touch/touch_pipeline.cpp").read_text(encoding="utf-8")
+        self.assertIn("kEdgeDeferCap = 4", pipe_h)
+        self.assertIn("flushEdgeDefer()", pipe_cpp)
+        self.assertIn("clearEdgeDefer()", pipe_cpp)
+
+        gest_h = (ROOT / "shell/touch/gesture_recognizer.h").read_text(encoding="utf-8")
+        self.assertIn("backDragUpdated", gest_h)
+        self.assertIn("threeFingerWorkspaceSwipe", gest_h)
+
+        kb_cpp = (ROOT / "shell/input/keyboard_context.cpp").read_text(encoding="utf-8")
+        self.assertIn("inputItemTransform", kb_cpp)
+        desk_cpp = (ROOT / "shell/app/desktop_screen.cpp").read_text(encoding="utf-8")
+        self.assertIn("mapRectFromWindow", desk_cpp)
+
+        kb_qml = (ROOT / "shell/ui/Naomi/Ui/Keyboard.qml").read_text(encoding="utf-8")
+        self.assertIn("floatingMode", kb_qml)
+        self.assertIn("barDragDelta", kb_qml)
+        self.assertIn("dragReferenceItem", kb_qml)
+
+        evdev_cpp = (ROOT / "shell/touch/evdev_touch_reader.cpp").read_text(encoding="utf-8")
+        self.assertIn("EvdevTouch", evdev_cpp)
+        self.assertIn("CPU_SET(4, &cpuset)", evdev_cpp)
+
+        term_cpp = (ROOT / "shell/app/term_view.cpp").read_text(encoding="utf-8")
+        self.assertIn("m_scroller.fling", term_cpp)
+        self.assertIn("TouchPipeline::notifyInteraction()", term_cpp)
+        self.assertIn("stopFling()", term_cpp)
+
+        st_cpp = (ROOT / "shell/app/system_tools.cpp").read_text(encoding="utf-8")
+        self.assertIn("m_linuxAppsStamp", st_cpp)
+        self.assertIn("runScreenOcr", st_cpp)
+        self.assertIn("localSendBin", st_cpp)
+
+        file_icon = (ROOT / "shell/app/qml/desktop/files/FileIcon.qml").read_text(encoding="utf-8")
+        self.assertNotIn("Shape.CurveRenderer", file_icon)
+
+        # Wave 2: Smart Split 35/50/65, App Pairs, PiP, Pin-in-RAM, XdgActivationV1, Waydroid LXC auto-freeze
+        wm_cpp = (ROOT / "shell/compositor/tablet_window_manager.cpp").read_text(encoding="utf-8")
+        self.assertIn("snapped = 0.35", wm_cpp)
+        self.assertIn("saveCurrentAppPair", wm_cpp)
+        self.assertIn("setTaskPinned", wm_cpp)
+        self.assertIn("switchWorkspace", wm_cpp)
+        self.assertIn("m_ribbonOrder", wm_cpp)
+        self.assertIn("dockIconRectForTask", wm_cpp)
+        self.assertIn("updateTaskProfile", wm_cpp)
+
+        act_cpp = (ROOT / "shell/app/xdg_activation.cpp").read_text(encoding="utf-8")
+        self.assertIn('"xdg_activation_v1"', act_cpp)
+        self.assertIn("activationRequested", act_cpp)
+        self.assertIn("teardownGlobal", act_cpp)
+        self.assertIn("kTokenErrorAlreadyConstructed", act_cpp)
+
+        and_cpp = (ROOT / "shell/app/android_apps.cpp").read_text(encoding="utf-8")
+        self.assertIn("m_bgFreezeTimer", and_cpp)
+        self.assertIn("m_bgFrozen", and_cpp)
+        self.assertIn("unfreezeSyncForStop", and_cpp)
+
+        # Wave 3: LiveActivityCapsule, DropShelf, OmniSpotlight, GPU CameraViewfinder, Zero-alloc NV12 ring buffer
+        drop_cpp = (ROOT / "shell/compositor/drop_shelf_model.cpp").read_text(encoding="utf-8")
+        self.assertIn("drop_shelf.json", drop_cpp)
+        self.assertIn("enforceCacheQuota", drop_cpp)
+
+        omni_cpp = (ROOT / "shell/compositor/omni_search_model.cpp").read_text(encoding="utf-8")
+        self.assertIn("evaluateMath", omni_cpp)
+        self.assertIn("refreshFileIndex", omni_cpp)
+        self.assertIn("action:ocr", omni_cpp)
+
+        cam_h = (ROOT / "shell/apps/camera/camera_viewfinder.h").read_text(encoding="utf-8")
+        cam_cpp = (ROOT / "shell/apps/camera/camera_viewfinder.cpp").read_text(encoding="utf-8")
+        self.assertIn("public QQuickItem", cam_h)
+        self.assertNotIn("QQuickPaintedItem", cam_h)
+        self.assertIn("uvForTransform", cam_cpp)
+        self.assertIn("CameraRhiTexture", cam_cpp)
+
+        dec_cpp = (ROOT / "shell/display_rx/display_decoder.cpp").read_text(encoding="utf-8")
+        self.assertIn("m_staging[3]", dec_cpp)
+
 
 if __name__ == "__main__":
     unittest.main()

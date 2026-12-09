@@ -78,6 +78,13 @@ AndroidApps::AndroidApps(const QString &waylandSocket, QObject *parent)
     });
     m_sleepTimer.setSingleShot(true);
     connect(&m_sleepTimer, &QTimer::timeout, this, [this] { sleep(true); });
+    m_bgFreezeTimer.setSingleShot(true);
+    connect(&m_bgFreezeTimer, &QTimer::timeout, this, [this] {
+        if (m_state == State::On && m_asleep && !m_bgFrozen) {
+            m_bgFrozen = true;
+            applyFreeze();
+        }
+    });
     m_idleStopTimer.setSingleShot(true);
     connect(&m_idleStopTimer, &QTimer::timeout, this, [this] {
         if (m_state == State::On && !m_windows && m_pending.isEmpty()) {
@@ -152,11 +159,16 @@ void AndroidApps::launch(const QString &pkg)
     m_launchedAt.insert(pkg, QDateTime::currentMSecsSinceEpoch());
     switch (m_state) {
     case State::On:
-        if (m_frozen) {   // открыть приложение — оттаять (waydroid app launch оттаивает и сам — состояние вслед)
-            m_wantFrozen = false;
+        m_bgFreezeTimer.stop();
+        if (m_bgFrozen)
+            m_bgFrozen = false;
+        if (m_frozen || m_freezeInFlight) {
+            if (!m_launchAfterUnfreeze.contains(pkg))
+                m_launchAfterUnfreeze << pkg;
             applyFreeze();
+        } else {
+            runWaydroid({QStringLiteral("app"), QStringLiteral("launch"), pkg});
         }
-        runWaydroid({QStringLiteral("app"), QStringLiteral("launch"), pkg});
         break;
     case State::Off:
         if (!m_pending.contains(pkg))
@@ -255,7 +267,9 @@ void AndroidApps::androidReady()
 void AndroidApps::sessionGone()
 {
     m_startTimeout.stop();
+    m_bgFreezeTimer.stop();
     m_idleStopTimer.stop();
+    m_bgFrozen = false;
     m_clients.clear();   // pid контейнера больше не наши
     if (m_frozen) {
         m_frozen = false;
@@ -377,29 +391,66 @@ void AndroidApps::resizeTask(const QString &pkg, QRect from, QRect to)
 
 void AndroidApps::freeze(bool on)
 {
-    m_wantFrozen = on;
+    m_deskFrozen = on;
     applyFreeze();
 }
 
 void AndroidApps::applyFreeze()
 {
-    if (m_state != State::On || m_wantFrozen == m_frozen)
+    const bool want = m_deskFrozen || m_bgFrozen;
+    if (m_state != State::On || m_freezeInFlight || want == m_frozen)
         return;
-    m_frozen = m_wantFrozen;
-    emit frozenChanged();
+    m_freezeInFlight = true;
+    const bool targetFrozen = want;
     QDBusMessage m = QDBusMessage::createMethodCall(QStringLiteral("id.waydro.Container"), QStringLiteral("/ContainerManager"),
                                                     QStringLiteral("id.waydro.ContainerManager"),
-                                                    m_frozen ? QStringLiteral("Freeze") : QStringLiteral("Unfreeze"));
-    QDBusConnection::systemBus().asyncCall(m, 20000);
-    qCInfo(lcAndroid, "Android %s", m_frozen ? "заморожен (стол не смотрят)" : "оттаял");
-    if (!m_frozen)
-        sendSleep();   // что решили про сон, пока он стоял
+                                                    targetFrozen ? QStringLiteral("Freeze") : QStringLiteral("Unfreeze"));
+    auto *w = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(m, 20000), this);
+    connect(w, &QDBusPendingCallWatcher::finished, this, [this, targetFrozen](QDBusPendingCallWatcher *watcher) {
+        watcher->deleteLater();
+        m_freezeInFlight = false;
+        if (!watcher->isError()) {
+            m_frozen = targetFrozen;
+            emit frozenChanged();
+            qCInfo(lcAndroid, "Android LXC %s (%s)", m_frozen ? "заморожен" : "оттаял",
+                   m_deskFrozen ? "экран выкл" : (m_bgFrozen ? "фон >15 с" : "активен"));
+        }
+        if (!m_frozen) {
+            sendSleep();   // что решили про сон, пока он стоял
+            const QStringList toLaunch = std::exchange(m_launchAfterUnfreeze, {});
+            for (const QString &pkg : toLaunch)
+                runWaydroid({QStringLiteral("app"), QStringLiteral("launch"), pkg});
+        }
+        // Если желаемое состояние изменилось за время D-Bus вызова — применяем сразу следом.
+        applyFreeze();
+    });
+}
+
+void AndroidApps::unfreezeSyncForStop()
+{
+    m_bgFreezeTimer.stop();
+    m_bgFrozen = false;
+    m_deskFrozen = false;
+    m_launchAfterUnfreeze.clear();
+    if (!m_frozen && !m_freezeInFlight)
+        return;
+    QDBusMessage m = QDBusMessage::createMethodCall(QStringLiteral("id.waydro.Container"), QStringLiteral("/ContainerManager"),
+                                                    QStringLiteral("id.waydro.ContainerManager"),
+                                                    QStringLiteral("Unfreeze"));
+    QDBusConnection::systemBus().call(m, QDBus::Block, 400);
+    m_frozen = false;
+    m_freezeInFlight = false;
 }
 
 void AndroidApps::setSeen(bool seen, int grace)
 {
     if (seen) {
         m_sleepTimer.stop();
+        m_bgFreezeTimer.stop();
+        if (m_bgFrozen) {
+            m_bgFrozen = false;
+            applyFreeze();
+        }
         sleep(false);
     } else if (!m_asleep && (!m_sleepTimer.isActive() || m_sleepTimer.remainingTime() > grace)) {
         m_sleepTimer.start(std::max(0, grace));
@@ -434,6 +485,15 @@ void AndroidApps::sleep(bool on)
     qCInfo(lcAndroid, "Android %s", on ? "засыпает: его окон на столе не видно" : "просыпается");
     emit asleepChanged();
     sendSleep();
+    if (on) {
+        m_bgFreezeTimer.start(15000);
+    } else {
+        m_bgFreezeTimer.stop();
+        if (m_bgFrozen) {
+            m_bgFrozen = false;
+            applyFreeze();
+        }
+    }
 }
 
 // Сказать Android (naomid Android.Sleep). Замороженному (стол не смотрят) — когда оттает: команда в его оболочку
@@ -450,6 +510,7 @@ void AndroidApps::sendSleep()
 
 void AndroidApps::stop()
 {
+    unfreezeSyncForStop();
     if (m_session) {
         m_session->terminate();   // SIGTERM: сессия гасит контейнер сама
         return;
@@ -497,6 +558,7 @@ void AndroidApps::restart(const char *why, QStringList apps)
 
 void AndroidApps::shutdown()
 {
+    unfreezeSyncForStop();
     if (!m_session)
         return;
     m_session->disconnect(this);

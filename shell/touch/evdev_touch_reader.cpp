@@ -334,6 +334,17 @@ void EvdevTouchReader::wakeReaderThread()
 void EvdevTouchReader::configureThreadPriority()
 {
 #if defined(__linux__)
+    ::pthread_setname_np(::pthread_self(), "EvdevTouch");
+    // Совмещаем RT-поток тача с Gold CPU 4 (куда shell-prepare привязывает IRQ NVT-ts,
+    // вдали от шторма Wi-Fi прерываний на Silver CPU 0–3): горячий L1/L2 кэш без межкластерного IPI.
+    const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu >= 8) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(4, &cpuset);
+        if (::sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0)
+            qCInfo(lcTouchEvdev, "RT thread pinned to Gold CPU 4 (co-located with NVT-ts IRQ)");
+    }
     struct sched_param sp {};
     sp.sched_priority = 15;
     const int rc = ::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);

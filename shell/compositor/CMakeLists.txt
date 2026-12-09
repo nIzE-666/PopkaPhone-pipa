@@ -4,6 +4,9 @@
 add_library(naomi-compositor STATIC
     spring_engine.h spring_engine.cpp
     rotation_animator.h rotation_animator.cpp
+    app_scene_profile.h app_scene_profile.cpp
+    drop_shelf_model.h drop_shelf_model.cpp
+    omni_search_model.h omni_search_model.cpp
     tablet_window_manager.h tablet_window_manager.cpp
     tablet_status_bridge.h tablet_status_bridge.cpp
 )

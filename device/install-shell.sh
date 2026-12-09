@@ -39,8 +39,8 @@ install_runtime() {
 
 rw() {
     case ",$(findmnt -n -o OPTIONS /)," in *,rw,*) return ;; esac
-    mount -o remount,rw /
-    trap 'sync; mount -o remount,ro / || echo "внимание: корень остался на запись" >&2' EXIT
+    mount -o remount,rw / || { echo "install-shell: не удалось перемонтировать / в rw" >&2; exit 1; }
+    trap 'rm -f "$LIB"/*.new "$LIB"/*.part "$UNITS"/*.new "$UNITS"/*.part 2>/dev/null || true; sync; mount -o remount,ro / || echo "внимание: корень остался на запись" >&2' EXIT
 }
 
 case "${1:-}" in
@@ -196,6 +196,7 @@ ExecStart=/home/phablet/naomi/build/app/naomi-shell
 # Оболочка закрепляет в памяти свой код (shell/app/code_pin.h): под нехватку памяти он не уходит на диск
 LimitMEMLOCK=infinity
 LimitRTPRIO=20
+LimitNICE=-10
 # Группа процессов службы — оболочке: программы стола (браузер) живут в её подгруппе desk, и стол без зрителя
 # замораживает их ядром (docs/DESKTOP.md, «Выключатель»). Перед остановкой — оттаять: замороженная программа SIGTERM
 # не прочтёт, и остановка (и перезапуск после падения) ждала бы её до SIGKILL

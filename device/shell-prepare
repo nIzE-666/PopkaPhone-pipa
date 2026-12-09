@@ -60,8 +60,10 @@ pipa_disk_memory() {
         [ -w "$dev/queue/rq_affinity" ] && echo 2 > "$dev/queue/rq_affinity" 2>/dev/null || true
         [ -w "$dev/queue/add_random" ] && echo 0 > "$dev/queue/add_random" 2>/dev/null || true
     done
-    for dm in /sys/block/dm-*; do
+    for dm in /sys/block/dm-* /sys/block/loop0; do
+        [ -d "$dm" ] || continue
         [ -w "$dm/queue/read_ahead_kb" ] && echo 128 > "$dm/queue/read_ahead_kb" 2>/dev/null || true
+        [ -w "$dm/queue/iostats" ] && echo 0 > "$dm/queue/iostats" 2>/dev/null || true
     done
     [ -w /sys/block/sda/queue/wbt_lat_usec ] && echo 75000 > /sys/block/sda/queue/wbt_lat_usec 2>/dev/null || true
     [ -w /proc/sys/vm/watermark_scale_factor ] && echo 150 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
@@ -108,7 +110,7 @@ pipa_post_boot() {
             [ -d "$dir" ] || continue
             if grep -qw ondemand "$dir/scaling_available_governors" 2>/dev/null; then
                 w "$dir/scaling_governor" ondemand
-                w "$dir/ondemand/sampling_rate" 20000
+                w "$dir/ondemand/sampling_rate" 10000
                 w "$dir/ondemand/up_threshold" 70
                 w "$dir/ondemand/io_is_busy" 1
                 w "$dir/ondemand/sampling_down_factor" 2
@@ -323,8 +325,22 @@ pipa_post_boot() {
         [ "$(getprop "init.svc.$svc" 2>/dev/null)" = running ] && setprop ctl.stop "$svc" 2>/dev/null || true
     done
 
-    # Развести IRQ GPU (KGSL -> CPU1), дисплея (MDSS/DRM -> CPU2) и тачскрина (NVT-ts -> CPU3)
-    for pair in kgsl_3d0_irq:1 kgsl-3d0:1 msm_drm:2 MDSS:2 NVT-ts:3; do
+    # Заселяем /dev/cpuset/system-background (CPU 0-3) фоновыми системными демонами,
+    # чтобы VPN/сеть/датчики никогда не вытесняли QSGRenderThread и активные окна с Gold/Prime (4-7).
+    if [ -w /dev/cpuset/system-background/cgroup.procs ]; then
+        for bg in xray sing-box upowerd sensorfwd bluebinder wpa_supplicant NetworkManager pipa-tg-bot; do
+            for bpid in $(pidof "$bg" 2>/dev/null || true); do
+                w /dev/cpuset/system-background/cgroup.procs "$bpid"
+            done
+        done
+    fi
+
+    # Развести IRQ: Wi-Fi MSI/NAPI -> CPU0, GPU (KGSL) -> CPU1, дисплей (MDSS/DRM) -> CPU2, тачскрин (NVT-ts) -> CPU4 (Gold, изолирован от Wi-Fi IRQ 443 на CPU3)
+    for p in /proc/irq/*/WLAN_CE_* /proc/irq/*/wlan_EXT_GRP*; do
+        [ -e "$p" ] || continue
+        w "$(dirname "$p")/smp_affinity_list" 0
+    done
+    for pair in kgsl_3d0_irq:1 kgsl-3d0:1 msm_drm:2 MDSS:2 NVT-ts:4; do
         name=${pair%:*}
         cpu=${pair#*:}
         for p in /proc/irq/*/"$name"; do

@@ -27,13 +27,14 @@ class WebSurfaceTouchTest(unittest.TestCase):
         self.assertIn("wl_fixed_from_double(", ROUTER_SRC)
         self.assertIn("flushWaylandDisplay();", ROUTER_SRC)
 
-    def test_scroll_speed_scales_both_axes_in_subpixel_steps_with_independent_fling_timer(self):
+    def test_scroll_speed_scales_both_axes_in_subpixel_steps_with_vsync_fling_ticker(self):
         self.assertIn("const qreal speed = qreal(m_scrollSpeedPercent) / 100.0;", ROUTER_SRC)
         self.assertIn("const QPointF deltaSteps = delta * speed * qreal(kSubpixelStepsPerUnit);", ROUTER_SRC)
         self.assertIn("const QPointF scaled = deltaSteps + m_scrollRemainder;", ROUTER_SRC)
         self.assertIn("m_scrollRemainder = scaled - QPointF(steps);", ROUTER_SRC)
         self.assertIn("m_scrollRemainder = {};", ROUTER_SRC)
-        self.assertIn("m_flingTimer.setInterval(kFlingTickMs);", ROUTER_SRC)
+        self.assertIn("class ClientTouchRouter::FlingTicker final : public QAbstractAnimation", ROUTER_SRC)
+        self.assertIn("Mode::PointerShimNoFling", ROUTER_SRC)
 
     def test_hover_and_synthesized_mouse_suppressed_during_touch(self):
         self.assertIn("void WebSurface::hoverMoveEvent(QHoverEvent *event)", SURFACE_SRC)

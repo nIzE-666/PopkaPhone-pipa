@@ -12,8 +12,11 @@ Item {
 
     signal closeRequested()
     signal launchBuiltin(string appId)
+    signal launchBuiltinSplit(string appId)
     signal launchLinuxApp(var app)
+    signal launchLinuxAppSplit(var app)
     signal launchAndroidApp(string pkg)
+    signal launchAndroidAppSplit(string pkg)
     signal launchGame(var game)
 
     property string query: ""
@@ -49,6 +52,8 @@ Item {
           title: "DeepSeek", subtitle: "ИИ-помощник", icon: "auto_awesome", image: "", tint: "#9CDBFF" },
         { key: "builtin:claude", type: "builtin", appId: "claude", category: "builtin",
           title: "Claude", subtitle: "Рабочий стол", icon: "smart_toy", image: "", tint: "#D4B8FF" },
+        { key: "builtin:popkalink", type: "builtin", appId: "popkalink", category: "builtin",
+          title: "PopkaLink", subtitle: "2-й экран ПК", icon: "desktop_windows", image: "", tint: "#9CDBFF" },
         { key: "builtin:settings", type: "builtin", appId: "settings", category: "builtin",
           title: "Настройки", subtitle: "Система", icon: "tune", image: "", tint: "#AFBDD8" }
     ]
@@ -241,6 +246,10 @@ Item {
                     selectedTextColor: ThemePriliv.textPrimary
                     clip: true
                     onTextChanged: drawer.query = text
+                    onActiveFocusChanged: {
+                        if (activeFocus && naomiKeyboard && !(naomiSystemTools && naomiSystemTools.hardwareKeyboard))
+                            naomiKeyboard.showManual()
+                    }
 
                     Text {
                         visible: !searchInput.text
@@ -323,7 +332,7 @@ Item {
                     onTapped: {
                         if (typeof naomiHaptics !== "undefined" && naomiHaptics)
                             naomiHaptics.tap(10)
-                        naomiSystemTools.refreshLinuxApps()
+                        naomiSystemTools.refreshLinuxApps(true)
                     }
                 }
             }
@@ -359,6 +368,9 @@ Item {
             contentHeight: height
             flickableDirection: Flickable.HorizontalFlick
             boundsBehavior: Flickable.StopAtBounds
+            flickDeceleration: ThemePriliv.flickDecel
+            maximumFlickVelocity: ThemePriliv.flickMaxVelocity
+            pixelAligned: true
             clip: true
 
             Row {
@@ -413,17 +425,27 @@ Item {
             anchors.bottomMargin: 20
             clip: true
             boundsBehavior: Flickable.StopAtBounds
+            flickDeceleration: ThemePriliv.flickDecel
+            maximumFlickVelocity: ThemePriliv.flickMaxVelocity
+            pixelAligned: true
+            reuseItems: true
+            cacheBuffer: 480
             readonly property int cols: Math.max(3, Math.floor(width / (drawer.portrait ? 120 : 132)))
             cellWidth: Math.floor(width / cols)
             cellHeight: 118
             model: drawer.filteredEntries
 
             delegate: Item {
+                id: appDelegate
                 required property var modelData
                 width: grid.cellWidth
                 height: grid.cellHeight
+                GridView.onReused: {
+                    appTile.scale = 1.0
+                }
 
                 AppIconTile {
+                    id: appTile
                     anchors.centerIn: parent
                     width: Math.min(parent.width - 8, 120)
                     title: modelData.title
@@ -443,6 +465,18 @@ Item {
                             drawer.launchAndroidApp(modelData.pkg)
                         else if (modelData.type === "game")
                             drawer.launchGame(modelData.game)
+                    }
+                    onLongPressed: {
+                        if (modelData.type === "builtin") {
+                            drawer.closeRequested()
+                            drawer.launchBuiltinSplit(modelData.appId)
+                        } else if (modelData.type === "linux") {
+                            drawer.closeRequested()
+                            drawer.launchLinuxAppSplit(modelData.app)
+                        } else if (modelData.type === "android") {
+                            drawer.closeRequested()
+                            drawer.launchAndroidAppSplit(modelData.pkg)
+                        }
                     }
                 }
             }

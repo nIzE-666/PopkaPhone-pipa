@@ -19,6 +19,8 @@ Item {
     signal reducedMotionToggled()
     signal openSettingsSection(string section)
     signal openSecondDisplayRequested()
+    signal screenOcrRequested()
+    signal areaScreenshotRequested()
     signal bootOneUiRequested()
 
     property string detailSection: ""   // "" | "wifi" | "bt" | "vpn" | "mode" | "profile"
@@ -120,6 +122,9 @@ Item {
         contentWidth: width
         contentHeight: mainCol.implicitHeight
         boundsBehavior: Flickable.StopAtBounds
+        flickDeceleration: ThemePriliv.flickDecel
+        maximumFlickVelocity: ThemePriliv.flickMaxVelocity
+        pixelAligned: true
         clip: true
 
         Column {
@@ -806,6 +811,82 @@ Item {
                 }
             }
 
+            // ---------- Быстрые инструменты: Screen Lens OCR и Скриншот области ----------
+            Row {
+                width: parent.width
+                spacing: 10
+
+                Rectangle {
+                    width: Math.floor((parent.width - 10) / 2)
+                    height: ThemePriliv.tapMin
+                    radius: 16
+                    scale: ocrBtnTap.pressed ? 0.96 : 1.0
+                    color: ocrBtnTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.accentSoft
+                    border.width: 1
+                    border.color: ThemePriliv.accentBorder
+                    Behavior on scale { enabled: !ThemePriliv.reducedMotion; NumberAnimation { duration: 90 } }
+                    Row {
+                        anchors.centerIn: parent; spacing: 7
+                        Text {
+                            text: "document_scanner"
+                            font.family: ThemePriliv.fontIcons; font.pixelSize: 20
+                            color: ThemePriliv.accent
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            text: "Screen OCR"
+                            font.family: ThemePriliv.fontBody; font.pixelSize: 14; font.weight: Font.DemiBold
+                            color: ThemePriliv.textPrimary
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                    TapHandler {
+                        id: ocrBtnTap
+                        onTapped: {
+                            if (typeof naomiHaptics !== "undefined" && naomiHaptics)
+                                naomiHaptics.tap(10)
+                            panel.closeRequested()
+                            panel.screenOcrRequested()
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: parent.width - Math.floor((parent.width - 10) / 2) - 10
+                    height: ThemePriliv.tapMin
+                    radius: 16
+                    scale: shotBtnTap.pressed ? 0.96 : 1.0
+                    color: shotBtnTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceRaised
+                    border.width: 1
+                    border.color: ThemePriliv.rimColor
+                    Behavior on scale { enabled: !ThemePriliv.reducedMotion; NumberAnimation { duration: 90 } }
+                    Row {
+                        anchors.centerIn: parent; spacing: 7
+                        Text {
+                            text: "crop"
+                            font.family: ThemePriliv.fontIcons; font.pixelSize: 20
+                            color: ThemePriliv.focus
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            text: "Снимок области"
+                            font.family: ThemePriliv.fontBody; font.pixelSize: 14; font.weight: Font.DemiBold
+                            color: ThemePriliv.textPrimary
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                    TapHandler {
+                        id: shotBtnTap
+                        onTapped: {
+                            if (typeof naomiHaptics !== "undefined" && naomiHaptics)
+                                naomiHaptics.tap(10)
+                            panel.closeRequested()
+                            panel.areaScreenshotRequested()
+                        }
+                    }
+                }
+            }
+
             // ---------- Кнопка раскрытия блока «Ещё» ----------
             Rectangle {
                 width: parent.width
@@ -880,10 +961,16 @@ Item {
                         rowSpacing: 8
                         readonly property real chipW: Math.floor((width - columnSpacing * 2) / 3)
                         Repeater {
-                            model: naomiDisplay.refreshRates
+                            model: {
+                                const out = []
+                                const list = naomiDisplay.refreshRates || []
+                                for (let i = 0; i < list.length; ++i)
+                                    if (list[i] >= 48) out.push(list[i])
+                                return out
+                            }
                             delegate: Rectangle {
                                 required property int modelData
-                                readonly property int activeTarget: Math.round(naomiDisplay.targetRefreshHz > 0 ? naomiDisplay.targetRefreshHz : naomiDisplay.refreshHz)
+                                readonly property int activeTarget: Math.round(naomiDisplay.baseRefreshHz > 0 ? naomiDisplay.baseRefreshHz : naomiDisplay.refreshHz)
                                 readonly property bool current: Math.abs(activeTarget - modelData) < 1
                                 width: parent.chipW
                                 height: ThemePriliv.tapMin

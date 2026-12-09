@@ -194,6 +194,12 @@ SystemTools::SystemTools(bool tablet)
     : m_vpnAvailable(tablet && executable(kVpn))
     , m_androidAvailable(tablet)
 {
+    if (tablet) {
+        m_localSendBin = QStandardPaths::findExecutable(QStringLiteral("localsend_app"));
+        if (m_localSendBin.isEmpty())
+            m_localSendBin = QStandardPaths::findExecutable(QStringLiteral("localsend"));
+        m_localSendAvailable = !m_localSendBin.isEmpty();
+    }
     m_process.setStandardInputFile(QProcess::nullDevice());
     m_process.setStandardErrorFile(QProcess::nullDevice());
     m_timeout.setSingleShot(true);
@@ -315,6 +321,7 @@ void SystemTools::writeClipboardHistory(const QString &path, const QStringList &
         arr.append(s);
     QSaveFile f(path);
     if (f.open(QIODevice::WriteOnly)) {
+        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
         f.write(QJsonDocument(arr).toJson(QJsonDocument::Compact));
         f.commit();
     }
@@ -472,13 +479,26 @@ void SystemTools::pushPcClipboard(const QString &text)
 
 void SystemTools::refreshHardwareState()
 {
-    const bool kb = detectExternalKeyboard();
-    const bool dp = detectExternalDisplay();
-    if (kb == m_hardwareKeyboard && dp == m_externalDisplay)
+    if (m_hwRefreshing)
         return;
-    m_hardwareKeyboard = kb;
-    m_externalDisplay = dp;
-    emit hardwareChanged();
+    m_hwRefreshing = true;
+    QPointer<SystemTools> guard(this);
+    QThreadPool::globalInstance()->start([guard] {
+        const bool kb = detectExternalKeyboard();
+        const bool dp = detectExternalDisplay();
+        if (!guard || !QCoreApplication::instance())
+            return;
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [guard, kb, dp] {
+            if (!guard)
+                return;
+            guard->m_hwRefreshing = false;
+            if (kb == guard->m_hardwareKeyboard && dp == guard->m_externalDisplay)
+                return;
+            guard->m_hardwareKeyboard = kb;
+            guard->m_externalDisplay = dp;
+            emit guard->hardwareChanged();
+        }, Qt::QueuedConnection);
+    });
 }
 
 namespace {
@@ -638,9 +658,9 @@ void SystemTools::refreshSystemInfo()
             },
         };
 
-        if (!guard)
+        if (!guard || !QCoreApplication::instance())
             return;
-        QMetaObject::invokeMethod(guard, [guard, sysInfo = std::move(sysInfo), services = std::move(services)]() mutable {
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [guard, sysInfo = std::move(sysInfo), services = std::move(services)]() mutable {
             if (!guard)
                 return;
             if (guard->m_powerProfile.isEmpty())
@@ -722,10 +742,13 @@ void SystemTools::setPowerProfile(const QString &profile)
     msg << norm;
     QDBusConnection::systemBus().asyncCall(msg);
 
-    // Заодно переключаем целевую частоту экрана: Эконом 60 Гц, Баланс 120 Гц, Максимум 144 Гц
+    // Заодно переключаем целевую частоту экрана через DisplayStats, чтобы m_baseRefreshHz был синхронизирован:
+    // Эконом 60 Гц, Баланс 120 Гц, Максимум 144 Гц
     const int targetHz = norm == QLatin1String("eco") ? 60
                        : norm == QLatin1String("performance") ? 144 : 120;
-    if (auto fn = reinterpret_cast<NaomiSetRefreshFn>(QGuiApplication::platformFunction(kNaomiSetRefresh)))
+    if (m_refreshHandler)
+        m_refreshHandler(targetHz);
+    else if (auto fn = reinterpret_cast<NaomiSetRefreshFn>(QGuiApplication::platformFunction(kNaomiSetRefresh)))
         fn(targetHz);
 
     m_powerProfile = norm;
@@ -815,121 +838,234 @@ void SystemTools::syncTime()
                      QStringLiteral("Не удалось синхронизировать время"));
 }
 
-void SystemTools::refreshLinuxApps()
+void SystemTools::refreshLinuxApps(bool force)
 {
+    if (m_linuxAppsRefreshing) {
+        if (force)
+            m_linuxAppsQueued = true;
+        return;
+    }
     const QStringList dirs = {
         QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/applications"),
         QStringLiteral("/usr/local/share/applications"),
         QStringLiteral("/usr/share/applications"),
     };
-    QSet<QString> seenIds;
-    QVariantList apps;
-    for (const QString &dirPath : dirs) {
-        const QDir dir(dirPath);
-        if (!dir.exists())
-            continue;
-        for (const QString &file : dir.entryList({QStringLiteral("*.desktop")}, QDir::Files)) {
-            if (file.startsWith(QLatin1String("waydroid.")) || file.contains(QLatin1String(".ubports_"))
-                || file.startsWith(QLatin1String("org.popkaphone.")) || file.startsWith(QLatin1String("userapp-Telegram"))
-                || file == QLatin1String("Waydroid.desktop")
-                // Дубли встроенных приложений Прилива
-                || file == QLatin1String("naomi-camera.desktop")
-                || file == QLatin1String("naomi-telegram.desktop")
-                || file == QLatin1String("streamtube.desktop")
-                || file == QLatin1String("morph-browser.desktop")
-                // Системные и служебные .desktop Lomiri / QtMir / Ubuntu Touch
-                || file.startsWith(QLatin1String("lomiri"))
-                || file.startsWith(QLatin1String("qtmir-"))
-                || file.endsWith(QLatin1String(".qtmir.desktop"))
-                || file == QLatin1String("trust-prompt.desktop")
-                || file == QLatin1String("ciborium.desktop")
-                || file.startsWith(QLatin1String("gcr-"))
-                || file.startsWith(QLatin1String("ktelnetservice"))
-                || file.startsWith(QLatin1String("snap-"))
-                || file.startsWith(QLatin1String("io.snapcraft."))
-                || file == QLatin1String("org.freedesktop.Xwayland.desktop")
-                || file.startsWith(QLatin1String("org.gnome."))
-                || file.startsWith(QLatin1String("org.kde."))
-                || file.startsWith(QLatin1String("python3."))
-                || file == QLatin1String("lstopo.desktop"))
-                continue;
-            const QString id = file.left(file.size() - 8);
-            if (seenIds.contains(id))
-                continue;
-            QFile f(dir.filePath(file));
-            if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
-                continue;
-            QString type, name, nameRu, execLine, tryExec, icon;
-            bool noDisplay = false, hidden = false, terminal = false, inEntry = false;
-            for (const QByteArray &raw : f.readAll().split('\n')) {
-                const QString line = QString::fromUtf8(raw).trimmed();
-                if (line.startsWith(u'[')) {
-                    inEntry = line == QLatin1String("[Desktop Entry]");
-                    continue;
-                }
-                if (!inEntry || line.isEmpty() || line.startsWith(u'#'))
-                    continue;
-                if (line.startsWith(QLatin1String("Type=")))
-                    type = line.mid(5);
-                else if (line.startsWith(QLatin1String("Name[ru]=")))
-                    nameRu = line.mid(9);
-                else if (line.startsWith(QLatin1String("Name=")))
-                    name = line.mid(5);
-                else if (line.startsWith(QLatin1String("Exec=")))
-                    execLine = line.mid(5);
-                else if (line.startsWith(QLatin1String("TryExec=")))
-                    tryExec = line.mid(8);
-                else if (line.startsWith(QLatin1String("Icon=")))
-                    icon = line.mid(5);
-                else if (line == QLatin1String("NoDisplay=true"))
-                    noDisplay = true;
-                else if (line == QLatin1String("Hidden=true"))
-                    hidden = true;
-                else if (line == QLatin1String("Terminal=true"))
-                    terminal = true;
-            }
-            if (type != QLatin1String("Application") || noDisplay || hidden || execLine.isEmpty())
-                continue;
-            if (!tryExec.isEmpty()) {
-                const QString resolvedTry = tryExec.startsWith(u'/') ? tryExec : QStandardPaths::findExecutable(tryExec);
-                if (resolvedTry.isEmpty() || !executable(resolvedTry))
-                    continue;
-            }
-            const QStringList parts = parseExecCommand(execLine);
-            if (parts.isEmpty())
-                continue;
-            const QString prog = parts.constFirst();
-            const QString resolvedProg = prog.startsWith(u'/') ? prog : QStandardPaths::findExecutable(prog);
-            if (resolvedProg.isEmpty() || !executable(resolvedProg))
-                continue;
-            const QString displayName = !nameRu.isEmpty() ? nameRu : name;
-            if (displayName.isEmpty())
-                continue;
-            QString resolvedIcon = resolveDesktopIcon(icon);
-            if (terminal && !resolvedIcon.endsWith(QLatin1String(".svg"), Qt::CaseInsensitive))
-                resolvedIcon.clear();
-            seenIds.insert(id);
-            apps.append(QVariantMap{
-                {QStringLiteral("id"), id},
-                {QStringLiteral("name"), displayName},
-                {QStringLiteral("program"), resolvedProg},
-                {QStringLiteral("args"), parts.mid(1)},
-                {QStringLiteral("icon"), resolvedIcon},
-                {QStringLiteral("terminal"), terminal},
-                {QStringLiteral("label"), terminal ? QStringLiteral("CLI") : QStringLiteral("LINUX")},
-            });
-        }
+    // Lightweight directory mtime stamp check (zero disk parse when nothing changed)
+    QString stamp;
+    for (const QString &d : dirs) {
+        const QFileInfo fi(d);
+        stamp += fi.exists() ? QString::number(fi.lastModified().toMSecsSinceEpoch()) : QStringLiteral("0");
+        stamp += u':';
     }
-    QCollator collator(QLocale(QStringLiteral("ru_RU")));
-    collator.setCaseSensitivity(Qt::CaseInsensitive);
-    std::sort(apps.begin(), apps.end(), [&collator](const QVariant &a, const QVariant &b) {
-        return collator.compare(a.toMap().value(QStringLiteral("name")).toString(),
-                                b.toMap().value(QStringLiteral("name")).toString()) < 0;
-    });
-    if (apps == m_linuxApps)
+    if (!force && !m_linuxApps.isEmpty() && stamp == m_linuxAppsStamp)
         return;
-    m_linuxApps = apps;
-    emit linuxAppsChanged();
+
+    m_linuxAppsRefreshing = true;
+    QPointer<SystemTools> guard(this);
+    QThreadPool::globalInstance()->start([guard, dirs, stamp] {
+        QSet<QString> seenIds;
+        QVariantList apps;
+        for (const QString &dirPath : dirs) {
+            const QDir dir(dirPath);
+            if (!dir.exists())
+                continue;
+            for (const QString &file : dir.entryList({QStringLiteral("*.desktop")}, QDir::Files)) {
+                if (file.startsWith(QLatin1String("waydroid.")) || file.contains(QLatin1String(".ubports_"))
+                    || file.startsWith(QLatin1String("org.popkaphone.")) || file.startsWith(QLatin1String("userapp-Telegram"))
+                    || file == QLatin1String("Waydroid.desktop")
+                    || file == QLatin1String("naomi-camera.desktop")
+                    || file == QLatin1String("naomi-telegram.desktop")
+                    || file == QLatin1String("streamtube.desktop")
+                    || file == QLatin1String("morph-browser.desktop")
+                    || file.startsWith(QLatin1String("lomiri"))
+                    || file.startsWith(QLatin1String("qtmir-"))
+                    || file.endsWith(QLatin1String(".qtmir.desktop"))
+                    || file == QLatin1String("trust-prompt.desktop")
+                    || file == QLatin1String("ciborium.desktop")
+                    || file.startsWith(QLatin1String("gcr-"))
+                    || file.startsWith(QLatin1String("ktelnetservice"))
+                    || file.startsWith(QLatin1String("snap-"))
+                    || file.startsWith(QLatin1String("io.snapcraft."))
+                    || file == QLatin1String("org.freedesktop.Xwayland.desktop")
+                    || file.startsWith(QLatin1String("org.gnome."))
+                    || file.startsWith(QLatin1String("org.kde."))
+                    || file.startsWith(QLatin1String("python3."))
+                    || file == QLatin1String("lstopo.desktop"))
+                    continue;
+                const QString id = file.left(file.size() - 8);
+                if (seenIds.contains(id))
+                    continue;
+                QFile f(dir.filePath(file));
+                if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+                    continue;
+                QString type, name, nameRu, execLine, tryExec, icon;
+                bool noDisplay = false, hidden = false, terminal = false, inEntry = false;
+                for (const QByteArray &raw : f.readAll().split('\n')) {
+                    const QString line = QString::fromUtf8(raw).trimmed();
+                    if (line.startsWith(u'[')) {
+                        inEntry = line == QLatin1String("[Desktop Entry]");
+                        continue;
+                    }
+                    if (!inEntry || line.isEmpty() || line.startsWith(u'#'))
+                        continue;
+                    if (line.startsWith(QLatin1String("Type=")))
+                        type = line.mid(5);
+                    else if (line.startsWith(QLatin1String("Name[ru]=")))
+                        nameRu = line.mid(9);
+                    else if (line.startsWith(QLatin1String("Name=")))
+                        name = line.mid(5);
+                    else if (line.startsWith(QLatin1String("Exec=")))
+                        execLine = line.mid(5);
+                    else if (line.startsWith(QLatin1String("TryExec=")))
+                        tryExec = line.mid(8);
+                    else if (line.startsWith(QLatin1String("Icon=")))
+                        icon = line.mid(5);
+                    else if (line == QLatin1String("NoDisplay=true"))
+                        noDisplay = true;
+                    else if (line == QLatin1String("Hidden=true"))
+                        hidden = true;
+                    else if (line == QLatin1String("Terminal=true"))
+                        terminal = true;
+                }
+                if (type != QLatin1String("Application") || noDisplay || hidden || execLine.isEmpty())
+                    continue;
+                if (!tryExec.isEmpty()) {
+                    const QString resolvedTry = tryExec.startsWith(u'/') ? tryExec : QStandardPaths::findExecutable(tryExec);
+                    if (resolvedTry.isEmpty() || !executable(resolvedTry))
+                        continue;
+                }
+                const QStringList parts = parseExecCommand(execLine);
+                if (parts.isEmpty())
+                    continue;
+                const QString prog = parts.constFirst();
+                const QString resolvedProg = prog.startsWith(u'/') ? prog : QStandardPaths::findExecutable(prog);
+                if (resolvedProg.isEmpty() || !executable(resolvedProg))
+                    continue;
+                const QString displayName = !nameRu.isEmpty() ? nameRu : name;
+                if (displayName.isEmpty())
+                    continue;
+                QString resolvedIcon = resolveDesktopIcon(icon);
+                if (terminal && !resolvedIcon.endsWith(QLatin1String(".svg"), Qt::CaseInsensitive))
+                    resolvedIcon.clear();
+                seenIds.insert(id);
+                apps.append(QVariantMap{
+                    {QStringLiteral("id"), id},
+                    {QStringLiteral("name"), displayName},
+                    {QStringLiteral("program"), resolvedProg},
+                    {QStringLiteral("args"), parts.mid(1)},
+                    {QStringLiteral("icon"), resolvedIcon},
+                    {QStringLiteral("terminal"), terminal},
+                    {QStringLiteral("label"), terminal ? QStringLiteral("CLI") : QStringLiteral("LINUX")},
+                });
+            }
+        }
+        QCollator collator(QLocale(QStringLiteral("ru_RU")));
+        collator.setCaseSensitivity(Qt::CaseInsensitive);
+        std::sort(apps.begin(), apps.end(), [&collator](const QVariant &a, const QVariant &b) {
+            return collator.compare(a.toMap().value(QStringLiteral("name")).toString(),
+                                    b.toMap().value(QStringLiteral("name")).toString()) < 0;
+        });
+        if (!guard || !QCoreApplication::instance())
+            return;
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [guard, apps = std::move(apps), stamp]() mutable {
+            if (!guard)
+                return;
+            guard->m_linuxAppsRefreshing = false;
+            guard->m_linuxAppsStamp = stamp;
+            if (apps != guard->m_linuxApps) {
+                guard->m_linuxApps = std::move(apps);
+                emit guard->linuxAppsChanged();
+            }
+            if (guard->m_linuxAppsQueued) {
+                guard->m_linuxAppsQueued = false;
+                guard->refreshLinuxApps(true);
+            }
+        }, Qt::QueuedConnection);
+    });
+}
+
+void SystemTools::clearOcrResult()
+{
+    if (m_ocrResult.isEmpty() && m_ocrError.isEmpty())
+        return;
+    m_ocrResult.clear();
+    m_ocrError.clear();
+    emit ocrChanged();
+}
+
+void SystemTools::runScreenOcr(const QString &imagePath)
+{
+    if (m_ocrBusy || imagePath.isEmpty() || !QFile::exists(imagePath))
+        return;
+    m_ocrBusy = true;
+    m_ocrResult.clear();
+    m_ocrError.clear();
+    emit ocrChanged();
+
+    // On-demand offline OCR (0 resident RAM): prefers /usr/local/bin/pipa-ocr (RapidOCR ONNX),
+    // falls back to tesseract (rus+eng) if installed.
+    QPointer<SystemTools> guard(this);
+    QThreadPool::globalInstance()->start([guard, imagePath] {
+        QString text;
+        QString err;
+        const QString rapidBin = QStringLiteral("/usr/local/bin/pipa-ocr");
+        const QString tessBin = QStandardPaths::findExecutable(QStringLiteral("tesseract"));
+        if (executable(rapidBin)) {
+            QProcess p;
+            p.start(rapidBin, {imagePath});
+            if (p.waitForFinished(15000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0)
+                text = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+            else
+                err = QStringLiteral("Ошибка OCR (pipa-ocr)");
+        } else if (!tessBin.isEmpty()) {
+            QProcess p;
+            p.start(tessBin, {imagePath, QStringLiteral("stdout"), QStringLiteral("-l"), QStringLiteral("rus+eng")});
+            if (p.waitForFinished(15000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0)
+                text = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+            else
+                err = QStringLiteral("Ошибка OCR (tesseract)");
+        } else {
+            err = QStringLiteral("Установите pipa-ocr или tesseract-ocr (0 МБ в фоне)");
+        }
+        if (err.isEmpty() && text.isEmpty())
+            err = QStringLiteral("Текст на выбранной области не найден");
+        // Удаляем временный файл захвата OCR после распознавания, не засоряя /tmp и галерею
+        if (imagePath.startsWith(QStringLiteral("/tmp/naomi-ocr")))
+            QFile::remove(imagePath);
+        if (!guard || !QCoreApplication::instance())
+            return;
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [guard, text, err] {
+            if (!guard)
+                return;
+            guard->m_ocrBusy = false;
+            guard->m_ocrResult = text;
+            guard->m_ocrError = err;
+            if (!text.isEmpty())
+                guard->copyClipboard(text);
+            emit guard->ocrChanged();
+        }, Qt::QueuedConnection);
+    });
+}
+
+void SystemTools::launchLocalSend()
+{
+    if (m_localSendBin.isEmpty())
+        return;
+    // Чистим композиторные переменные EGL_PLATFORM=hwcomposer/eglfs и выставляем Wayland-окружение
+    // (fallback на случай прямого вызова; из QML предпочтителен запуск через AppLauncher).
+    QProcess p;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.remove(QStringLiteral("EGL_PLATFORM"));
+    env.remove(QStringLiteral("QT_QPA_EGLFS_INTEGRATION"));
+    env.remove(QStringLiteral("QT_QPA_EGLFS_WIDTH"));
+    env.remove(QStringLiteral("QT_QPA_EGLFS_HEIGHT"));
+    env.insert(QStringLiteral("WAYLAND_DISPLAY"), QStringLiteral("wayland-naomi"));
+    env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("wayland"));
+    env.insert(QStringLiteral("GDK_BACKEND"), QStringLiteral("wayland"));
+    p.setProcessEnvironment(env);
+    p.setProgram(m_localSendBin);
+    p.setArguments({});
+    p.startDetached();
 }
 
 void SystemTools::refreshVpn()

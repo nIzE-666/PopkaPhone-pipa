@@ -1,6 +1,7 @@
 #include "outline_cut.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 
@@ -16,6 +17,28 @@
 #include <cstring>
 
 namespace {
+struct CutCacheKey {
+    QRectF o;
+    QRectF drawn;
+    QRectF rect;
+    QRectF src;
+    QRectF sub;
+    QSizeF ts;
+    qreal corner = -1;
+    qreal pixel = -1;
+    bool corners = false;
+    bool feather = false;
+
+    bool operator==(const CutCacheKey &other) const
+    {
+        return o == other.o && drawn == other.drawn && rect == other.rect
+            && src == other.src && sub == other.sub && ts == other.ts
+            && qFuzzyCompare(1.0 + corner, 1.0 + other.corner)
+            && qFuzzyCompare(1.0 + pixel, 1.0 + other.pixel)
+            && corners == other.corners && feather == other.feather;
+    }
+};
+
 // Слой, обрезанный по контуру окна: та же текстура, что у узла Qt Wayland, но треугольниками по контуру
 struct OutlineNode : QSGGeometryNode {
     OutlineNode()
@@ -30,16 +53,24 @@ struct OutlineNode : QSGGeometryNode {
     QSGGeometry geometry;
     QSGTextureMaterial material;
     QSGOpaqueTextureMaterial opaque;
+    CutCacheKey cacheKey;
+    bool hasCache = false;
 };
 
 // Кайма сглаживания: текстура × видимость вершины (shaders/outline.vert, .frag — рядом с программой).
-// solid — текстура без своей прозрачности (shaders/solid.frag): старший байт пикселя не читается, вместо него 1
+// solid — текстура без своей прозрачности (shaders/solid.frag): старший байт пикселя не читается, вместо него 1.
+// blend=false используется как opaqueMaterial тела непрозрачного окна (включает аппаратный Early-Z/LRZ Adreno 650).
 struct FeatherMaterial : QSGMaterial {
-    FeatherMaterial() { setFlag(Blending); }
+    explicit FeatherMaterial(bool blend = true)
+        : blended(blend)
+    {
+        if (blend)
+            setFlag(Blending);
+    }
     QSGMaterialType *type() const override
     {
-        static QSGMaterialType t[2];
-        return &t[solid];
+        static QSGMaterialType t[4];
+        return &t[(solid ? 2 : 0) | (blended ? 1 : 0)];
     }
     QSGMaterialShader *createShader(QSGRendererInterface::RenderMode) const override;
     int compare(const QSGMaterial *other) const override
@@ -50,6 +81,7 @@ struct FeatherMaterial : QSGMaterial {
     QSGTexture *texture = nullptr;
     QSGTexture::Filtering filtering = QSGTexture::Linear;
     bool solid = false;
+    bool blended = true;
 };
 
 struct FeatherShader : QSGMaterialShader {
@@ -104,17 +136,39 @@ const QSGGeometry::AttributeSet &featherAttributes()
 }
 
 struct FeatherNode : QSGGeometryNode {
-    FeatherNode()
+    explicit FeatherNode(bool opaqueBody = false)
         : geometry(featherAttributes(), 0)
+        , material(true)
+        , opaqueMat(false)
     {
         geometry.setDrawingMode(QSGGeometry::DrawTriangles);
         setGeometry(&geometry);
         setMaterial(&material);
+        if (opaqueBody)
+            setOpaqueMaterial(&opaqueMat);
         setFlag(OwnedByParent);
     }
     QSGGeometry geometry;
     FeatherMaterial material;
+    FeatherMaterial opaqueMat;
+    CutCacheKey cacheKey;
+    bool hasCache = false;
 };
+
+// Предвычисленные 17 точек четверти суперэллипса (убираем 68 вызовов std::pow() на кадр).
+const std::array<QPointF, 17> &unitSuperellipse()
+{
+    static const std::array<QPointF, 17> pts = [] {
+        std::array<QPointF, 17> a{};
+        for (int j = 0; j <= 16; ++j) {
+            const qreal t = j / 16.0 * M_PI / 2.0;
+            a[size_t(j)] = QPointF(std::pow(std::max(std::cos(t), 0.0), 0.4),
+                                   std::pow(std::max(std::sin(t), 0.0), 0.4));
+        }
+        return a;
+    }();
+    return pts;
+}
 
 // Прямоугольник со скруглёнными углами — как DeskStyle.outline у окон стола («непрерывные» углы, по 16 шагов): углы
 // по часовой (y вниз) от правого верхнего
@@ -123,12 +177,13 @@ QList<QPointF> rounded(const QRectF &r, qreal e)
     struct Corner { qreal cx, cy, sx, sy; bool down; };
     const Corner corners[] = {{r.right() - e, r.top() + e, 1, -1, true}, {r.right() - e, r.bottom() - e, 1, 1, false},
                               {r.left() + e, r.bottom() - e, -1, 1, true}, {r.left() + e, r.top() + e, -1, -1, false}};
+    const auto &unit = unitSuperellipse();
     QList<QPointF> pts;
+    pts.reserve(68);
     for (const Corner &c : corners)
         for (int j = 0; j <= 16; ++j) {
-            const qreal t = (c.down ? 16 - j : j) / 16.0 * M_PI / 2;
-            pts << QPointF(c.cx + c.sx * e * std::pow(std::max(std::cos(t), 0.0), 0.4),
-                           c.cy + c.sy * e * std::pow(std::max(std::sin(t), 0.0), 0.4));
+            const QPointF u = unit[size_t(c.down ? 16 - j : j)];
+            pts << QPointF(c.cx + c.sx * e * u.x(), c.cy + c.sy * e * u.y());
         }
     return pts;
 }
@@ -187,14 +242,46 @@ void cutToOutline(QSGSimpleTextureNode *node, const QRectF &o, qreal corner, con
         return;
     }
     if (solid && !fill) {
-        fill = new FeatherNode;
+        fill = new FeatherNode(true); // тело непрозрачного окна: opaqueMaterial без Blending -> Adreno Early-Z
         fill->material.solid = true;
+        fill->opaqueMat.solid = true;
         node->appendChildNode(fill);
     } else if (!solid && !cut) {
         cut = new OutlineNode;
         node->appendChildNode(cut);
     }
     QSGGeometryNode *shape = solid ? static_cast<QSGGeometryNode *>(fill) : cut;
+    const QSizeF ts = texture->textureSize();
+    const QRectF sub = texture->normalizedTextureSubRect();
+    const bool featherWanted = corners && pixel > 0;
+    const CutCacheKey key{o, drawn, rect, src, sub, ts, corner, pixel, corners, featherWanted};
+
+    // Быстрый путь (99.9% кадров при скролле/видео): геометрия и UV-развёртка не менялись —
+    // не пересчитываем контур и не переаллоцируем VBO, обновляем только привязку текстуры.
+    const bool geomUnchanged = solid ? (fill->hasCache && fill->cacheKey == key)
+                                     : (cut->hasCache && cut->cacheKey == key);
+    if (geomUnchanged) {
+        if (auto *ring = shape->childCount() ? static_cast<FeatherNode *>(shape->firstChild()) : nullptr) {
+            ring->material.texture = texture;
+            ring->material.filtering = node->filtering();
+            ring->markDirty(QSGNode::DirtyMaterial);
+        }
+        if (solid) {
+            fill->material.texture = texture;
+            fill->material.filtering = node->filtering();
+            fill->opaqueMat.texture = texture;
+            fill->opaqueMat.filtering = node->filtering();
+        } else {
+            cut->material.setTexture(texture);
+            cut->material.setFiltering(node->filtering());
+            cut->opaque.setTexture(texture);
+            cut->opaque.setFiltering(node->filtering());
+        }
+        shape->markDirty(QSGNode::DirtyMaterial);
+        node->setRect(QRectF());
+        return;
+    }
+
     const QList<QPointF> whole = {drawn.topLeft(), drawn.topRight(), drawn.bottomRight(), drawn.bottomLeft()};
     QList<QPointF> poly;
     for (const QPointF &p : corners ? clipTo(rounded(o, e), drawn) : whole)   // без повторов подряд: у них нет направления ребра
@@ -202,8 +289,6 @@ void cutToOutline(QSGSimpleTextureNode *node, const QRectF &o, qreal corner, con
             poly << p;
     if (poly.size() > 1 && QLineF(poly.last(), poly.first()).length() <= 1e-3)
         poly.removeLast();
-    const QSizeF ts = texture->textureSize();
-    const QRectF sub = texture->normalizedTextureSubRect();
     auto uv = [&](const QPointF &p) {   // точка элемента → текстура: так же, как узел Qt Wayland кладёт src на rect
         const qreal x = src.x() + (p.x() - rect.x()) / rect.width() * src.width();
         const qreal y = src.y() + (p.y() - rect.y()) / rect.height() * src.height();
@@ -214,7 +299,7 @@ void cutToOutline(QSGSimpleTextureNode *node, const QRectF &o, qreal corner, con
     // резким, кривая угла — без ступенек, как у маски
     const qsizetype n = poly.size();
     QList<QPointF> inner = poly, outer;
-    const bool feather = corners && pixel > 0 && n >= 3;
+    const bool feather = featherWanted && n >= 3;
     if (feather) {
         qreal area = 0;
         for (qsizetype k = 0; k < n; ++k)
@@ -281,11 +366,17 @@ void cutToOutline(QSGSimpleTextureNode *node, const QRectF &o, qreal corner, con
     if (solid) {
         fill->material.texture = texture;
         fill->material.filtering = node->filtering();
+        fill->opaqueMat.texture = texture;
+        fill->opaqueMat.filtering = node->filtering();
+        fill->cacheKey = key;
+        fill->hasCache = true;
     } else {
         cut->material.setTexture(texture);
         cut->material.setFiltering(node->filtering());
         cut->opaque.setTexture(texture);
         cut->opaque.setFiltering(node->filtering());
+        cut->cacheKey = key;
+        cut->hasCache = true;
     }
     shape->markDirty(QSGNode::DirtyGeometry | QSGNode::DirtyMaterial);
     node->setRect(QRectF());   // сам узел — пусто; Qt Wayland в следующий раз поставит свой прямоугольник заново

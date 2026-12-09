@@ -266,12 +266,12 @@ void Perf::applyTabletProfile()
     // Потолки по кластерам (доля от cpuinfo_max_freq: [Little, Big, Prime]):
     // На SM8250 3.19 ГГц у Prime потребляет вдвое больше Вт чем 2.65 ГГц — в Балансе держим 85%.
     double ratios[3] = {1.0, 0.90, 0.85};
-    int sampleUs = 10000;
-    int upThresh = 60;
+    int sampleUs = m_displayOn ? 10000 : 40000;
+    int upThresh = 70;
     int ioBusy = 1;
-    int downFactor = 3;
-    QByteArray boostFreq = "0:1344000 4:1670400 7:1632000";
-    int boostMs = 150;
+    int downFactor = 2;
+    QByteArray boostFreq = "0:1324800 4:1478400 7:0";
+    int boostMs = 100;
     int gpuMaxLvl = 0;   // 0 = max freq in kgsl
 
     if (prof == QLatin1String("eco")) {
@@ -306,11 +306,18 @@ void Perf::applyTabletProfile()
         gpuMaxLvl = std::max(gpuMaxLvl, m_gpuLevels > 1 ? 1 : 0);
     }
 
+    // По умолчанию на ядре Halium 4.19 используем проверенный ondemand (в простое спадает до 300/710.4/844.8 МГц,
+    // а касание мгновенно поднимает пол частот через BoostInteraction). Экспериментальный schedutil (строго pl=0)
+    // доступен только через явный opt-in NAOMI_CPU_GOV=schedutil.
+    const bool optInSchedutil = qEnvironmentVariable("NAOMI_CPU_GOV").trimmed().toLower() == QLatin1String("schedutil");
     for (int i = 0; i < m_policies.size(); ++i) {
         const auto &p = m_policies.at(i);
         const double ratio = ratios[std::min(i, 2)];
         const QByteArray avail = readFile(p.dir + QStringLiteral("/scaling_available_governors"));
-        const QByteArray gov = avail.contains("ondemand") ? QByteArrayLiteral("ondemand") : QByteArrayLiteral("schedutil");
+        const QByteArray gov = (optInSchedutil && avail.contains("schedutil"))
+                                   ? QByteArrayLiteral("schedutil")
+                                   : (avail.contains("ondemand") ? QByteArrayLiteral("ondemand")
+                                                                 : QByteArrayLiteral("schedutil"));
         if (readFile(p.dir + QStringLiteral("/scaling_governor")) != gov)
             writeFile(p.dir + QStringLiteral("/scaling_governor"), gov, true);
         if (p.minKHz > 0)
@@ -322,6 +329,12 @@ void Perf::applyTabletProfile()
             writeFile(od + QStringLiteral("up_threshold"), QByteArray::number(upThresh), true);
             writeFile(od + QStringLiteral("io_is_busy"), QByteArray::number(ioBusy), true);
             writeFile(od + QStringLiteral("sampling_down_factor"), QByteArray::number(downFactor), true);
+        } else if (gov == "schedutil") {
+            const QString su = p.dir + QStringLiteral("/schedutil/");
+            writeFile(su + QStringLiteral("up_rate_limit_us"), "500", true);
+            writeFile(su + QStringLiteral("down_rate_limit_us"), QByteArray::number(i == 0 ? 20000 : 10000), true);
+            writeFile(su + QStringLiteral("hispeed_load"), "90", true);
+            writeFile(su + QStringLiteral("pl"), "0", true);
         }
     }
 
@@ -423,7 +436,23 @@ void Perf::updateShellPid()
 
 void Perf::applyTabletSchedtune()
 {
-    if (!DeviceProfile::current().tablet || !QFile::exists(QLatin1String(kStune) + QStringLiteral("/schedtune.boost")))
+    if (!DeviceProfile::current().tablet)
+        return;
+
+    // На ядре Halium 4.19 pipa schedtune может отсутствовать, но смонтирован /dev/cpuset:
+    // закрепляем naomi-shell в /dev/cpuset/top-app (0-7), чтобы фон в system-background (0-3)
+    // не конкурировал с рендером за Gold/Prime ядра.
+    const QString topAppProcs = QStringLiteral("/dev/cpuset/top-app/cgroup.procs");
+    if (QFile::exists(topAppProcs)) {
+        updateShellPid();
+        if (m_shellPid) {
+            const QByteArray cg = readFile(QStringLiteral("/proc/%1/cgroup").arg(m_shellPid));
+            if (!cg.contains(":cpuset:/top-app"))
+                writeFile(topAppProcs, QByteArray::number(m_shellPid), true);
+        }
+    }
+
+    if (!QFile::exists(QLatin1String(kStune) + QStringLiteral("/schedtune.boost")))
         return;
 
     const bool active = m_displayOn;
@@ -618,6 +647,14 @@ void Perf::SetDisplayOn(bool on)
     writeFile(QLatin1String(kScreenState), on ? "1" : "0", true);
     if (!on)
         endInteractionBoost();
+    // Динамический sampling_rate ondemand: 10 мс при включённом экране, 40 мс при погашенном (в профиле eco — 30 мс).
+    if (profile() != QLatin1String("eco")) {
+        const QByteArray sr = on ? QByteArrayLiteral("10000") : QByteArrayLiteral("40000");
+        for (const auto &p : m_policies) {
+            if (readFile(p.dir + QStringLiteral("/scaling_governor")) == "ondemand")
+                writeFileIfChanged(p.dir + QStringLiteral("/ondemand/sampling_rate"), sr);
+        }
+    }
     applyTabletSchedtune();
     updateMemLatPolling(on);
     if (on) {

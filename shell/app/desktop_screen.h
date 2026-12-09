@@ -15,6 +15,7 @@
 #include <QSize>
 #include <QTimer>
 
+#include <atomic>
 #include <cstdio>
 #include <functional>
 #include <memory>
@@ -56,6 +57,7 @@ public:
     QSize pixelSize() const override { return m_pixels; }
     QSize logicalSize() const override { return m_logical; }
     QPointF mapToWindow(QPointF point) const override;
+    QRectF mapRectFromWindow(const QRectF &rect) const;
     // Форма и масштаб по просьбе зрителя (docs/DESKTOP.md, «Форма стола»): окно Mac — высота под окно (1280 точек,
     // масштаб 1,5), приставка на Pi — сколько точек и пикселей под свой монитор. Кадр — новая текстура в своём
     // контексте; сцена, корень QML и вывод Wayland для окон программ — нового размера.
@@ -71,6 +73,7 @@ public:
     // (docs/ANDROID.md, «Кадры в такт стола»)
     void setCompositor(QWaylandCompositor *compositor, QWaylandQuickOutput *nativeOutput = nullptr);
     bool showNative();
+    void setDisplayActive(bool on);
     void setSceneRotation(int rotation);
     void setNativeRefreshRate(double hz);
     QWaylandOutput *output() const;
@@ -176,6 +179,7 @@ private:
     bool m_echoSkipped = false;  // прошлый кадр был эхом и пропущен
     qint64 m_statGapUs = 0, m_statFrom = 0, m_prevUs = 0;
     bool m_pulseOn = false;
+    std::atomic<bool> m_displayActive{true};
     quint64 m_pulseFrames = 0, m_pulseDrops = 0;
     std::vector<int> m_pulseWork;
     int m_pulseMissed = 0;

@@ -9,7 +9,9 @@
 #include <QInputEvent>
 #include <QMouseEvent>
 #include <QQuickWindow>
+#include <QRegion>
 #include <QSGSimpleTextureNode>
+#include <QSGTexture>
 #include <QTouchEvent>
 #include <QWaylandBufferRef>
 #include <QWaylandClient>
@@ -20,9 +22,193 @@
 #include <QWaylandView>
 #include <QWheelEvent>
 #include <QtWaylandCompositor/private/qwaylandpointer_p.h>
+#include <rhi/qrhi.h>
 #include <wayland-server-protocol.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+// Постоянная QRhiTexture для wl_shm-поверхностей (Telegram, Wine): вместо пересоздания 20 МБ текстуры
+// через createTextureFromImage() на каждый кадр, переиспользуем один QRhiTexture и заливаем
+// только изменённые прямоугольники wl_surface.damage (glTexSubImage2D под капотом QRhi).
+class ShmRhiTexture final : public QSGTexture
+{
+public:
+    ~ShmRhiTexture() override
+    {
+        delete m_rhiTex;
+        m_rhiTex = nullptr;
+    }
+
+    qint64 comparisonKey() const override { return qint64(reinterpret_cast<quintptr>(this)); }
+    QRhiTexture *rhiTexture() const override { return m_rhiTex; }
+    QSize textureSize() const override { return m_desiredSize; }
+    bool hasAlphaChannel() const override { return false; }
+    bool hasMipmaps() const override { return false; }
+
+    void stageImage(const QImage &image, const QRegion &surfaceDamage, bool fullDamage,
+                    const QSize &destSize, const QRectF &sourceRect)
+    {
+        if (image.isNull())
+            return;
+        const QSize imgSize = image.size();
+        const QImage::Format fmt = image.format();
+        const bool isBgra = (fmt == QImage::Format_RGB32
+                             || fmt == QImage::Format_ARGB32
+                             || fmt == QImage::Format_ARGB32_Premultiplied);
+        const bool isRgba = (fmt == QImage::Format_RGBA8888
+                             || fmt == QImage::Format_RGBA8888_Premultiplied
+                             || fmt == QImage::Format_RGBX8888);
+
+        // Сравниваем именно с закоммиченным GPU-состоянием (m_texSize/m_texBgra):
+        // если предыдущий кадр пропустил commitTextureOperations(), незалитый resize/format не потеряется.
+        const bool needFull = m_forceFull || fullDamage || !m_rhiTex
+                              || imgSize != m_texSize || imgSize != m_desiredSize
+                              || (isBgra != m_texBgra) || surfaceDamage.isEmpty();
+        m_desiredSize = imgSize;
+
+        if (needFull) {
+            m_forceFull = true;
+            m_dirtyAccum = QRegion(image.rect());
+        } else {
+            const double srcX = sourceRect.isValid() ? sourceRect.x() : 0.0;
+            const double srcY = sourceRect.isValid() ? sourceRect.y() : 0.0;
+            const double srcW = (sourceRect.isValid() && sourceRect.width() > 0.0) ? sourceRect.width() : double(imgSize.width());
+            const double srcH = (sourceRect.isValid() && sourceRect.height() > 0.0) ? sourceRect.height() : double(imgSize.height());
+            const double sx = (destSize.width() > 0) ? (srcW / double(destSize.width())) : 1.0;
+            const double sy = (destSize.height() > 0) ? (srcH / double(destSize.height())) : 1.0;
+            auto addScaled = [&](const QRect &sr) {
+                const int x1 = std::max(0, int(std::floor(srcX + sr.left() * sx)) - 1);
+                const int y1 = std::max(0, int(std::floor(srcY + sr.top() * sy)) - 1);
+                const int x2 = std::min(imgSize.width(), int(std::ceil(srcX + (sr.right() + 1) * sx)) + 1);
+                const int y2 = std::min(imgSize.height(), int(std::ceil(srcY + (sr.bottom() + 1) * sy)) + 1);
+                if (x2 > x1 && y2 > y1)
+                    m_dirtyAccum += QRect(x1, y1, x2 - x1, y2 - y1);
+            };
+            if (surfaceDamage.rectCount() > 8) {
+                addScaled(surfaceDamage.boundingRect());
+            } else {
+                for (const QRect &sr : surfaceDamage)
+                    addScaled(sr);
+            }
+            m_dirtyAccum &= image.rect();
+            if (m_dirtyAccum.isEmpty()) {
+                m_forceFull = true;
+                m_dirtyAccum = QRegion(image.rect());
+            } else {
+                if (m_dirtyAccum.rectCount() > 12)
+                    m_dirtyAccum = QRegion(m_dirtyAccum.boundingRect());
+                qint64 dirtyArea = 0;
+                for (const QRect &r : m_dirtyAccum)
+                    dirtyArea += qint64(r.width()) * qint64(r.height());
+                const qint64 fullArea = qint64(imgSize.width()) * qint64(imgSize.height());
+                if (dirtyArea * 10 >= fullArea * 6) {
+                    m_forceFull = true;
+                    m_dirtyAccum = QRegion(image.rect());
+                }
+            }
+        }
+
+        m_pendingUploads.clear();
+        m_pendingUploads.reserve(size_t(std::max(1, m_dirtyAccum.rectCount())));
+        m_pendingBgra = isBgra;
+
+        for (const QRect &r : m_dirtyAccum) {
+            PendingRect pr;
+            pr.rect = r;
+            if (isBgra || isRgba) {
+                const int rowBytes = r.width() * 4;
+                pr.stride = quint32(rowBytes);
+                pr.pixels.resize(rowBytes * r.height());
+                char *dst = pr.pixels.data();
+                for (int y = 0; y < r.height(); ++y) {
+                    const uchar *src = image.constScanLine(r.y() + y) + r.x() * 4;
+                    std::memcpy(dst + size_t(y) * size_t(rowBytes), src, size_t(rowBytes));
+                }
+                pr.isBgra = isBgra;
+            } else {
+                const QImage sub = image.copy(r).convertToFormat(QImage::Format_RGBA8888);
+                pr.stride = quint32(sub.bytesPerLine());
+                pr.pixels = QByteArray(reinterpret_cast<const char *>(sub.constBits()), sub.sizeInBytes());
+                pr.isBgra = false;
+            }
+            m_pendingUploads.push_back(std::move(pr));
+        }
+        m_hasPending = true;
+    }
+
+    void commitTextureOperations(QRhi *rhi, QRhiResourceUpdateBatch *updates) override
+    {
+        if (!rhi || !updates || m_desiredSize.isEmpty())
+            return;
+
+        const bool useBgra = m_pendingBgra && rhi->isTextureFormatSupported(QRhiTexture::BGRA8);
+        const QRhiTexture::Format targetFmt = useBgra ? QRhiTexture::BGRA8 : QRhiTexture::RGBA8;
+
+        if (!m_rhiTex || m_texSize != m_desiredSize || m_texFmt != targetFmt) {
+            delete m_rhiTex;
+            m_rhiTex = rhi->newTexture(targetFmt, m_desiredSize);
+            if (!m_rhiTex || !m_rhiTex->create()) {
+                delete m_rhiTex;
+                m_rhiTex = nullptr;
+                m_texSize = {};
+                m_texFmt = QRhiTexture::UnknownFormat;
+                m_forceFull = true;
+                return;
+            }
+            m_texSize = m_desiredSize;
+            m_texFmt = targetFmt;
+        }
+
+        if (!m_hasPending || m_pendingUploads.empty())
+            return;
+
+        for (auto &pr : m_pendingUploads) {
+            // Если драйвер не поддержал BGRA8, разворачиваем B↔R только внутри грязного прямоугольника.
+            if (pr.isBgra && !useBgra) {
+                uchar *p = reinterpret_cast<uchar *>(pr.pixels.data());
+                const qsizetype count = pr.pixels.size() / 4;
+                for (qsizetype i = 0; i < count; ++i)
+                    std::swap(p[i * 4 + 0], p[i * 4 + 2]);
+            }
+            QRhiTextureSubresourceUploadDescription desc(pr.pixels);
+            desc.setDataStride(pr.stride);
+            desc.setSourceSize(pr.rect.size());
+            desc.setDestinationTopLeft(pr.rect.topLeft());
+            updates->uploadTexture(m_rhiTex, QRhiTextureUploadEntry(0, 0, desc));
+        }
+        m_texBgra = m_pendingBgra;
+        m_pendingUploads.clear();
+        m_dirtyAccum = QRegion();
+        m_forceFull = false;
+        m_hasPending = false;
+    }
+
+private:
+    struct PendingRect {
+        QRect rect;
+        QByteArray pixels;
+        quint32 stride = 0;
+        bool isBgra = false;
+    };
+
+    QRhiTexture *m_rhiTex = nullptr;
+    QSize m_texSize;
+    QSize m_desiredSize;
+    QRhiTexture::Format m_texFmt = QRhiTexture::UnknownFormat;
+    QRegion m_dirtyAccum;
+    std::vector<PendingRect> m_pendingUploads;
+    bool m_texBgra = false;
+    bool m_pendingBgra = false;
+    bool m_forceFull = true;
+    bool m_hasPending = false;
+};
+
+} // namespace
 
 WebSurface::WebSurface(QQuickItem *parent)
     : QWaylandQuickShellSurfaceItem(parent)
@@ -35,13 +221,26 @@ WebSurface::WebSurface(QQuickItem *parent)
             this, &WebSurface::hapticRequested);
     syncRouterMode();
 
-    // новый кадр поверхности — текстуру своего узла грузить заново (solidNode)
+    // новый кадр поверхности — текстуру своего узла обновлять по wl_surface.damage (solidNode)
     connect(this, &QWaylandQuickItem::surfaceChanged, this, [this] {
         disconnect(m_redrawConn);
+        disconnect(m_damageConn);
         m_fresh = true;
+        m_damage = QRegion();
+        m_fullDamage = true;
         resetTouch();
-        if (QWaylandSurface *s = surface())
+        if (QWaylandSurface *s = surface()) {
             m_redrawConn = connect(s, &QWaylandSurface::redraw, this, [this] { m_fresh = true; });
+            m_damageConn = connect(s, &QWaylandSurface::damaged, this, [this](const QRegion &rect) {
+                if (!m_fullDamage) {
+                    if (m_damage.rectCount() > 8)
+                        m_damage = QRegion(m_damage.boundingRect() | rect.boundingRect());
+                    else
+                        m_damage += rect;
+                }
+                m_fresh = true;
+            });
+        }
     });
     connect(this, &QQuickItem::visibleChanged, this, [this] {
         if (!isVisible())
@@ -89,7 +288,8 @@ void WebSurface::setPixel(qreal pixel)
 // fresh — с прошлой загрузки пришёл новый кадр (QWaylandSurface::redraw). Без него текстура остаётся прежней: узел
 // перерисовывают и без нового кадра (контур окна, размер, сглаживание), и каждый раз кадр заново шёл в текстуру —
 // у окна 1560×721 это 4,5 МБ через шину за раз; так же поступает и сам Qt Wayland (newTexture в updatePaintNode)
-static QSGSimpleTextureNode *solidNode(QWaylandQuickItem *item, QSGNode *oldNode, bool &fresh)
+static QSGSimpleTextureNode *solidNode(QWaylandQuickItem *item, QSGNode *oldNode, bool &fresh,
+                                       QRegion &damage, bool &fullDamage)
 {
     if (!item->view() || !item->window())
         return nullptr;
@@ -100,20 +300,27 @@ static QSGSimpleTextureNode *solidNode(QWaylandQuickItem *item, QSGNode *oldNode
     if (image.isNull())
         return nullptr;
     auto *own = dynamic_cast<QSGSimpleTextureNode *>(oldNode);
-    if (!own || !own->ownsTexture()) {   // узел остался от Qt Wayland — свой
+    auto *shmTex = own ? dynamic_cast<ShmRhiTexture *>(own->texture()) : nullptr;
+    if (!own || !own->ownsTexture() || !shmTex) {   // узел остался от Qt Wayland — свой с постоянной QRhiTexture
         delete oldNode;
         own = new QSGSimpleTextureNode;
+        shmTex = new ShmRhiTexture;
+        own->setTexture(shmTex);
         own->setOwnsTexture(true);
         fresh = true;
+        fullDamage = true;
     }
-    if (fresh || !own->texture()) {
-        own->setTexture(item->window()->createTextureFromImage(image));
+    const QRectF source = item->surface() ? item->surface()->sourceGeometry() : QRectF();
+    if (fresh) {
+        const QSize destSize = item->surface() ? item->surface()->destinationSize() : QSize();
+        shmTex->stageImage(image, damage, fullDamage, destSize, source);
         fresh = false;
+        fullDamage = false;
+        damage = QRegion();
     }
     own->setFiltering(item->smooth() ? QSGTexture::Linear : QSGTexture::Nearest);
     own->setRect(QRectF(0, 0, item->width(), item->height()));
     // видимая часть кадра (wp_viewport: буфер у Wine больше окна)
-    const QRectF source = item->surface() ? item->surface()->sourceGeometry() : QRectF();
     own->setSourceRect(source.isValid() ? source : QRectF(0, 0, image.width(), image.height()));
     return own;
 }
@@ -128,6 +335,15 @@ SolidSubsurface::SolidSubsurface(QWaylandSurface *surface, QQuickItem *parent)
     connect(surface, SIGNAL(subsurfacePositionChanged(QPoint)), this, SLOT(handleSubsurfacePosition(QPoint)));
     connect(surface, &QObject::destroyed, this, &QObject::deleteLater);
     connect(surface, &QWaylandSurface::redraw, this, [this] { m_fresh = true; });
+    connect(surface, &QWaylandSurface::damaged, this, [this](const QRegion &rect) {
+        if (!m_fullDamage) {
+            if (m_damage.rectCount() > 8)
+                m_damage = QRegion(m_damage.boundingRect() | rect.boundingRect());
+            else
+                m_damage += rect;
+        }
+        m_fresh = true;
+    });
 }
 
 void SolidSubsurface::handleSubsurfaceAdded(QWaylandSurface *child)
@@ -154,7 +370,7 @@ void SolidSubsurface::mousePressEvent(QMouseEvent *event)
 
 QSGNode *SolidSubsurface::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data)
 {
-    if (QSGSimpleTextureNode *node = solidNode(this, oldNode, m_fresh)) {
+    if (QSGSimpleTextureNode *node = solidNode(this, oldNode, m_fresh, m_damage, m_fullDamage)) {
         cutToOutline(node, QRectF(), 0, QRectF(0, 0, width(), height()), 0, true);
         return node;
     }
@@ -172,11 +388,19 @@ void WebSurface::syncRouterMode()
     using Mode = naomi::touch::ClientTouchRouter::Mode;
     if (m_touchMode == QLatin1String("native"))
         m_touchRouter->setMode(Mode::NativeWaylandTouch);
-    else if (m_touchMode == QLatin1String("pointer") || m_touchToPointer)
+    else if (m_touchMode == QLatin1String("pointer-no-fling"))
+        m_touchRouter->setMode(Mode::PointerShimNoFling);
+    else if (m_touchMode == QLatin1String("pointer"))
+        m_touchRouter->setMode(Mode::KineticPointerShim);
+    else if (m_touchModeExplicit)
+        m_touchRouter->setMode(Mode::Auto);
+    else if (m_touchToPointer)
         m_touchRouter->setMode(Mode::KineticPointerShim);
     else
         m_touchRouter->setMode(Mode::Auto);
-    m_touchRouter->setPointerFrames(m_pointerFrames || m_touchToPointer || m_touchMode == QLatin1String("pointer"));
+    m_touchRouter->setPointerFrames(m_pointerFrames || m_touchToPointer
+                                    || m_touchMode == QLatin1String("pointer")
+                                    || m_touchMode == QLatin1String("pointer-no-fling"));
     m_touchRouter->setScrollSpeedPercent(m_touchScrollSpeed);
 }
 
@@ -187,17 +411,21 @@ void WebSurface::setTouchToPointer(bool enabled)
     m_touchToPointer = enabled;
     setAcceptTouchEvents(true);
     syncRouterMode();
-    if (!m_touchToPointer && m_touchMode != QLatin1String("pointer"))
+    if (!m_touchToPointer && m_touchMode != QLatin1String("pointer") && m_touchMode != QLatin1String("pointer-no-fling"))
         resetTouch();
     emit touchToPointerChanged();
 }
 
 void WebSurface::setTouchMode(const QString &mode)
 {
-    const QString norm = (mode == QLatin1String("native") || mode == QLatin1String("pointer"))
+    const QString norm = (mode == QLatin1String("native")
+                          || mode == QLatin1String("pointer")
+                          || mode == QLatin1String("pointer-no-fling"))
                              ? mode
                              : QStringLiteral("auto");
-    if (m_touchMode == norm)
+    const bool wasExplicit = m_touchModeExplicit;
+    m_touchModeExplicit = true;
+    if (m_touchMode == norm && wasExplicit)
         return;
     m_touchMode = norm;
     syncRouterMode();
@@ -236,8 +464,11 @@ void WebSurface::sendPointerFrame(QInputEvent *event)
 
 void WebSurface::mousePressEvent(QMouseEvent *event)
 {
+    const bool pointerRouted = m_touchToPointer
+                               || m_touchMode == QLatin1String("pointer")
+                               || m_touchMode == QLatin1String("pointer-no-fling");
     if (event->source() != Qt::MouseEventNotSynthesized
-        && m_touchRouter && (m_touchRouter->isTouchActive() || m_touchToPointer || m_touchMode == QLatin1String("pointer"))) {
+        && m_touchRouter && (m_touchRouter->isTouchActive() || pointerRouted)) {
         event->accept();
         return;
     }
@@ -251,8 +482,11 @@ void WebSurface::mousePressEvent(QMouseEvent *event)
 
 void WebSurface::mouseMoveEvent(QMouseEvent *event)
 {
+    const bool pointerRouted = m_touchToPointer
+                               || m_touchMode == QLatin1String("pointer")
+                               || m_touchMode == QLatin1String("pointer-no-fling");
     if (event->source() != Qt::MouseEventNotSynthesized
-        && m_touchRouter && (m_touchRouter->isTouchActive() || m_touchToPointer || m_touchMode == QLatin1String("pointer"))) {
+        && m_touchRouter && (m_touchRouter->isTouchActive() || pointerRouted)) {
         event->accept();
         return;
     }
@@ -262,8 +496,11 @@ void WebSurface::mouseMoveEvent(QMouseEvent *event)
 
 void WebSurface::mouseReleaseEvent(QMouseEvent *event)
 {
+    const bool pointerRouted = m_touchToPointer
+                               || m_touchMode == QLatin1String("pointer")
+                               || m_touchMode == QLatin1String("pointer-no-fling");
     if (event->source() != Qt::MouseEventNotSynthesized
-        && m_touchRouter && (m_touchRouter->isTouchActive() || m_touchToPointer || m_touchMode == QLatin1String("pointer"))) {
+        && m_touchRouter && (m_touchRouter->isTouchActive() || pointerRouted)) {
         event->accept();
         return;
     }
@@ -330,7 +567,7 @@ void WebSurface::setOpaque(bool opaque)
 QSGNode *WebSurface::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data)
 {
     if (m_opaque) {
-        if (QSGSimpleTextureNode *own = solidNode(this, oldNode, m_fresh)) {
+        if (QSGSimpleTextureNode *own = solidNode(this, oldNode, m_fresh, m_damage, m_fullDamage)) {
             cutToOutline(own, m_outline, m_corner, QRectF(0, 0, width(), height()), m_pixel, true);
             return own;
         }

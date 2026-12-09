@@ -14,6 +14,7 @@ Item {
     signal openSettingsRequested()
     signal openQuickSettingsRequested()
     signal openDrawerRequested()
+    signal openSpotlightRequested()
 
     function formatHoursMinutes(d) {
         let h = d.getHours()
@@ -46,16 +47,22 @@ Item {
     readonly property int thermalLevel: naomiPhone.available ? (naomiPhone.perf.thermalLevel || 0) : 0
     readonly property bool hasMedia: naomiTabletBridge ? naomiTabletBridge.hasMedia : false
 
-    // Свайп вверх по свободному фону дома открывает каталог всех приложений
+    // Свайп вверх по фону дома -> Каталог приложений; свайп вниз (ниже StatusBar) -> OmniSpotlight
     DragHandler {
         target: null
         xAxis.enabled: false
         property real startY: 0
+        property bool validStart: false
         onActiveChanged: {
             if (active) {
                 startY = centroid.position.y
-            } else if (startY - centroid.position.y > 72) {
-                home.openDrawerRequested()
+                validStart = (startY >= ThemePriliv.statusBarHeight + 8)
+            } else if (validStart && !(typeof naomiGesture !== "undefined" && naomiGesture && naomiGesture.active)) {
+                const dy = centroid.position.y - startY
+                if (dy < -72)
+                    home.openDrawerRequested()
+                else if (dy > 72)
+                    home.openSpotlightRequested()
             }
         }
     }
@@ -453,6 +460,56 @@ Item {
                             naomiHaptics.tap(10)
                         home.openSettingsRequested()
                     }
+                }
+            }
+        }
+
+        // Компактная строка быстрого поиска OmniSpotlight на главном экране
+        Item {
+            width: parent.width
+            height: 52
+            scale: spotCardTap.pressed ? 0.985 : 1.0
+            Behavior on scale {
+                enabled: !ThemePriliv.reducedMotion
+                NumberAnimation { duration: 100 }
+            }
+
+            PrilivSurface {
+                anchors.fill: parent
+                radius: 20
+                fillColor: spotCardTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.glassCard
+                borderColor: ThemePriliv.rimColor
+            }
+
+            Row {
+                anchors.fill: parent
+                anchors.leftMargin: 18
+                anchors.rightMargin: 18
+                spacing: 12
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "search"
+                    font.family: ThemePriliv.fontIcons
+                    font.pixelSize: 22
+                    color: ThemePriliv.accent
+                }
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width - 44
+                    elide: Text.ElideRight
+                    text: "Поиск приложений, файлов, 144 Гц, калькулятор…"
+                    font.family: ThemePriliv.fontBody
+                    font.pixelSize: 15
+                    color: ThemePriliv.textSecondary
+                }
+            }
+
+            TapHandler {
+                id: spotCardTap
+                onTapped: {
+                    if (typeof naomiHaptics !== "undefined" && naomiHaptics)
+                        naomiHaptics.tap(10)
+                    home.openSpotlightRequested()
                 }
             }
         }

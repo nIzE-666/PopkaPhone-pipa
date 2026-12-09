@@ -9,8 +9,10 @@ import Naomi.Ui
 Item {
     id: root
     property bool tablet: false
+    property Item dragReferenceItem: null
     property alias langs: conf.langs    // ru-en | ru | en
     property alias style: conf.style    // priliv | amber | cyber | oled
+    property alias floatingMode: conf.floatingMode
     readonly property bool bothLangs: langs !== "ru" && langs !== "en"
     property string lang: "ru"          // ru | en
     property string userLang: "ru"      // язык, выбранный переключателем в обычном поле
@@ -20,7 +22,8 @@ Item {
         location: StandardPaths.writableLocation(StandardPaths.GenericConfigLocation) + "/naomi/keyboard.ini"
         category: "keyboard"
         property string langs: "ru-en"
-        property string style: root.tablet ? "priliv" : "amber"
+        property string style: (typeof naomiTablet !== "undefined" && naomiTablet) ? "priliv" : "amber"
+        property bool floatingMode: false
     }
     onLangsChanged: if (!bothLangs) {
         userLang = lang = langs   // один язык — сразу он
@@ -31,6 +34,8 @@ Item {
     property bool more: false           // вторая страница знаков (#+=)
     property int shift: 0               // 0 — строчные, 1 — одна заглавная, 2 — капс
     signal hideRequested()
+    signal barDragDelta(real dx, real dy)
+    signal barDragReleased(real vy)
 
     // тактильные темы клавиатуры (переключаются прямо с верхней полосы)
     readonly property var styleOrder: ["priliv", "amber", "cyber", "oled"]
@@ -195,15 +200,15 @@ Item {
     readonly property int openMs: 320
     readonly property int closeMs: 280
 
-    readonly property real s: tablet ? Math.min(width / 1125, 0.42) : width / 1125
-    readonly property real edge: tablet ? 12 : 0
+    readonly property real s: tablet ? Math.min(width / 1125, floatingMode ? 0.34 : 0.42) : width / 1125
+    readonly property real edge: tablet ? (floatingMode ? 8 : 12) : 0
     readonly property color pressedColor: pal.downBg
-    readonly property real keyGap: tablet ? 7 : 14 * s
+    readonly property real keyGap: tablet ? (floatingMode ? 4 : 7) : 14 * s
     readonly property real unit: (width - 2 * edge + keyGap) / 11   // шаг клавиши: русский ряд — 11 букв
-    readonly property real keyH: tablet ? Math.max(46, 130 * s) : 130 * s
-    readonly property real keyRadius: tablet ? 10 : 15 * s
-    readonly property real gap: tablet ? 8 : 33 * s
-    readonly property real barH: tablet ? 54 : 42
+    readonly property real keyH: tablet ? Math.max(floatingMode ? 40 : 46, 130 * s) : 130 * s
+    readonly property real keyRadius: tablet ? (floatingMode ? 8 : 10) : 15 * s
+    readonly property real gap: tablet ? (floatingMode ? 5 : 8) : 33 * s
+    readonly property real barH: tablet ? (floatingMode ? 44 : 54) : 42
     readonly property real topPad: barH + (tablet ? 8 : 14 * s)
     readonly property real keysBottom: topPad + 4 * keyH + 3 * gap
     readonly property real touchLift: tablet ? 0 : 31 * s
@@ -707,9 +712,9 @@ Item {
             GradientStop { position: 0.0; color: root.pal.deckTop }
             GradientStop { position: 1.0; color: root.pal.deckBot }
         }
-        // ровные нижние углы у края экрана
+        // ровные нижние углы у края экрана (в плавающем компактном режиме все 4 угла скруглены)
         Rectangle {
-            visible: root.tablet
+            visible: root.tablet && !root.floatingMode
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottom: parent.bottom
@@ -742,16 +747,64 @@ Item {
             anchors.fill: parent
             visible: !root.voiceBusy
 
+            // Тонкая ручка перетаскивания сверху в плавающем режиме
+            Rectangle {
+                visible: root.floatingMode
+                anchors.top: parent.top
+                anchors.topMargin: -4
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: 44
+                height: 3.5
+                radius: 2
+                color: root.pal.pillBorder
+            }
+
+            // Свайп вниз по полосе скрывает клавиатуру; в плавающем режиме тянет её по экрану
+            // Координаты считаем относительно dragReferenceItem (родителя KeyboardPanel),
+            // чтобы при повороте сцены на 90°/270° оси X/Y никогда не инвертировались.
+            DragHandler {
+                id: topBarDrag
+                enabled: root.tablet
+                target: null
+                dragThreshold: 10
+                property real startX: 0
+                property real startY: 0
+                property real lastY: 0
+                property real lastMs: 0
+                property real vy: 0
+                onActiveChanged: {
+                    if (active) {
+                        const p = topBar.mapToItem(root.dragReferenceItem, centroid.position.x, centroid.position.y)
+                        startX = p.x; startY = p.y; lastY = p.y; lastMs = Date.now(); vy = 0
+                    } else {
+                        root.barDragReleased(vy)
+                    }
+                }
+                onCentroidChanged: {
+                    if (!active) return
+                    const p = topBar.mapToItem(root.dragReferenceItem, centroid.position.x, centroid.position.y)
+                    const now = Date.now()
+                    const dt = Math.max(0.008, (now - lastMs) / 1000.0)
+                    vy = (p.y - lastY) / dt
+                    lastY = p.y; lastMs = now
+                    root.barDragDelta(p.x - startX, p.y - startY)
+                    if (root.floatingMode) {
+                        startX = p.x
+                        startY = p.y
+                    }
+                }
+            }
+
             // Слева: переключение языка и сдвиг курсора
             Row {
                 anchors.left: parent.left
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: 6
+                spacing: root.floatingMode ? 4 : 6
 
                 Rectangle {
                     visible: root.bothLangs
                     height: 32
-                    width: langRow.implicitWidth + 18
+                    width: langRow.implicitWidth + (root.floatingMode ? 12 : 18)
                     radius: 9
                     color: langTap.pressed ? root.pal.pillDown : root.pal.pillBg
                     border.width: 1
@@ -759,8 +812,9 @@ Item {
                     Row {
                         id: langRow
                         anchors.centerIn: parent
-                        spacing: 5
+                        spacing: 4
                         Text {
+                            visible: !root.floatingMode
                             text: "language"
                             font.family: "Material Symbols Rounded"
                             font.pixelSize: 16
@@ -790,8 +844,8 @@ Item {
 
                 Rectangle {
                     visible: root.tablet
-                    height: 38
-                    width: 40
+                    height: root.floatingMode ? 32 : 38
+                    width: root.floatingMode ? 32 : 40
                     radius: 10
                     color: leftTap.pressed ? root.pal.pillDown : root.pal.pillBg
                     border.width: 1
@@ -812,8 +866,8 @@ Item {
 
                 Rectangle {
                     visible: root.tablet
-                    height: 38
-                    width: 40
+                    height: root.floatingMode ? 32 : 38
+                    width: root.floatingMode ? 32 : 40
                     radius: 10
                     color: rightTap.pressed ? root.pal.pillDown : root.pal.pillBg
                     border.width: 1
@@ -833,39 +887,71 @@ Item {
                 }
             }
 
-            // По центру: переключатель стиля клавиатуры (Прилив / Amber / Neon / Stealth)
-            Rectangle {
+            // По центру: переключатель стиля + кнопка компактной плавающей клавиатуры
+            Row {
                 anchors.centerIn: parent
-                height: root.tablet ? 38 : 32
-                width: themeRow.implicitWidth + 22
-                radius: 19
-                color: themeTap.pressed ? root.pal.pillDown : root.pal.pillBg
-                border.width: 1
-                border.color: root.pal.pillBorder
-                Row {
-                    id: themeRow
-                    anchors.centerIn: parent
-                    spacing: 6
-                    Rectangle {
-                        width: 8
-                        height: 8
-                        radius: 4
-                        color: root.pal.dot
-                        anchors.verticalCenter: parent.verticalCenter
+                spacing: root.floatingMode ? 4 : 6
+
+                Rectangle {
+                    height: root.tablet ? (root.floatingMode ? 32 : 38) : 32
+                    width: themeRow.implicitWidth + (root.floatingMode ? 14 : 22)
+                    radius: height / 2
+                    color: themeTap.pressed ? root.pal.pillDown : root.pal.pillBg
+                    border.width: 1
+                    border.color: root.pal.pillBorder
+                    Row {
+                        id: themeRow
+                        anchors.centerIn: parent
+                        spacing: 6
+                        Rectangle {
+                            width: 8
+                            height: 8
+                            radius: 4
+                            color: root.pal.dot
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            visible: !root.floatingMode
+                            text: root.pal.name
+                            font.family: Theme.sans
+                            font.pixelSize: 12
+                            font.weight: Font.Medium
+                            color: root.pal.fgSub
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
                     }
-                    Text {
-                        text: root.pal.name
-                        font.family: Theme.sans
-                        font.pixelSize: 12
-                        font.weight: Font.Medium
-                        color: root.pal.fgSub
-                        anchors.verticalCenter: parent.verticalCenter
+                    TapHandler {
+                        id: themeTap
+                        margin: 5
+                        onTapped: root.cycleStyle()
                     }
                 }
-                TapHandler {
-                    id: themeTap
-                    margin: 5
-                    onTapped: root.cycleStyle()
+
+                Rectangle {
+                    visible: root.tablet
+                    height: root.floatingMode ? 32 : 38
+                    width: root.floatingMode ? 34 : 40
+                    radius: 10
+                    color: floatKbTap.pressed ? root.pal.pillDown
+                         : root.floatingMode ? root.pal.accentSoft : root.pal.pillBg
+                    border.width: 1
+                    border.color: root.floatingMode ? root.pal.accentBorder : root.pal.pillBorder
+                    Text {
+                        anchors.centerIn: parent
+                        text: root.floatingMode ? "dock_to_bottom" : "picture_in_picture_alt"
+                        font.family: "Material Symbols Rounded"
+                        font.pixelSize: 18
+                        color: root.floatingMode ? root.pal.accent : root.pal.fgSub
+                    }
+                    TapHandler {
+                        id: floatKbTap
+                        margin: 5
+                        onTapped: {
+                            if (typeof naomiHaptics !== "undefined" && naomiHaptics)
+                                naomiHaptics.tap(10)
+                            root.floatingMode = !root.floatingMode
+                        }
+                    }
                 }
             }
 
@@ -873,12 +959,12 @@ Item {
             Row {
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: 6
+                spacing: root.floatingMode ? 4 : 6
 
                 Rectangle {
                     visible: root.canUndoVoice
-                    height: root.tablet ? 38 : 32
-                    width: undoRow.implicitWidth + 18
+                    height: root.tablet ? (root.floatingMode ? 32 : 38) : 32
+                    width: root.floatingMode ? 32 : (undoRow.implicitWidth + 18)
                     radius: 10
                     color: undoTap.pressed ? root.pal.pillDown : root.pal.pillBg
                     border.width: 1
@@ -895,7 +981,7 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                         }
                         Text {
-                            visible: root.tablet
+                            visible: root.tablet && !root.floatingMode
                             text: "Отмена"
                             font.family: Theme.sans
                             font.pixelSize: 12
@@ -913,8 +999,8 @@ Item {
 
                 Rectangle {
                     visible: root.tablet
-                    height: 38
-                    width: 42
+                    height: root.floatingMode ? 32 : 38
+                    width: root.floatingMode ? 34 : 42
                     radius: 10
                     color: pasteTap.pressed ? root.pal.pillDown : root.pal.pillBg
                     border.width: 1
@@ -941,8 +1027,8 @@ Item {
 
                 // Кнопка офлайн голосового ввода RU+EN
                 Rectangle {
-                    height: root.tablet ? 38 : 32
-                    width: micRow.implicitWidth + (root.tablet ? 22 : 14)
+                    height: root.tablet ? (root.floatingMode ? 32 : 38) : 32
+                    width: root.floatingMode ? 34 : (micRow.implicitWidth + (root.tablet ? 22 : 14))
                     radius: 10
                     color: micTap.pressed ? root.pal.downBg : root.pal.accentSoft
                     border.width: 1
@@ -961,7 +1047,7 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                         }
                         Text {
-                            visible: root.tablet
+                            visible: root.tablet && !root.floatingMode
                             text: "Голос"
                             font.family: Theme.sans
                             font.pixelSize: 13
@@ -983,8 +1069,8 @@ Item {
                 }
 
                 Rectangle {
-                    height: root.tablet ? 38 : 32
-                    width: root.tablet ? 42 : 36
+                    height: root.tablet ? (root.floatingMode ? 32 : 38) : 32
+                    width: root.floatingMode ? 34 : (root.tablet ? 42 : 36)
                     radius: 10
                     color: hideTap.pressed ? root.pal.pillDown : root.pal.pillBg
                     border.width: 1

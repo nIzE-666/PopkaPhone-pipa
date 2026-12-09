@@ -95,6 +95,7 @@ bool DeskShot::take(const QRectF &area)
 {
     if (m_busy)
         return false;
+    m_ephemeralOcr = false;
     // Имя: «Скриншот 2026-11-18 в 07.53.56.png»; два в одну секунду — второй с номером «(2)»
     const QString dir = folder();
     m_folderCreated = !QDir(dir).exists();
@@ -140,6 +141,41 @@ bool DeskShot::take(const QRectF &area)
     return true;
 }
 
+bool DeskShot::takeTempOcr(const QRectF &area)
+{
+    if (m_busy)
+        return false;
+    m_ephemeralOcr = true;
+    m_folderCreated = false;
+    m_path = QStringLiteral("/tmp/naomi-ocr-%1.png").arg(++m_serial);
+
+    const double s = m_desk->pixelScale();
+    const QSize frame = m_desk->pixelSize();
+    QRect px(QPoint(), frame);
+    if (!area.isEmpty()) {
+        const int x0 = int(std::lround(area.left() * s)), y0 = int(std::lround(area.top() * s));
+        const int x1 = int(std::lround(area.right() * s)), y1 = int(std::lround(area.bottom() * s));
+        px = QRect(x0, y0, x1 - x0, y1 - y0).intersected(px);
+    }
+    if (px.isEmpty()) {
+        m_ephemeralOcr = false;
+        fail(QStringLiteral("пустая область"));
+        return true;
+    }
+    m_thumbPixels = QSize(1, 1);
+    m_thumbSize = QSizeF(1, 1);
+
+    setBusy(true);
+    m_waiting = true;
+    m_timeout.start();
+    if (!m_desk->captureNext(px, [this](QImage image) { captured(std::move(image)); })) {
+        m_ephemeralOcr = false;
+        fail(QStringLiteral("стол сейчас не показывают"));
+        return true;
+    }
+    return true;
+}
+
 // Кадр стола взят (поток интерфейса, сразу после кадра): PNG и миниатюра — своим потоком, стол не ждёт
 void DeskShot::captured(QImage image)
 {
@@ -153,13 +189,14 @@ void DeskShot::captured(QImage image)
     }
     if (m_writer.joinable())
         m_writer.join();
-    m_writer = std::thread([this, image = std::move(image), path = m_path, thumbPixels = m_thumbPixels]() mutable {
+    m_writer = std::thread([this, image = std::move(image), path = m_path, thumbPixels = m_thumbPixels,
+                            ephemeral = m_ephemeralOcr]() mutable {
         QElapsedTimer t;
         t.start();
         // строки снизу вверх (как у GL) — перевернуть; стол непрозрачен: PNG без альфы
         const QImage rgb = image.flipped(Qt::Vertical).convertToFormat(QImage::Format_RGB32);
         image = QImage();
-        QImage thumb = rgb.scaled(thumbPixels, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);   // усреднение
+        QImage thumb = ephemeral ? QImage() : rgb.scaled(thumbPixels, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
         const qint64 thumbMs = t.elapsed();
         const int slash = path.lastIndexOf('/');
         const QString part = path.left(slash + 1) + '.' + path.mid(slash + 1) + QStringLiteral(".part");
@@ -171,8 +208,9 @@ void DeskShot::captured(QImage image)
             QFile::remove(part);
         qCInfo(lcDeskShot, "скриншот %s: %dx%d, миниатюра %lld мс, всё %lld мс", ok ? "сохранён" : "НЕ сохранён",
                rgb.width(), rgb.height(), thumbMs, t.elapsed());
-        QMetaObject::invokeMethod(this, [this, ok, thumb = std::move(thumb), full = ok ? rgb : QImage()]() mutable {
-            if (ok && !full.isNull())
+        QMetaObject::invokeMethod(this, [this, ok, ephemeral, thumb = std::move(thumb),
+                                         full = (ok && !ephemeral) ? rgb : QImage()]() mutable {
+            if (ok && !ephemeral && !full.isNull())
                 if (QClipboard *cb = QGuiApplication::clipboard())
                     cb->setImage(full);
             finish(ok, std::move(thumb));
@@ -184,8 +222,15 @@ void DeskShot::finish(bool ok, QImage thumb)
 {
     if (m_writer.joinable())
         m_writer.join();
+    const bool ephemeral = m_ephemeralOcr;
+    m_ephemeralOcr = false;
     if (!ok) {
         fail(QStringLiteral("не удалось записать файл"));
+        return;
+    }
+    if (ephemeral) {
+        setBusy(false);
+        emit ocrReady(m_path);
         return;
     }
     const QString id = QString::number(++m_serial);
@@ -199,6 +244,7 @@ void DeskShot::fail(const QString &why)
 {
     qCWarning(lcDeskShot, "скриншот не получился: %s", qPrintable(why));
     m_waiting = false;
+    m_ephemeralOcr = false;
     m_timeout.stop();
     setBusy(false);
     emit failed(why);

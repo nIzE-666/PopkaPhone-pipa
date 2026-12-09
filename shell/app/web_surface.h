@@ -6,6 +6,7 @@
 
 #include <QMetaObject>
 #include <QRectF>
+#include <QRegion>
 #include <QString>
 #include <QWaylandQuickShellSurfaceItem>
 
@@ -33,6 +34,8 @@ protected:
 
 private:
     bool m_fresh = true;   // пришёл новый кадр — текстуру грузить заново (solidNode)
+    QRegion m_damage;
+    bool m_fullDamage = true;
 };
 
 // принимает от Qt Wayland вложенные слои элемента (QWaylandQuickItem::subsurfaceHandler) и заводит на них SolidSubsurface
@@ -118,9 +121,13 @@ private:
     qreal m_pixel = 0;
     bool m_opaque = false;
     bool m_fresh = true;   // пришёл новый кадр — текстуру грузить заново (solidNode)
+    QRegion m_damage;
+    bool m_fullDamage = true;
     QMetaObject::Connection m_redrawConn;
+    QMetaObject::Connection m_damageConn;
     bool m_pointerFrames = false;
     bool m_touchToPointer = false;
+    bool m_touchModeExplicit = false;
     QString m_touchMode = QStringLiteral("auto");
     int m_touchScrollSpeed = 100;
     std::unique_ptr<naomi::touch::ClientTouchRouter> m_touchRouter;

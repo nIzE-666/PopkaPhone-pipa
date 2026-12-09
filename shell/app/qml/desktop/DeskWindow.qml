@@ -33,7 +33,7 @@ Item {
     signal closed()          // окно ушло — его можно уничтожить
 
     readonly property int barH: chromeless ? 0 : DeskStyle.webBarH
-    readonly property real corner: chromeless ? 0 : DeskStyle.corner(width, height)
+    readonly property real corner: (chromeless || (tabletHosted && maximized)) ? 0 : DeskStyle.corner(width, height)
     property rect normal                     // где было до «развернуть»
 
     function activate() { activated() }
@@ -95,12 +95,20 @@ Item {
     onOpacityChanged: if (closing && opacity === 0) closed()
 
     // ---------- фон: контур окна ----------
-    Shape {
-        preferredRendererType: Shape.CurveRenderer
-        ShapePath {
-            fillColor: DeskStyle.bg
-            strokeColor: "transparent"
-            PathPolyline { path: DeskStyle.outline(0, 0, win.width, win.height, win.corner) }
+    Rectangle {
+        anchors.fill: parent
+        color: DeskStyle.bg
+        visible: win.corner <= 0
+    }
+    Loader {
+        active: win.corner > 0
+        sourceComponent: Shape {
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                fillColor: DeskStyle.bg
+                strokeColor: "transparent"
+                PathPolyline { path: DeskStyle.outline(0, 0, win.width, win.height, win.corner) }
+            }
         }
     }
 
@@ -163,15 +171,17 @@ Item {
     }
 
     // рамка — поверх содержимого: его ничто не закроет
-    Shape {
+    Loader {
         z: 999
-        visible: !win.chromeless
-        preferredRendererType: Shape.CurveRenderer
-        ShapePath {
-            fillColor: "transparent"
-            strokeColor: DeskStyle.amberA(DeskStyle.line)
-            strokeWidth: 1
-            PathPolyline { path: DeskStyle.outline(0.5, 0.5, win.width - 1, win.height - 1, win.corner - 0.5) }
+        active: !win.chromeless && win.corner > 0
+        sourceComponent: Shape {
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                fillColor: "transparent"
+                strokeColor: DeskStyle.amberA(DeskStyle.line)
+                strokeWidth: 1
+                PathPolyline { path: DeskStyle.outline(0.5, 0.5, win.width - 1, win.height - 1, win.corner - 0.5) }
+            }
         }
     }
 

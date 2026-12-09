@@ -42,8 +42,20 @@ DisplayStats::DisplayStats(QObject *parent)
     if (!m_snapshot)
         return;  // не eglfs_naomi (например, запуск на Mac) — цифр нет
     m_snapshot(&m_s);
-    if (m_s.refreshHz > 0)
+    if (m_s.refreshHz > 0) {
         m_targetRefreshHz = qRound(m_s.refreshHz);
+        m_baseRefreshHz = m_targetRefreshHz;
+    }
+    if (profile.tablet && m_setRefresh) {
+        const int savedHz = QSettings("naomi", "shell").value("display/refreshHz", 0).toInt();
+        if (savedHz >= 48 && savedHz <= 144) {
+            m_baseRefreshHz = savedHz;
+            if (m_setRefresh(savedHz)) {
+                m_targetRefreshHz = savedHz;
+                m_s.refreshHz = double(savedHz);
+            }
+        }
+    }
     connect(&m_timer, &QTimer::timeout, this, [this] {
         m_snapshot(&m_s);
         if (m_targetRefreshHz <= 0 && m_s.refreshHz > 0)
@@ -139,11 +151,54 @@ bool DisplayStats::setRefresh(int hz)
 {
     if (!m_setRefresh || !m_setRefresh(hz))
         return false;
+    m_baseRefreshHz = hz;
+    m_appOverrideHz = 0;
+    m_targetRefreshHz = hz;
+    m_s.refreshHz = double(hz);
+    if (DeviceProfile::current().tablet && hz >= 48)
+        QSettings("naomi", "shell").setValue("display/refreshHz", hz);
+    emit changed();
+    for (QWindow *w : QGuiApplication::topLevelWindows()) {
+        if (w)
+            w->requestUpdate();
+    }
+    return true;
+}
+
+bool DisplayStats::setAppRefreshOverride(int hz)
+{
+    if (!m_setRefresh)
+        return false;
+    if (hz <= 0) {
+        if (m_appOverrideHz <= 0)
+            return true;
+        const int restoreHz = m_baseRefreshHz > 0 ? m_baseRefreshHz : 120;
+        m_appOverrideHz = 0;
+        if (!m_setRefresh(restoreHz))
+            return false;
+        m_targetRefreshHz = restoreHz;
+        m_s.refreshHz = double(restoreHz);
+        emit changed();
+        for (QWindow *w : QGuiApplication::topLevelWindows()) {
+            if (w)
+                w->requestUpdate();
+        }
+        return true;
+    }
+    if (m_appOverrideHz == hz)
+        return true;
+    if (m_baseRefreshHz <= 0)
+        m_baseRefreshHz = m_targetRefreshHz > 0 ? m_targetRefreshHz : qRound(m_s.refreshHz);
+    if (!m_setRefresh(hz))
+        return false;
+    m_appOverrideHz = hz;
     m_targetRefreshHz = hz;
     m_s.refreshHz = double(hz);
     emit changed();
-    if (auto *window = qobject_cast<QQuickWindow *>(QGuiApplication::focusWindow()))
-        window->update();
+    for (QWindow *w : QGuiApplication::topLevelWindows()) {
+        if (w)
+            w->requestUpdate();
+    }
     return true;
 }
 

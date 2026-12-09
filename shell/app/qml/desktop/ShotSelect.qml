@@ -9,16 +9,20 @@ import QtQuick
 MouseArea {
     id: sel
     property bool selecting: false
+    property bool ocrMode: false
     signal taken(rect area)
-    function begin() {
+    signal takenOcr(rect area)
+    function begin(withOcr) {
         pulling = false
+        ocrMode = withOcr === true
         selecting = true
-        console.info("скриншот области: прицел")
+        console.info("скриншот области: прицел", ocrMode ? "(OCR)" : "")
     }
     function cancel() {
         if (!selecting)
             return
         pulling = false
+        ocrMode = false
         selecting = false
         console.info("скриншот области: отменён")
     }
@@ -58,8 +62,13 @@ MouseArea {
         if (box.width < minSize || box.height < minSize)
             return   // случайный щелчок: рамки нет, прицел остаётся
         const area = box
+        const isOcr = ocrMode
+        ocrMode = false
         selecting = false
-        taken(area)
+        if (isOcr)
+            takenOcr(area)
+        else
+            taken(area)
     }
 
     // Рамка — в пикселях кадра (то же округление, что у снимка: round(x·s)): каждая сторона — ровно один пиксель
@@ -82,5 +91,62 @@ MouseArea {
         Edge { x: sel.px0 / sel.s; y: (sel.py1 - 1) / sel.s; width: (sel.px1 - sel.px0) / sel.s; height: 1 / sel.s }
         Edge { x: sel.px0 / sel.s; y: sel.py0 / sel.s; width: 1 / sel.s; height: (sel.py1 - sel.py0) / sel.s }
         Edge { x: (sel.px1 - 1) / sel.s; y: sel.py0 / sel.s; width: 1 / sel.s; height: (sel.py1 - sel.py0) / sel.s }
+    }
+
+    // Компактная верхняя панель режима: Снимок / Screen Lens OCR / Отмена
+    Rectangle {
+        visible: sel.selecting && !sel.pulling
+        anchors.top: parent.top
+        anchors.topMargin: 24
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: barRow.implicitWidth + 24
+        height: 48
+        radius: 18
+        color: "#E614203A"
+        border.width: 1
+        border.color: sel.ocrMode ? "#9CDBFF" : "#536784"
+        z: 10
+
+        Row {
+            id: barRow
+            anchors.centerIn: parent
+            spacing: 8
+
+            Rectangle {
+                height: 36; width: 108; radius: 12
+                color: !sel.ocrMode ? "#B7A7FF" : "#243554"
+                Text {
+                    anchors.centerIn: parent
+                    text: "Снимок"
+                    font.pixelSize: 13; font.weight: Font.Bold
+                    color: !sel.ocrMode ? "#181334" : "#F3F6FF"
+                }
+                MouseArea { anchors.fill: parent; onClicked: sel.ocrMode = false }
+            }
+
+            Rectangle {
+                height: 36; width: 132; radius: 12
+                color: sel.ocrMode ? "#9CDBFF" : "#243554"
+                Text {
+                    anchors.centerIn: parent
+                    text: "Screen Lens OCR"
+                    font.pixelSize: 13; font.weight: Font.Bold
+                    color: sel.ocrMode ? "#181334" : "#F3F6FF"
+                }
+                MouseArea { anchors.fill: parent; onClicked: sel.ocrMode = true }
+            }
+
+            Rectangle {
+                height: 36; width: 78; radius: 12
+                color: "#243554"
+                Text {
+                    anchors.centerIn: parent
+                    text: "Отмена"
+                    font.pixelSize: 13; font.weight: Font.Medium
+                    color: "#AFBDD8"
+                }
+                MouseArea { anchors.fill: parent; onClicked: sel.cancel() }
+            }
+        }
     }
 }

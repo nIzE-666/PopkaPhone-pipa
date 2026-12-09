@@ -15,12 +15,26 @@ Item {
     property string activeAppIcon: "apps"
     property bool quickSettingsOpen: false
     property bool notificationsOpen: false
+    property bool spotlightOpen: false
+    property bool dropShelfOpen: false
+    property bool livePopoverOpen: false
+    property bool windowMenuOpen: false
     property bool immersive: false
 
     signal quickSettingsToggled()
     signal notificationsToggled()
     signal homeClicked()
+    signal windowMenuRequested()
+    signal windowFloatRequested()
     signal keyboardClicked()
+    signal spotlightClicked()
+    signal dropShelfClicked()
+    signal popkaLinkClicked()
+    signal vpnClicked()
+    signal livePopoverToggled()
+    signal livePopoverClosed()
+
+    readonly property bool compactBar: width < 1100
 
     height: ThemePriliv.statusBarHeight
     visible: opacity > 0.01
@@ -80,30 +94,36 @@ Item {
         }
     }
 
-    // ---------- Левая группа: время + заголовок активного окна ----------
+    // ---------- Левая группа: время + пилюля управления активным окном ----------
     Row {
+        id: leftRow
         anchors.left: parent.left
-        anchors.leftMargin: 20
+        anchors.leftMargin: bar.compactBar ? 12 : 20
         anchors.verticalCenter: parent.verticalCenter
-        spacing: 8
+        spacing: bar.compactBar ? 6 : 8
 
         StatusItem {
             id: clockItem
-            label: bar.formatClock(bar.now)
+            label: (bar.compactBar && liveCapsule.hasAny)
+                   ? bar.formatClock(bar.now).split(" · ")[0]
+                   : bar.formatClock(bar.now)
             onClicked: bar.notificationsToggled()
         }
 
-        // Индикатор активного приложения (тап возвращает домой при необходимости)
+        // Пилюля активного приложения (42 dp цель): тап открывает меню окна (Split/Float/PiP/RAM/Профиль/Закрыть),
+        // свайп вниз по пилюле переводит окно в Floating / PiP (0% перекрытия контента приложений!).
         Rectangle {
             visible: bar.hasActiveApp && bar.activeAppTitle !== ""
             anchors.verticalCenter: parent.verticalCenter
-            height: 40
-            width: Math.min(280, appTitleRow.implicitWidth + 24)
-            radius: 20
+            height: 42
+            width: Math.min(bar.compactBar ? 138 : 260, appTitleRow.implicitWidth + 24)
+            radius: 21
             scale: activePillTap.pressed ? 0.96 : 1.0
-            color: activePillTap.pressed ? ThemePriliv.surfacePressed : ThemePriliv.surfaceRaised
+            color: activePillTap.pressed ? ThemePriliv.surfacePressed
+                 : bar.windowMenuOpen ? ThemePriliv.accentSoft
+                 : ThemePriliv.surfaceRaised
             border.width: 1
-            border.color: ThemePriliv.rimSoft
+            border.color: bar.windowMenuOpen ? ThemePriliv.accent : ThemePriliv.rimSoft
             Behavior on scale {
                 enabled: !ThemePriliv.reducedMotion
                 NumberAnimation { duration: 100 }
@@ -112,7 +132,7 @@ Item {
             Row {
                 id: appTitleRow
                 anchors.centerIn: parent
-                spacing: 6
+                spacing: 5
                 Text {
                     text: bar.activeAppIcon || "apps"
                     font.family: ThemePriliv.fontIcons
@@ -121,30 +141,98 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                 }
                 Text {
-                    width: Math.min(220, implicitWidth)
+                    width: Math.min(bar.compactBar ? 74 : 184, implicitWidth)
                     elide: Text.ElideRight
                     text: bar.activeAppTitle
                     font.family: ThemePriliv.fontBody
-                    font.pixelSize: 14
+                    font.pixelSize: 13
                     font.weight: Font.Medium
                     color: ThemePriliv.textPrimary
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+                Text {
+                    text: bar.windowMenuOpen ? "expand_less" : "expand_more"
+                    font.family: ThemePriliv.fontIcons
+                    font.pixelSize: 16
+                    color: bar.windowMenuOpen ? ThemePriliv.accent : ThemePriliv.textMuted
                     anchors.verticalCenter: parent.verticalCenter
                 }
             }
 
             TapHandler {
                 id: activePillTap
-                onTapped: bar.homeClicked()
+                onTapped: {
+                    if (typeof naomiHaptics !== "undefined" && naomiHaptics)
+                        naomiHaptics.tap(8)
+                    bar.windowMenuRequested()
+                }
+            }
+
+            DragHandler {
+                target: null
+                xAxis.enabled: false
+                dragThreshold: 12
+                property bool fired: false
+                onActiveChanged: if (active) fired = false
+                onCentroidChanged: {
+                    if (!active || fired) return
+                    if (centroid.position.y - centroid.pressPosition.y > 26) {
+                        fired = true
+                        if (typeof naomiHaptics !== "undefined" && naomiHaptics)
+                            naomiHaptics.tap(14)
+                        bar.windowFloatRequested()
+                    }
+                }
             }
         }
     }
 
-    // ---------- Правая группа: клавиатура, колокольчик уведомлений и кластер быстрых настроек ----------
-    Row {
-        anchors.right: parent.right
-        anchors.rightMargin: 20
+    // ---------- Центральная группа: Живая капсула «Прилив 2.0» (LiveActivityCapsule) ----------
+    // Строго в свободном коридоре между leftRow и rightRow — ноль наложений даже в портрете 900 dp!
+    readonly property real corridorLeft: leftRow.x + leftRow.width + 10
+    readonly property real corridorRight: rightRow.x - 10
+    readonly property real corridorWidth: Math.max(0, corridorRight - corridorLeft)
+
+    LiveActivityCapsule {
+        id: liveCapsule
         anchors.verticalCenter: parent.verticalCenter
-        spacing: 6
+        maxWidth: Math.min(300, bar.corridorWidth)
+        x: Math.round(bar.corridorLeft + Math.max(0, (bar.corridorWidth - width) / 2))
+        visible: hasAny && bar.corridorWidth >= 96
+        popoverOpen: bar.livePopoverOpen
+        onOpenPopkaLinkRequested: bar.popkaLinkClicked()
+        onOpenVpnRequested: bar.vpnClicked()
+        onTogglePopoverRequested: bar.livePopoverToggled()
+        onClosePopoverRequested: bar.livePopoverClosed()
+    }
+
+    // ---------- Правая группа: поиск, полка обмена, клавиатура, уведомления и Центр управления ----------
+    Row {
+        id: rightRow
+        anchors.right: parent.right
+        anchors.rightMargin: bar.compactBar ? 12 : 20
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: bar.compactBar ? 4 : 6
+
+        // Быстрый поиск OmniSpotlight
+        StatusItem {
+            icon: "search"
+            active: bar.spotlightOpen
+            highlighted: bar.spotlightOpen
+            iconColor: bar.spotlightOpen ? ThemePriliv.accent : ThemePriliv.textSecondary
+            onClicked: bar.spotlightClicked()
+        }
+
+        // Полка быстрого переноса DropShelf
+        StatusItem {
+            visible: typeof naomiDropShelf !== "undefined" && naomiDropShelf !== null
+            icon: "inventory_2"
+            badgeCount: (typeof naomiDropShelf !== "undefined" && naomiDropShelf) ? naomiDropShelf.count : 0
+            active: bar.dropShelfOpen
+            highlighted: bar.dropShelfOpen
+            iconColor: bar.dropShelfOpen ? ThemePriliv.accent : ThemePriliv.textSecondary
+            onClicked: bar.dropShelfClicked()
+        }
 
         // Быстрая кнопка вызова 3D-клавиатуры (ручной режим по умолчанию — всегда в 1 тап)
         StatusItem {

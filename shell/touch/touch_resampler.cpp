@@ -75,18 +75,28 @@ int64_t TouchResampler::computeSampleTimeNs() const noexcept
         periodNs = m_fallbackPeriodNs;
 
     if (lastVsyncNs <= 0 || std::llabs(nowNs - lastVsyncNs) > 500'000'000LL) {
-        // Fallback when HWC2 VSync timestamp is unavailable or stale: align to now.
+        // Fallback when HWC2 VSync timestamp is unavailable or stale: align just behind now
+        // so 240 Hz touch history brackets the target timestamp cleanly.
         return nowNs - m_resampleOffsetNs;
     }
 
-    // Advance anchor to the upcoming VSync phase >= nowNs.
-    int64_t nextVsyncNs = lastVsyncNs;
-    if (nextVsyncNs < nowNs) {
-        const int64_t steps = (nowNs - nextVsyncNs) / periodNs + 1;
-        nextVsyncNs += steps * periodNs;
+    // Align to the VSync anchor with m_resampleOffsetNs lead-time:
+    // consecutive frames step cleanly by 1.0 * periodNs while staying strictly inside the
+    // 8-slot (~29 ms @ 240 Hz) history window across 30/60/90/120/144 Hz VRR transitions.
+    int64_t frameVsyncNs = lastVsyncNs;
+    if (frameVsyncNs <= nowNs) {
+        frameVsyncNs += ((nowNs - frameVsyncNs) / periodNs) * periodNs;
+    } else {
+        const int64_t backSteps = (frameVsyncNs - nowNs + periodNs - 1) / periodNs;
+        frameVsyncNs -= backSteps * periodNs;
     }
 
-    return nextVsyncNs - m_resampleOffsetNs;
+    const int64_t nextTargetNs = frameVsyncNs + periodNs - m_resampleOffsetNs;
+    int64_t targetNs = (nextTargetNs <= nowNs) ? nextTargetNs : frameVsyncNs;
+    const int64_t minFreshNs = nowNs - std::max<int64_t>(m_resampleOffsetNs, 16'000'000LL);
+    if (targetNs < minFreshNs)
+        targetNs = nowNs - m_resampleOffsetNs;
+    return targetNs;
 }
 
 void TouchResampler::interpolateSlot(const SlotTrack &tr, int64_t sampleTimeNs, TouchSlot &slot) noexcept
@@ -124,18 +134,21 @@ void TouchResampler::interpolateSlot(const SlotTrack &tr, int64_t sampleTimeNs, 
         return;
     }
 
-    // Case 2: sampleTimeNs is slightly ahead of newest -> bounded linear extrapolation
-    // (capped at kMaxExtrapolationNs = 4 ms and <= 0.5x of previous sample interval).
+    // Case 2: sampleTimeNs is ahead of newest -> bounded linear extrapolation
+    // (clamped to kMaxExtrapolationNs = 4 ms and <= 0.5x of previous sample interval;
+    // bail out only if the finger sample is stale by > 3x kMaxExtrapolationNs = 12 ms).
     const int64_t aheadNs = sampleTimeNs - newest.timestampNs;
-    if (aheadNs <= 0 || aheadNs > kMaxExtrapolationNs)
+    if (aheadNs <= 0 || aheadNs > kMaxExtrapolationNs * 3)
         return;
+
+    const int64_t clampedAheadNs = std::min(aheadNs, kMaxExtrapolationNs);
 
     const auto &prev = tr.samples[size_t(tr.count - 2)];
     const int64_t prevDt = newest.timestampNs - prev.timestampNs;
     if (prevDt <= 500'000 || prevDt > 25'000'000) // require valid 0.5..25 ms interval
         return;
 
-    const float alpha = std::min(0.5f, float(double(aheadNs) / double(prevDt)));
+    const float alpha = std::min(0.5f, float(double(clampedAheadNs) / double(prevDt)));
     const float dx = std::clamp(alpha * (newest.x - prev.x), -24.0f, 24.0f);
     const float dy = std::clamp(alpha * (newest.y - prev.y), -24.0f, 24.0f);
     const float dpx = std::clamp(alpha * (newest.panelX - prev.panelX), -48.0f, 48.0f);
@@ -153,7 +166,14 @@ bool TouchResampler::sampleAt(int64_t sampleTimeNs, TouchFrame &out) const noexc
 
     out = m_latest;
     const int64_t aheadNs = sampleTimeNs - m_latest.timestampNs;
-    out.timestampNs = (aheadNs > 0 && aheadNs <= kMaxExtrapolationNs) ? sampleTimeNs : m_latest.timestampNs;
+    if (aheadNs > 0 && aheadNs <= kMaxExtrapolationNs)
+        out.timestampNs = sampleTimeNs;
+    else if (aheadNs > kMaxExtrapolationNs && aheadNs <= kMaxExtrapolationNs * 3)
+        out.timestampNs = m_latest.timestampNs + kMaxExtrapolationNs;
+    else if (sampleTimeNs <= m_latest.timestampNs && sampleTimeNs > m_latest.timestampNs - 25'000'000LL)
+        out.timestampNs = sampleTimeNs;
+    else
+        out.timestampNs = m_latest.timestampNs;
 
     for (int i = 0; i < kMaxTouchSlots; ++i) {
         auto &slot = out.points[size_t(i)];
