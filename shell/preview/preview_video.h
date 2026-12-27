@@ -62,8 +62,12 @@ public:
     Q_INVOKABLE void pause();                // зритель ушёл — на паузу
     Q_INVOKABLE void seek(double fraction);  // по полосе хода
 
-    // последний кадр (поток интерфейса) — плоскостям VideoPlane
-    std::shared_ptr<const VideoFrame> frame() const { return m_frame; }
+    // последний кадр (потокобезопасно для плоскостей VideoPlane / QSGRenderThread)
+    std::shared_ptr<const VideoFrame> frame() const
+    {
+        QMutexLocker lock(&m_frameMutex);
+        return m_frame;
+    }
 
     // потоки GStreamer → сюда (по поколению: ролик сменили — старое не берём)
     void sampleArrived(GstSample *sample, int generation, bool poster);
@@ -91,6 +95,7 @@ private:
     QMatrix4x4 m_matrix;
     double m_position = 0, m_duration = 0;
     QTimer m_tick;   // полоса хода и время на полосе окна — 4 раза в секунду (VIDEO_TICK_MS 250)
+    mutable QMutex m_frameMutex;
     std::shared_ptr<const VideoFrame> m_frame;
     quint64 m_serial = 0;
     qint64 m_openedUs = 0;

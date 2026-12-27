@@ -92,7 +92,8 @@ int64_t TouchResampler::computeSampleTimeNs() const noexcept
     }
 
     const int64_t nextTargetNs = frameVsyncNs + periodNs - m_resampleOffsetNs;
-    int64_t targetNs = (nextTargetNs <= nowNs) ? nextTargetNs : frameVsyncNs;
+    const int64_t currTargetNs = frameVsyncNs - m_resampleOffsetNs;
+    int64_t targetNs = (nextTargetNs <= nowNs) ? nextTargetNs : currTargetNs;
     const int64_t minFreshNs = nowNs - std::max<int64_t>(m_resampleOffsetNs, 16'000'000LL);
     if (targetNs < minFreshNs)
         targetNs = nowNs - m_resampleOffsetNs;

@@ -742,3 +742,12 @@ Wi-Fi в «Настройки», долгое нажатие в шторке о�
 - Окно программы чёткое (пиксель в пиксель): проверено снимком экрана на полном разрешении.
 - Пользователь проверил живьём набор пальцем в «Заметках» — «клава работает гуд»; доработки
   клавиатуры — позже.
+
+## Планшетный режим Solaris Monolith (`pipa`)
+
+На Xiaomi Pad 6 (`pipa`) `naomi-shell` по умолчанию запускается в режиме `solaris` и поддерживает переключение через
+`NAOMI_SHELL_MODE=solaris|tablet|legacy`,
+аварийный rolling 60-с `Boot-Crash Sentinel` (`$XDG_RUNTIME_DIR/naomi-solaris-boot.state`), изолированное QML-дерево
+`shell/app/qml/shell_v2/` на модуле `Popka.Design`, конфиги `~/.config/naomi/solaris/` и read-only D-Bus метод
+`org.naomi.DeskTest /probe ShellState()`. Подробности архитектуры, карты угловых жестов и схемы `ShellState()` см. в
+[docs/PIPA.md](PIPA.md#solaris-monolith-shell_v2) и [docs/designs/solaris-monolith-ui-rewrite.md](designs/solaris-monolith-ui-rewrite.md).

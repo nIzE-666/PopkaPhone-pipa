@@ -13,10 +13,12 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLoggingCategory>
+#include <QPointer>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QTimer>
 
+#include <functional>
 #include <memory>
 
 Q_LOGGING_CATEGORY(lcTabletBridge, "naomi.tablet.bridge")
@@ -51,13 +53,12 @@ public slots:
                 const QString &summary, const QString &body, const QStringList &actions,
                 const QVariantMap &hints, int expireTimeout)
     {
-        Q_UNUSED(appIcon);
         Q_UNUSED(actions);
         Q_UNUSED(expireTimeout);
         int urgency = 1;
         if (hints.contains(QStringLiteral("urgency")))
             urgency = hints.value(QStringLiteral("urgency")).toInt();
-        return m_owner->handleDbusNotify(appName, replacesId, summary, body, urgency);
+        return m_owner->handleDbusNotify(appName, replacesId, summary, body, urgency, appIcon);
     }
 
     void CloseNotification(uint id)
@@ -206,6 +207,9 @@ void TabletStatusBridge::refreshMedia()
                 m_mediaTitle.clear();
                 m_mediaArtist.clear();
                 m_mediaPlayerName.clear();
+                m_mediaArtUrl.clear();
+                m_mediaLengthUs = 0;
+                m_mediaPositionUs = 0;
                 emit mediaChanged();
             }
             return;
@@ -217,6 +221,9 @@ void TabletStatusBridge::refreshMedia()
             m_mediaTitle.clear();
             m_mediaArtist.clear();
             m_mediaPlayerName.clear();
+            m_mediaArtUrl.clear();
+            m_mediaLengthUs = 0;
+            m_mediaPositionUs = 0;
             emit mediaChanged();
         }
 
@@ -267,15 +274,25 @@ void TabletStatusBridge::queryMprisPlayer(const QString &service)
         if (title.isEmpty())
             title = playerName.isEmpty() ? QStringLiteral("Медиаплеер") : playerName;
 
+        const QString artUrl = meta.value(QStringLiteral("mpris:artUrl")).toString().trimmed();
+        const qint64 lengthUs = std::max<qint64>(0, meta.value(QStringLiteral("mpris:length")).toLongLong());
+        const qint64 positionUs = std::max<qint64>(0, props.value(QStringLiteral("Position")).toLongLong());
+
         const bool changed = (m_mediaService != service || m_mediaPlaying != playing
                               || m_mediaTitle != title || m_mediaArtist != artist
-                              || m_mediaPlayerName != playerName);
+                              || m_mediaPlayerName != playerName
+                              || m_mediaArtUrl != artUrl
+                              || m_mediaLengthUs != lengthUs
+                              || m_mediaPositionUs != positionUs);
         m_mediaService = service;
         m_lastMediaService = service;
         m_mediaPlaying = playing;
         m_mediaTitle = title;
         m_mediaArtist = artist;
         m_mediaPlayerName = playerName;
+        m_mediaArtUrl = artUrl;
+        m_mediaLengthUs = lengthUs;
+        m_mediaPositionUs = positionUs;
         if (changed)
             emit mediaChanged();
     });
@@ -385,37 +402,59 @@ void TabletStatusBridge::refreshMode()
             m_modeEffective = eff;
     }
 
-    auto *proc = new QProcess(this);
-    proc->setStandardInputFile(QProcess::nullDevice());
-    auto *timer = new QTimer(proc);
-    timer->setSingleShot(true);
-    auto done = std::make_shared<bool>(false);
-    auto finish = [this, proc, timer, done](bool ok) {
-        if (*done)
-            return;
-        *done = true;
-        timer->stop();
-        if (ok) {
-            parsePipaModeOutput(QString::fromUtf8(proc->readAllStandardOutput()));
-            m_modeError.clear();
-        }
-        proc->deleteLater();
-        emit modeChanged();
+    auto runDetachedAware = [this](const QString &program, const QStringList &args, int timeoutMs,
+                                   bool captureStdout, std::function<void(bool ok, bool timedOut, bool failedStart, const QByteArray &out)> cb) {
+        auto *proc = new QProcess(this);
+        proc->setStandardInputFile(QProcess::nullDevice());
+        proc->setStandardErrorFile(QProcess::nullDevice());
+        if (!captureStdout)
+            proc->setStandardOutputFile(QProcess::nullDevice());
+        auto *timer = new QTimer(proc);
+        timer->setSingleShot(true);
+        auto done = std::make_shared<bool>(false);
+        QPointer<TabletStatusBridge> self(this);
+        auto finish = [self, timer, done, cb = std::move(cb)](bool ok, bool timedOut, bool failedStart, const QByteArray &out) {
+            if (*done)
+                return;
+            *done = true;
+            timer->stop();
+            if (self)
+                cb(ok, timedOut, failedStart, out);
+        };
+        // Never deleteLater() a still-running QProcess (e.g. setuid-root sudo where kill() returns EPERM),
+        // because ~QProcess() would synchronously block the Wayland compositor thread for 30 s.
+        connect(timer, &QTimer::timeout, proc, [proc, finish] {
+            if (proc->state() != QProcess::NotRunning) {
+                proc->kill();
+                proc->setParent(nullptr);
+            } else {
+                proc->deleteLater();
+            }
+            finish(false, true, false, {});
+        });
+        connect(proc, &QProcess::finished, proc, [proc, captureStdout, finish](int code, QProcess::ExitStatus st) {
+            const QByteArray out = captureStdout ? proc->readAllStandardOutput() : QByteArray();
+            proc->deleteLater();
+            finish(st == QProcess::NormalExit && code == 0, false, false, out);
+        });
+        connect(proc, &QProcess::errorOccurred, proc, [proc, finish](QProcess::ProcessError err) {
+            if (err == QProcess::FailedToStart) {
+                proc->deleteLater();
+                finish(false, false, true, {});
+            }
+        });
+        timer->start(timeoutMs);
+        proc->start(program, args);
     };
-    connect(timer, &QTimer::timeout, this, [proc, finish] {
-        if (proc->state() != QProcess::NotRunning)
-            proc->kill();
-        finish(false);
-    });
-    connect(proc, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus st) {
-        finish(st == QProcess::NormalExit && code == 0);
-    });
-    connect(proc, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError err) {
-        if (err == QProcess::FailedToStart)
-            finish(false);
-    });
-    timer->start(10000);
-    proc->start(kPipaModeBin, {QStringLiteral("status")});
+
+    runDetachedAware(kPipaModeBin, {QStringLiteral("status")}, 10000, true,
+                     [this](bool ok, bool, bool, const QByteArray &out) {
+                         if (ok) {
+                             parsePipaModeOutput(QString::fromUtf8(out));
+                             m_modeError.clear();
+                         }
+                         emit modeChanged();
+                     });
 }
 
 void TabletStatusBridge::setSecurityMode(const QString &mode)
@@ -432,37 +471,47 @@ void TabletStatusBridge::setSecurityMode(const QString &mode)
 
     auto *proc = new QProcess(this);
     proc->setStandardInputFile(QProcess::nullDevice());
+    proc->setStandardErrorFile(QProcess::nullDevice());
     auto *timer = new QTimer(proc);
     timer->setSingleShot(true);
     auto done = std::make_shared<bool>(false);
-    auto finish = [this, proc, timer, done, norm](bool ok, const QString &errMsg) {
+    QPointer<TabletStatusBridge> self(this);
+    auto finish = [self, timer, done, norm](bool ok, const QString &errMsg, const QByteArray &out) {
         if (*done)
             return;
         *done = true;
         timer->stop();
-        const QString out = ok ? QString::fromUtf8(proc->readAllStandardOutput()) : QString();
-        proc->deleteLater();
-        m_modeBusy = false;
+        if (!self)
+            return;
+        self->m_modeBusy = false;
         if (ok) {
-            m_modeSelected = norm;
-            parsePipaModeOutput(out);
-            refreshMode();
+            self->m_modeSelected = norm;
+            self->parsePipaModeOutput(QString::fromUtf8(out));
+            self->refreshMode();
         } else {
-            m_modeError = errMsg;
-            emit modeChanged();
+            self->m_modeError = errMsg;
+            emit self->modeChanged();
         }
     };
-    connect(timer, &QTimer::timeout, this, [proc, finish] {
-        if (proc->state() != QProcess::NotRunning)
+    connect(timer, &QTimer::timeout, proc, [proc, finish] {
+        if (proc->state() != QProcess::NotRunning) {
             proc->kill();
-        finish(false, QStringLiteral("Таймаут pipa-mode"));
+            proc->setParent(nullptr);
+        } else {
+            proc->deleteLater();
+        }
+        finish(false, QStringLiteral("Таймаут pipa-mode"), {});
     });
-    connect(proc, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus st) {
-        finish(st == QProcess::NormalExit && code == 0, QStringLiteral("Нет прав для pipa-mode"));
+    connect(proc, &QProcess::finished, proc, [proc, finish](int code, QProcess::ExitStatus st) {
+        const QByteArray out = (st == QProcess::NormalExit && code == 0) ? proc->readAllStandardOutput() : QByteArray();
+        proc->deleteLater();
+        finish(st == QProcess::NormalExit && code == 0, QStringLiteral("Нет прав для pipa-mode"), out);
     });
-    connect(proc, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError err) {
-        if (err == QProcess::FailedToStart)
-            finish(false, QStringLiteral("Не удалось запустить pipa-mode"));
+    connect(proc, &QProcess::errorOccurred, proc, [proc, finish](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            proc->deleteLater();
+            finish(false, QStringLiteral("Не удалось запустить pipa-mode"), {});
+        }
     });
     timer->start(15000);
     proc->start(QStringLiteral("/usr/bin/sudo"), {QStringLiteral("-n"), kPipaModeBin, norm});
@@ -484,16 +533,20 @@ void TabletStatusBridge::refreshTgProxy()
 {
     auto *proc = new QProcess(this);
     proc->setStandardInputFile(QProcess::nullDevice());
+    proc->setStandardErrorFile(QProcess::nullDevice());
     auto *timer = new QTimer(proc);
     timer->setSingleShot(true);
     auto done = std::make_shared<bool>(false);
-    auto finish = [this, proc, timer, done](bool ok) {
+    QPointer<TabletStatusBridge> self(this);
+    auto finish = [self, timer, done](bool ok, const QByteArray &out) {
         if (*done)
             return;
         *done = true;
         timer->stop();
+        if (!self)
+            return;
         if (ok) {
-            const QStringList lines = QString::fromUtf8(proc->readAllStandardOutput()).trimmed().split(u'\n');
+            const QStringList lines = QString::fromUtf8(out).trimmed().split(u'\n');
             QString loadState;
             QString activeState;
             for (const QString &line : lines) {
@@ -504,23 +557,32 @@ void TabletStatusBridge::refreshTgProxy()
             }
             const bool avail = !loadState.isEmpty() && loadState != QLatin1String("not-found");
             const bool active = avail && (activeState == QLatin1String("active"));
-            if (avail != m_tgProxyAvailable || active != m_tgProxyActive) {
-                m_tgProxyAvailable = avail;
-                m_tgProxyActive = active;
-                emit tgProxyChanged();
+            if (avail != self->m_tgProxyAvailable || active != self->m_tgProxyActive) {
+                self->m_tgProxyAvailable = avail;
+                self->m_tgProxyActive = active;
+                emit self->tgProxyChanged();
             }
         }
-        proc->deleteLater();
     };
-    connect(timer, &QTimer::timeout, this, [proc, finish] {
-        if (proc->state() != QProcess::NotRunning)
+    connect(timer, &QTimer::timeout, proc, [proc, finish] {
+        if (proc->state() != QProcess::NotRunning) {
             proc->kill();
-        finish(false);
+            proc->setParent(nullptr);
+        } else {
+            proc->deleteLater();
+        }
+        finish(false, {});
     });
-    connect(proc, &QProcess::finished, this, [finish](int, QProcess::ExitStatus) { finish(true); });
-    connect(proc, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError err) {
-        if (err == QProcess::FailedToStart)
-            finish(false);
+    connect(proc, &QProcess::finished, proc, [proc, finish](int, QProcess::ExitStatus) {
+        const QByteArray out = proc->readAllStandardOutput();
+        proc->deleteLater();
+        finish(true, out);
+    });
+    connect(proc, &QProcess::errorOccurred, proc, [proc, finish](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            proc->deleteLater();
+            finish(false, {});
+        }
     });
     timer->start(10000);
     proc->start(QStringLiteral("systemctl"),
@@ -539,33 +601,44 @@ void TabletStatusBridge::toggleTgProxy()
     const QString action = m_tgProxyActive ? QStringLiteral("stop") : QStringLiteral("start");
     auto *proc = new QProcess(this);
     proc->setStandardInputFile(QProcess::nullDevice());
+    proc->setStandardOutputFile(QProcess::nullDevice());
+    proc->setStandardErrorFile(QProcess::nullDevice());
     auto *timer = new QTimer(proc);
     timer->setSingleShot(true);
     auto done = std::make_shared<bool>(false);
-    auto finish = [this, proc, timer, done](bool ok, const QString &errMsg, bool refresh) {
+    QPointer<TabletStatusBridge> self(this);
+    auto finish = [self, timer, done](bool ok, const QString &errMsg, bool refresh) {
         if (*done)
             return;
         *done = true;
         timer->stop();
-        proc->deleteLater();
-        m_tgProxyBusy = false;
+        if (!self)
+            return;
+        self->m_tgProxyBusy = false;
         if (!ok)
-            m_tgProxyError = errMsg;
+            self->m_tgProxyError = errMsg;
         if (refresh)
-            refreshTgProxy();
-        emit tgProxyChanged();
+            self->refreshTgProxy();
+        emit self->tgProxyChanged();
     };
-    connect(timer, &QTimer::timeout, this, [proc, finish] {
-        if (proc->state() != QProcess::NotRunning)
+    connect(timer, &QTimer::timeout, proc, [proc, finish] {
+        if (proc->state() != QProcess::NotRunning) {
             proc->kill();
+            proc->setParent(nullptr);
+        } else {
+            proc->deleteLater();
+        }
         finish(false, QStringLiteral("Таймаут управления pipa-tg-proxy"), true);
     });
-    connect(proc, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus st) {
+    connect(proc, &QProcess::finished, proc, [proc, finish](int code, QProcess::ExitStatus st) {
+        proc->deleteLater();
         finish(st == QProcess::NormalExit && code == 0, QStringLiteral("Нет прав sudo для pipa-tg-proxy"), true);
     });
-    connect(proc, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError err) {
-        if (err == QProcess::FailedToStart)
+    connect(proc, &QProcess::errorOccurred, proc, [proc, finish](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            proc->deleteLater();
             finish(false, QStringLiteral("systemctl недоступен"), false);
+        }
     });
     timer->start(15000);
     proc->start(QStringLiteral("/usr/bin/sudo"),
@@ -586,10 +659,11 @@ void TabletStatusBridge::setDnd(bool on)
 }
 
 quint32 TabletStatusBridge::handleDbusNotify(const QString &appName, quint32 replacesId,
-                                             const QString &summary, const QString &body, int urgency)
+                                             const QString &summary, const QString &body, int urgency,
+                                             const QString &appIcon)
 {
     return pushNotification(appName.isEmpty() ? QStringLiteral("Система") : appName,
-                            summary, body, urgency, replacesId);
+                            summary, body, urgency, replacesId, appIcon);
 }
 
 void TabletStatusBridge::handleDbusClose(quint32 id)
@@ -598,7 +672,8 @@ void TabletStatusBridge::handleDbusClose(quint32 id)
 }
 
 quint32 TabletStatusBridge::pushNotification(const QString &appName, const QString &title,
-                                             const QString &body, int urgency, quint32 replacesId)
+                                             const QString &body, int urgency, quint32 replacesId,
+                                             const QString &appIcon)
 {
     const quint32 id = (replacesId > 0) ? replacesId : m_nextNotifId++;
     const QDateTime now = QDateTime::currentDateTime();
@@ -606,6 +681,7 @@ quint32 TabletStatusBridge::pushNotification(const QString &appName, const QStri
     const QVariantMap item {
         {QStringLiteral("id"), id},
         {QStringLiteral("app"), appName.isEmpty() ? QStringLiteral("Система") : appName},
+        {QStringLiteral("appIcon"), appIcon},
         {QStringLiteral("title"), title},
         {QStringLiteral("body"), body},
         {QStringLiteral("urgency"), urgency},

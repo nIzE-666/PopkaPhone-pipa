@@ -305,3 +305,81 @@ py -3 .\tablet\boot-switch\build.py --sdk "C:\путь\к\Android\Sdk"
   и очереди Venus, включая две плоскости на Kona и возврат 6/7 буферов. Пройдены восемь тестов Mirror.
 - Для второго этапа предстоит полная сборка в devroot arm64 и проверка HWC2, Wayland, реальных устройств ввода,
   работы USB/Wi‑Fi при погашенной подсветке и кодера на планшете по порядку выше.
+
+## Solaris Monolith (`shell_v2`)
+
+Новая модульная оболочка `shell/app/qml/shell_v2/` на дизайн-системе `Popka.Design` (темы «Ночь» `#0E1014` и
+«День» `#EFEAE2`, `MonolithSurface` на `QSGGeometryNode`, 8-битный IGN-дитеринг фона `monolith_bg.frag`,
+холст виджетов `HomeCanvas`, нижний лист `AppSpaceSheet`, разнесённые панели `LeftContextPanel` / `RightControlPanel`,
+7-раздельные `SolarisSettingsSheet`, опциональный `LockScreen`, `ShotSelectV2`/`ShotThumbV2`/`OcrResultCard`,
+`PowerMenuDialog` с нативным подтверждением перезагрузки в One UI). Спецификация:
+[docs/designs/solaris-monolith-ui-rewrite.md](designs/solaris-monolith-ui-rewrite.md).
+
+### Выбор режима (`NAOMI_SHELL_MODE`) и Rolling 60-с Boot-Crash Sentinel
+
+Переменная окружения `NAOMI_SHELL_MODE` в `~/naomi/shell.env` выбирает один из трёх режимов запуска (по умолчанию на
+`pipa` — `solaris`):
+
+- `solaris` — цепочка отката `solaris (qml/shell_v2/SolarisShell.qml)` → `tablet (qml/tablet/TabletShell.qml)` → `legacy (qml/desktop/Desktop.qml)`;
+- `tablet` — цепочка `tablet` → `legacy`;
+- `legacy` — классический рабочий стол `Desktop.qml` (обратная совместимость `~/.config/naomi/desktop/*.conf`).
+
+Перед загрузкой `Main.qml` `main.cpp` проверяет файл состояния rolling 60-с **Boot-Crash Sentinel** в
+`$XDG_RUNTIME_DIR/naomi-solaris-boot.state` (`{"cleanExit", "startMs", "crashes": [...]}` через `QSaveFile`):
+
+- При 2 нештатных падениях за скользящее окно 60 с режим автоматически понижается `solaris → tablet` с сохранением
+  `TouchPipeline`, `TabletWindowManager` и экранной клавиатуры;
+- При 3 и более падениях за 60 с (или сбое `tablet`) срабатывает откат в `legacy`;
+- Штатный выход (`SIGTERM`, код перезапуска `75`, `QGuiApplication::aboutToQuit`) записывает `cleanExit = true`,
+  исключая ложные откаты при `systemctl restart naomi-shell`.
+
+### Хранение конфигурации `~/.config/naomi/solaris/`
+
+Все файлы Solaris пишутся атомарно через `QSaveFile` с правами `0600` и восстановлением из `.bak` (при повреждении
+обоих файлов повреждённый переносится в `.corrupt`):
+
+- `~/.config/naomi/solaris/shell.conf` — 6 JSON-параметров (`themePolarity`, `bottomCornerPanels`,
+  `lockScreenEnabled`, `reducedMotion`, `clock24h`, `diagnosticHud`; переопределяется `NAOMI_HUD=1`);
+- `~/.config/naomi/solaris/widgets.json` — раздельные сетки `12×7` (ландшафт) и `7×12` (портрет) для `HomeCanvas`
+  (до 16 виджетов из 6 встроенных типов: `clock`, `media`, `popkalink`, `battery`, `notes`, `app_pair`);
+- `~/.config/naomi/solaris/notes.json` — тексты виджета «Заметки» (лимит 32 768 символов на заметку);
+- `~/.config/naomi/solaris/pinned.json` — закреплённые приложения для верхнего ряда `AppSpaceSheet`.
+
+Параметры мыши, трекпада, геймпада и терминала продолжают сохраняться в обратно-совместимых
+`~/.config/naomi/desktop/{mouse,trackpad,screen,interface,term,gamepad}.conf`.
+
+### Карта угловых и краевых жестов (`SystemGestureRecognizer`)
+
+- **Верхняя кромка (`y <= 20 dp`):** сужена до углов `TopLeft` (`x <= 32% W`) → `LeftContextPanel` и `TopRight`
+  (`x >= 68% W`) → `RightControlPanel`; центральные `36%` свободны от `EdgePending` (0 мс задержки на вкладках браузера).
+- **Нижние углы (`48×48 dp`, L-кромка `24 dp`, переключатель `bottomCornerPanels`):** диагональный свайп внутрь из
+  `BottomLeft` / `BottomRight` открывает `LeftContextPanel` / `RightControlPanel`; автоматически отключаются при открытой
+  клавиатуре, активном оверлее или `LockScreen`.
+- **Нижняя полоса (`x ∈ (48 .. W - 48)`):** на `HomeCanvas` свайп вверх / тап открывает `AppSpaceSheet`; поверх окон —
+  `HomeDrag` / `RecentsHold` / `QuickSwitchArc`.
+- **Боковые грани (`x <= 18 dp` / `x >= W - 18 dp`, `y ∈ [64 .. H - 56]`):** `Edge Back` (`SmartBack`: клавиатура →
+  оверлей → окно → Home) с полосой исключения `setEdgeExclusionBand` для припаркованного язычка `28×96 dp`.
+- **Экран блокировки (`LockScreen`, опциональный `lockScreenEnabled`):** при активности выставляет
+  `naomiGesture.lockScreenActive = true`, отключая все краевые, угловые и 3-пальцевые жесты; `body` уведомлений скрыт,
+  разблокировка свайпом вверх `>= 120 dp` или `vy < -450 dp/с`.
+
+### SRE-телеметрия `org.naomi.DeskTest /probe ShellState()`
+
+Read-only D-Bus метод `ShellState()` возвращает JSON-снимок без паролей и текстов заметок:
+
+```json
+{
+  "shellMode": "solaris",
+  "fallbackReason": "",
+  "themePolarity": "dark",
+  "orientation": "landscape",
+  "gesture": { "state": "idle", "immersiveMode": false, "bottomCornersEnabled": true, "lockScreenActive": false },
+  "wm": { "stageMode": "home", "workspace": 0, "primary": "", "secondary": "", "floating": "", "floatingMode": "freeform", "floatingDockedEdge": 0, "frozenPids": [], "waylandConfigureCount": 0 },
+  "hosts": [],
+  "android": { "state": "off", "seen": false, "asleep": false, "frozen": false, "launchingCount": 0 },
+  "display": { "refreshHz": 144, "baseRefreshHz": 144, "appOverrideHz": 0, "fps": 144.0, "p95Ms": 4.2, "drops": 0, "guiPolishSyncMs": 0.8, "renderThreadMs": 1.1, "framesInIdle": 0, "activeAnimations": 0 },
+  "widgets": { "count": 0, "suspended": false },
+  "lastErrors": []
+}
+```
+

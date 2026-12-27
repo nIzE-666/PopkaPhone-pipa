@@ -322,10 +322,22 @@ void AppLauncher::closeAll()
         finishClosing();
         return;
     }
-    for (QProcess *proc : std::as_const(m_running))
+    const QList<QProcess *> initialProcs = m_running.values();
+    for (QProcess *proc : initialProcs)
         proc->terminate();
     QTimer::singleShot(2000, this, [this] {
-        for (QProcess *proc : std::as_const(m_running)) {
+        // Snapshot pointers first: waitForFinished() synchronously fires gone() -> m_running.remove(pid),
+        // which would invalidate direct QHash iterators.
+        const QList<QPointer<QProcess>> remaining = [this] {
+            QList<QPointer<QProcess>> out;
+            out.reserve(m_running.size());
+            for (QProcess *p : std::as_const(m_running))
+                out.append(p);
+            return out;
+        }();
+        for (const QPointer<QProcess> &proc : remaining) {
+            if (!proc || proc->state() == QProcess::NotRunning)
+                continue;
             qCWarning(lcApps, "pid %lld не закрылась за 2 с — SIGKILL", proc->processId());
             proc->kill();
             proc->waitForFinished(500);
@@ -342,37 +354,70 @@ void AppLauncher::finishClosing()
     emit allClosed();
 }
 
+namespace {
+QByteArray procStartTime(qint64 pid)
+{
+    QFile f(QStringLiteral("/proc/%1/stat").arg(pid));
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    const QByteArray raw = f.readAll();
+    const int rparen = raw.lastIndexOf(')');
+    if (rparen < 0 || rparen + 2 >= raw.size())
+        return {};
+    // After ") ", field 3 is index 0, so starttime (field 22) is index 19.
+    const QList<QByteArray> fields = raw.mid(rparen + 2).split(' ');
+    return fields.size() > 19 ? fields.at(19) : QByteArray();
+}
+
+void signalCgroupPids(const QByteArray &group, int sig, qint64 selfPid)
+{
+    if (group.isEmpty())
+        return;
+    // Halium 4.19 does not have Linux 5.14+ cgroup.kill: iterate cgroup.procs directly.
+    for (qint64 p : AppLauncher::groupPids(group)) {
+        if (p > 1 && p != selfPid)
+            ::kill(pid_t(p), sig);
+    }
+}
+} // namespace
+
 void AppLauncher::stop(qint64 pid)
 {
-    if (pid <= 1 || pid == getpid())
+    const qint64 selfPid = getpid();
+    if (pid <= 1 || pid == selfPid)
         return;
-    freezeApp(pid, false);   // разморозить синхронно, иначе процесс не получит SIGTERM
     const QByteArray group = groupOf(pid, nullptr);
+    // If parent desk cgroup is frozen, thaw it first so cgroup v2 delivers SIGTERM cleanly.
+    if (m_deskFrozen && !m_deskGroup.isEmpty() && !group.isEmpty() && group.startsWith(m_deskGroup))
+        freezeDesk(false);
+    freezeApp(pid, false);   // разморозить подгруппу синхронно, иначе процесс не получит SIGTERM
     if (QProcess *proc = m_running.value(pid)) {
         proc->terminate();
+        if (!group.isEmpty())
+            signalCgroupPids(group, SIGTERM, selfPid);
         QPointer<QProcess> guard(proc);
-        QTimer::singleShot(1500, this, [this, pid, guard, group] {
+        QTimer::singleShot(1500, this, [this, pid, guard, group, selfPid] {
             if (guard && m_running.value(pid) == guard && guard->state() != QProcess::NotRunning) {
                 qCWarning(lcApps, "pid %lld не закрылась по SIGTERM за 1.5 с — SIGKILL", pid);
                 guard->kill();
             }
-            if (!group.isEmpty()) {
-                QFile killFile(QString::fromUtf8(group) + QStringLiteral("/cgroup.kill"));
-                if (killFile.open(QIODevice::WriteOnly))
-                    killFile.write("1\n");
-            }
+            signalCgroupPids(group, SIGKILL, selfPid);
         });
         return;
     }
     // Процесс мог быть потомком обёртки (например, naomi-telegram) или не из m_running — закрываем напрямую.
-    ::kill(pid_t(pid), SIGTERM);
-    QTimer::singleShot(1500, this, [pid, group] {
+    const QByteArray startTick = group.isEmpty() ? procStartTime(pid) : QByteArray();
+    if (!group.isEmpty())
+        signalCgroupPids(group, SIGTERM, selfPid);
+    else
+        ::kill(pid_t(pid), SIGTERM);
+    QTimer::singleShot(1500, this, [pid, group, startTick, selfPid] {
         if (!group.isEmpty()) {
-            QFile killFile(QString::fromUtf8(group) + QStringLiteral("/cgroup.kill"));
-            if (killFile.open(QIODevice::WriteOnly))
-                killFile.write("1\n");
+            signalCgroupPids(group, SIGKILL, selfPid);
+            return;
         }
-        if (::kill(pid_t(pid), 0) == 0)
+        // Verify PID identity via /proc/<pid>/stat starttime to avoid PID-reuse SIGKILL hazard.
+        if (!startTick.isEmpty() && procStartTime(pid) == startTick)
             ::kill(pid_t(pid), SIGKILL);
     });
 }

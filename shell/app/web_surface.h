@@ -31,9 +31,11 @@ protected:
     QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
     // слой лежит поверх WebSurface и нажатия по содержимому окна Wine получает сам: указатель — в точку нажатия
     void mousePressEvent(QMouseEvent *event) override;
+    void itemChange(ItemChange change, const ItemChangeData &data) override;
 
 private:
     bool m_fresh = true;   // пришёл новый кадр — текстуру грузить заново (solidNode)
+    bool m_missed = false; // кадр пришёл, пока слой был скрыт
     QRegion m_damage;
     bool m_fullDamage = true;
 };
@@ -103,6 +105,7 @@ signals:
 
 protected:
     QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
+    void itemChange(ItemChange change, const ItemChangeData &data) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
@@ -121,6 +124,7 @@ private:
     qreal m_pixel = 0;
     bool m_opaque = false;
     bool m_fresh = true;   // пришёл новый кадр — текстуру грузить заново (solidNode)
+    bool m_missed = false; // клиент прислал буфер, пока элемент был скрыт в фоне
     QRegion m_damage;
     bool m_fullDamage = true;
     QMetaObject::Connection m_redrawConn;

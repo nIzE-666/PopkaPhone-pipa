@@ -14,8 +14,8 @@
 #include "popkalink_proto.h"
 
 #include <QByteArray>
-#include <QHash>
 #include <QHostAddress>
+#include <QMap>
 #include <QObject>
 #include <QPointer>
 #include <QTcpServer>
@@ -157,6 +157,8 @@ private:
     uint64_t m_lastUsbRxMs = 0;
     uint64_t m_lastUdpRxMs = 0;
     uint64_t m_lastDecoderRestartMs = 0;
+    uint64_t m_lastStartAttemptMs = 0;
+    bool m_decoderRestartPending = false;
     QList<QByteArray> m_seenAuthEphs;
 
     bool m_active = false;
@@ -186,7 +188,7 @@ private:
     uint64_t m_lastReportMs = 0;
     uint32_t m_lastDecodedFrameId = 0;
     uint32_t m_confirmedLtrId = 0;
-    QHash<uint32_t, FrameAssembly> m_assemblies;
+    QMap<uint32_t, FrameAssembly> m_assemblies;
     uint64_t m_framesInWindow = 0;
     uint64_t m_chunksRecv = 0;
     uint64_t m_chunksNacked = 0;

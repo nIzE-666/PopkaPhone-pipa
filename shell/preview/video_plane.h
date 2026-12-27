@@ -8,8 +8,11 @@
 #include <QPointer>
 #include <QQuickItem>
 
+#include <memory>
+
 class PreviewVideo;
 class PlaneProvider;
+struct PlaneFrameSlot;
 
 class VideoPlane : public QQuickItem
 {
@@ -33,7 +36,10 @@ signals:
     void planeChanged();
 
 private:
+    void syncFrame();
+
     QPointer<PreviewVideo> m_video;
     int m_plane = 0;
+    std::shared_ptr<PlaneFrameSlot> m_slot;
     mutable PlaneProvider *m_provider = nullptr;
 };

@@ -200,10 +200,8 @@ SystemTools::SystemTools(bool tablet)
             m_localSendBin = QStandardPaths::findExecutable(QStringLiteral("localsend"));
         m_localSendAvailable = !m_localSendBin.isEmpty();
     }
-    m_process.setStandardInputFile(QProcess::nullDevice());
-    m_process.setStandardErrorFile(QProcess::nullDevice());
     m_timeout.setSingleShot(true);
-    connect(&m_timeout, &QTimer::timeout, &m_process, &QProcess::kill);
+    connect(&m_timeout, &QTimer::timeout, this, &SystemTools::onVpnTimeout);
     m_clipboardSaveTimer.setSingleShot(true);
     m_clipboardSaveTimer.setInterval(500);
     connect(&m_clipboardSaveTimer, &QTimer::timeout, this, [this] {
@@ -212,13 +210,6 @@ SystemTools::SystemTools(bool tablet)
         QThreadPool::globalInstance()->start([path, snapshot] {
             writeClipboardHistory(path, snapshot);
         });
-    });
-    connect(&m_process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
-        complete(status == QProcess::NormalExit && code == 0);
-    });
-    connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart)
-            complete(false);
     });
     if (tablet) {
         refreshLinuxApps();
@@ -242,10 +233,20 @@ SystemTools::SystemTools(bool tablet)
 
 SystemTools::~SystemTools()
 {
+    m_timeout.stop();
+    if (m_activeProcess && m_activeProcess->state() != QProcess::NotRunning) {
+        m_activeProcess->kill();
+        m_activeProcess->setParent(nullptr);
+    }
     if (m_clipboardSaveTimer.isActive()) {
         m_clipboardSaveTimer.stop();
         writeClipboardHistory(clipboardStorePath(), m_clipboardHistory);
     }
+}
+
+bool SystemTools::vpnActive() const
+{
+    return !m_activeProfile.isEmpty() || isVpnStatusActive(m_status);
 }
 
 QString SystemTools::vpnSummary() const
@@ -688,33 +689,46 @@ void SystemTools::runSystemCommand(const QString &program, const QStringList &ar
 
     auto *proc = new QProcess(this);
     proc->setStandardInputFile(QProcess::nullDevice());
+    proc->setStandardOutputFile(QProcess::nullDevice());
+    proc->setStandardErrorFile(QProcess::nullDevice());
     auto *timer = new QTimer(proc);
     timer->setSingleShot(true);
     auto done = std::make_shared<bool>(false);
-    auto finish = [this, proc, timer, done](const QString &msg, bool refresh) {
+    QPointer<SystemTools> self(this);
+    auto finish = [self, timer, done](const QString &msg, bool refresh) {
         if (*done)
             return;
         *done = true;
         timer->stop();
-        proc->deleteLater();
-        m_sysBusy = false;
-        m_systemStatus = msg;
+        if (!self)
+            return;
+        self->m_sysBusy = false;
+        self->m_systemStatus = msg;
         if (refresh)
-            refreshSystemInfo();
+            self->refreshSystemInfo();
         else
-            emit systemChanged();
+            emit self->systemChanged();
     };
-    connect(timer, &QTimer::timeout, this, [proc, finish] {
-        if (proc->state() != QProcess::NotRunning)
+    // Never deleteLater() while QProcess is still running (setuid-root sudo returns EPERM on kill(),
+    // which would make ~QProcess() freeze the Wayland compositor for 30 s in waitForFinished).
+    connect(timer, &QTimer::timeout, proc, [proc, finish] {
+        if (proc->state() != QProcess::NotRunning) {
             proc->kill();
+            proc->setParent(nullptr);
+        } else {
+            proc->deleteLater();
+        }
         finish(QStringLiteral("Превышено время ожидания команды"), true);
     });
-    connect(proc, &QProcess::finished, this, [okMsg, errMsg, finish](int code, QProcess::ExitStatus st) {
+    connect(proc, &QProcess::finished, proc, [proc, okMsg, errMsg, finish](int code, QProcess::ExitStatus st) {
+        proc->deleteLater();
         finish((st == QProcess::NormalExit && code == 0) ? okMsg : errMsg, true);
     });
-    connect(proc, &QProcess::errorOccurred, this, [errMsg, finish](QProcess::ProcessError err) {
-        if (err == QProcess::FailedToStart)
+    connect(proc, &QProcess::errorOccurred, proc, [proc, errMsg, finish](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            proc->deleteLater();
             finish(errMsg, false);
+        }
     });
     timer->start(20000);
     proc->start(program, arguments);
@@ -984,6 +998,20 @@ void SystemTools::refreshLinuxApps(bool force)
     });
 }
 
+QString SystemTools::resolveStreamTubeBin() const
+{
+    const QStringList candidates = {
+        QDir::homePath() + QStringLiteral("/.local/bin/streamtube"),
+        QStringLiteral("/usr/local/bin/streamtube"),
+        QStringLiteral("/usr/local/lib/naomi/naomi-streamtube"),
+    };
+    for (const QString &path : candidates) {
+        if (executable(path))
+            return path;
+    }
+    return QStandardPaths::findExecutable(QStringLiteral("streamtube"));
+}
+
 void SystemTools::clearOcrResult()
 {
     if (m_ocrResult.isEmpty() && m_ocrError.isEmpty())
@@ -1119,15 +1147,56 @@ void SystemTools::bootAndroid()
 void SystemTools::run(Operation op, const QString &program, const QStringList &arguments)
 {
     m_operation = op;
+    const quint64 gen = ++m_opGen;
+    auto *proc = new QProcess(this);
+    proc->setStandardInputFile(QProcess::nullDevice());
+    proc->setStandardErrorFile(QProcess::nullDevice());
+    m_activeProcess = proc;
+    QPointer<SystemTools> self(this);
+    connect(proc, &QProcess::finished, proc, [self, proc, gen](int code, QProcess::ExitStatus status) {
+        proc->deleteLater();
+        if (self)
+            self->complete(proc, gen, status == QProcess::NormalExit && code == 0);
+    });
+    connect(proc, &QProcess::errorOccurred, proc, [self, proc, gen](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) {
+            proc->deleteLater();
+            if (self)
+                self->complete(proc, gen, false);
+        }
+    });
     emit changed();
     m_timeout.start(kTimeoutMs);
-    m_process.start(program, arguments);
+    proc->start(program, arguments);
 }
 
-void SystemTools::complete(bool ok)
+void SystemTools::onVpnTimeout()
 {
+    if (m_operation == Operation::Idle || m_operation == Operation::Reboot)
+        return;
+    ++m_opGen;
+    if (QProcess *proc = m_activeProcess.data()) {
+        m_activeProcess = nullptr;
+        if (proc->state() != QProcess::NotRunning) {
+            proc->kill();
+            proc->setParent(nullptr);
+        } else {
+            proc->deleteLater();
+        }
+    }
+    m_vpnError = QStringLiteral("Превышено время ожидания VPN");
+    m_operation = Operation::Idle;
+    emit changed();
+}
+
+void SystemTools::complete(QProcess *proc, quint64 gen, bool ok)
+{
+    if (gen != m_opGen)
+        return;
     m_timeout.stop();
-    const QString output = QString::fromUtf8(m_process.readAllStandardOutput()).trimmed();
+    if (m_activeProcess == proc)
+        m_activeProcess = nullptr;
+    const QString output = proc ? QString::fromUtf8(proc->readAllStandardOutput()).trimmed() : QString();
     if (m_operation == Operation::List) {
         // vpn list: одно имя в строке, допускаем отступ и маркер списка.
         static const QRegularExpression name(QStringLiteral(R"(^\s*(?:[-*]\s+)?([a-zA-Z0-9][a-zA-Z0-9_.-]{0,63})\s*$)"));

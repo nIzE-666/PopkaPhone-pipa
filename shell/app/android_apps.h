@@ -43,6 +43,8 @@ class AndroidApps : public QObject
     Q_PROPERTY(QVariantList tasks READ tasks NOTIFY tasksChanged)
     Q_PROPERTY(bool frozen READ frozen NOTIFY frozenChanged)           // заморожен столом (никто не смотрит)
     Q_PROPERTY(bool asleep READ asleep NOTIFY asleepChanged)           // усыплён столом (окон Android не видно)
+    Q_PROPERTY(int launchingCount READ launchingCount NOTIFY launchingChanged)
+    Q_PROPERTY(QStringList launchingPackages READ launchingPackages NOTIFY launchingChanged)
 public:
     explicit AndroidApps(const QString &waylandSocket, QObject *parent = nullptr);
 
@@ -52,6 +54,15 @@ public:
     QVariantList tasks() const { return m_tasks; }
     bool frozen() const { return m_frozen; }
     bool asleep() const { return m_asleep; }
+    bool seen() const noexcept { return m_seen; }
+    int launchingCount() const { return int(m_launchedAt.size()); }
+    QStringList launchingPackages() const { return m_launchedAt.keys(); }
+    Q_INVOKABLE void markWindowShown(const QString &pkg);
+
+    // Deterministic F0592 unit-test hooks (avoid spawning Waydroid in headless tests)
+    void simulateLaunchForTest(const QString &pkg, qint64 ageMs = 0);
+    void pruneExpiredLaunches(qint64 nowMs = 0);
+    void simulateSessionGoneForTest();
     // Видно ли на столе хоть одно окно Android (Desktop.qml, androidSeen). Не видно grace мс подряд — Android спит,
     // как телефон с погашенным экраном (naomid Android.Sleep): свёрнутая или закрытая окном стола игра иначе работала
     // на полную — ядро, видеочип, 3 Вт (docs/ANDROID-AUDIT.md, находка 3). Видно — просыпается сразу (~0,2 с);
@@ -104,6 +115,7 @@ signals:
     void stateChanged();
     void window(QObject *toplevel, QObject *xdgSurface);   // окно Android (Main.qml → стол)
     void launching(const QString &pkg);                    // приложение просили — его окно ещё в пути
+    void launchingChanged();
     void tasksChanged();
     void frozenChanged();
     void asleepChanged();
@@ -130,6 +142,9 @@ private:
     QTimer m_startTimeout;              // включается дольше 180 с — встал (служба вывода не отметилась)
     qint64 m_restartedAt = 0;           // когда перезапускали сами (мс), — не чаще раза в 5 минут
     QHash<QString, qint64> m_launchedAt;   // пакет → когда просили открыть (мс)
+    QTimer m_launchTtlTimer;               // F0592: 90 s TTL cleanup for m_launchedAt
+    static constexpr qint64 kLaunchTtlMs = 90000;
+    bool m_seen = false;
 
     QString m_socket;
     bool m_installed = false;
@@ -142,6 +157,9 @@ private:
     bool m_bgFrozen = false;     // окна Android скрыты в фоне > 15 с — авто-заморозка LXC (0% CPU)
     bool m_frozen = false;
     bool m_freezeInFlight = false;
+    int m_freezeFailures = 0;
+    quint64 m_sessionGen = 0;
+    QTimer m_freezeRetry;
     void sleep(bool on);
     void sendSleep();
     void updateIdleStop();

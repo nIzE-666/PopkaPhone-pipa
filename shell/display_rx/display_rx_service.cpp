@@ -45,13 +45,18 @@ DisplayRxService::DisplayRxService(QObject *parent)
             return;
         }
         m_streamConfigured = false;
+        m_waitingKey = true;
         const uint64_t now = nowMs();
-        if (connected() && (now - m_lastDecoderRestartMs >= 1000)) {
+        if (connected() && !m_decoderRestartPending && (now - m_lastDecoderRestartMs >= 1000)) {
             m_lastDecoderRestartMs = now;
+            m_decoderRestartPending = true;
             QTimer::singleShot(200, this, [this] {
+                m_decoderRestartPending = false;
                 if (!m_active || m_movieActive || !connected())
                     return;
                 resetStreamCounters();
+                m_waitingKey = true;
+                m_lastStartAttemptMs = nowMs();
                 m_streamConfigured = m_decoder.startStream(m_streamHevc, m_streamFullRange);
                 sendRecover(true);
             });
@@ -89,6 +94,10 @@ DisplayRxService::DisplayRxService(QObject *parent)
             if (!connected()) {
                 m_decoder.stop();
                 m_streamConfigured = false;
+                m_decoderRestartPending = false;
+                m_lastStartAttemptMs = 0;
+                m_movieActive = false;
+                m_hostSleeping = false;
                 resetStreamCounters();
             }
             emit stateChanged();
@@ -162,6 +171,8 @@ void DisplayRxService::stop()
     m_decoder.stop();
     resetStreamCounters();
     m_streamConfigured = false;
+    m_decoderRestartPending = false;
+    m_lastStartAttemptMs = 0;
     m_hostSleeping = false;
     m_movieActive = false;
 
@@ -246,6 +257,8 @@ void DisplayRxService::onUsbNewConnection()
         m_usbClient = sock;
         m_usbClient->setSocketOption(QAbstractSocket::LowDelayOption, 1);
         m_usbRxBuf.clear();
+        m_decoderRestartPending = false;
+        m_lastStartAttemptMs = 0;
         resetStreamCounters();
         connect(m_usbClient, &QTcpSocket::readyRead, this, &DisplayRxService::onUsbReadyRead);
         connect(m_usbClient, &QTcpSocket::disconnected, this, &DisplayRxService::onUsbDisconnected);
@@ -272,6 +285,10 @@ void DisplayRxService::onUsbDisconnected()
     if (!connected()) {
         m_decoder.stop();
         m_streamConfigured = false;
+        m_decoderRestartPending = false;
+        m_lastStartAttemptMs = 0;
+        m_movieActive = false;
+        m_hostSleeping = false;
         resetStreamCounters();
     } else if (m_udpConnected) {
         // Бесшовный failover на Wi-Fi: немедленно запрашиваем свежий IDR.
@@ -844,13 +861,21 @@ void DisplayRxService::drainBufferedFrames()
 
 void DisplayRxService::deliverFrame(uint32_t frameId, uint64_t captureUs, uint8_t flags, const QByteArray &au)
 {
+    if (m_decoderRestartPending)
+        return;
     const bool hevc = (flags & VideoCodecHevc) != 0;
     const bool fullRange = (flags & VideoFullRange) != 0;
     const bool key = (flags & VideoKeyFrame) != 0;
     if (!m_streamConfigured || m_streamHevc != hevc || m_streamFullRange != fullRange) {
+        const uint64_t now = nowMs();
+        if (!m_streamConfigured && m_lastStartAttemptMs != 0 && (now - m_lastStartAttemptMs) < 1000)
+            return;
         m_streamHevc = hevc;
         m_streamFullRange = fullRange;
+        m_lastStartAttemptMs = now;
         m_streamConfigured = m_decoder.startStream(hevc, fullRange);
+        if (!m_streamConfigured)
+            return;
     }
 
     const uint64_t t0 = nowNs();

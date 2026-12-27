@@ -4,9 +4,12 @@
 #include <QQuickWindow>
 #include <QSGGeometry>
 #include <QSGGeometryNode>
+#include <QSGImageNode>
 #include <QSGOpaqueTextureMaterial>
 #include <QSGRectangleNode>
+#include <QSGRendererInterface>
 #include <QSGTexture>
+#include <QTransform>
 #include <rhi/qrhi.h>
 
 #include <algorithm>
@@ -88,11 +91,16 @@ public:
     QSGGeometryNode *quad = nullptr;
     QSGOpaqueTextureMaterial *mat = nullptr;
     CameraRhiTexture *tex = nullptr;
+    QSGImageNode *swImage = nullptr;
+    QSGTexture *swTex = nullptr;
     quint64 uploadedSerial = 0;
+    int swUploadedRot = -1;
+    bool swUploadedMirrored = false;
 
     ~ViewfinderNode() override
     {
         delete tex;
+        delete swTex;
     }
 };
 
@@ -238,11 +246,69 @@ QSGNode *CameraViewfinder::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData
             root->quad = nullptr;
             root->mat = nullptr;
         }
+        if (root->swImage) {
+            root->removeChildNode(root->swImage);
+            delete root->swImage;
+            root->swImage = nullptr;
+        }
+        delete root->swTex;
+        root->swTex = nullptr;
         return root;
     }
 
     const QRectF drawRect = computeDrawRect(frame.size());
     m_lastDrawRect = drawRect;
+
+    // Fallback for Qt Quick Software backend (used when QT_WAYLAND_CLIENT_BUFFER_INTEGRATION=none
+    // so GUI does not contend with CameraEngine's offscreen Android EGL context — F0275).
+    const bool softwareBackend = !win->rendererInterface()
+        || win->rendererInterface()->graphicsApi() == QSGRendererInterface::Software;
+    if (softwareBackend) {
+        if (root->quad) {
+            root->removeChildNode(root->quad);
+            delete root->quad;
+            root->quad = nullptr;
+            root->mat = nullptr;
+        }
+        if (!root->swImage) {
+            root->swImage = win->createImageNode();
+            root->swImage->setFiltering(QSGTexture::Linear);
+            root->swImage->setOwnsTexture(false);
+            root->appendChildNode(root->swImage);
+        }
+        if (root->uploadedSerial != serial || root->swUploadedRot != m_rotationDegrees
+            || root->swUploadedMirrored != m_mirrored || !root->swTex) {
+            QImage img = frame;
+            if (m_rotationDegrees != 0) {
+                QTransform xf;
+                xf.rotate(m_rotationDegrees);
+                img = img.transformed(xf, Qt::FastTransformation);
+            }
+            if (m_mirrored)
+                img = img.mirrored(true, false);
+            QSGTexture *newTex = win->createTextureFromImage(img, QQuickWindow::TextureIsOpaque);
+            if (newTex) {
+                root->swImage->setTexture(newTex);
+                delete root->swTex;
+                root->swTex = newTex;
+                root->uploadedSerial = serial;
+                root->swUploadedRot = m_rotationDegrees;
+                root->swUploadedMirrored = m_mirrored;
+                root->swImage->markDirty(QSGNode::DirtyMaterial);
+            }
+        }
+        root->swImage->setRect(drawRect);
+        root->swImage->markDirty(QSGNode::DirtyGeometry);
+        return root;
+    }
+
+    if (root->swImage) {
+        root->removeChildNode(root->swImage);
+        delete root->swImage;
+        root->swImage = nullptr;
+    }
+    delete root->swTex;
+    root->swTex = nullptr;
 
     if (!root->quad) {
         root->quad = new QSGGeometryNode;

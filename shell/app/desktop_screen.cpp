@@ -1,5 +1,6 @@
 #include "desktop_screen.h"
 #include "device_profile.h"
+#include "g2_squircle.h"
 #include "scene_rotation.h"
 #include "naomi_display.h"
 
@@ -24,7 +25,10 @@
 #include <QQuickWindow>
 #include <QWaylandCompositor>
 #include <QWaylandOutputMode>
+#include <QWaylandQuickItem>
 #include <QWaylandQuickOutput>
+#include <QWaylandSurface>
+#include <QWaylandView>
 #include <QtWaylandCompositor/private/qwaylandpresentationtime_p.h>
 #include <private/qqmldata_p.h>        // трасса: где в QML элемент (traceScene)
 #include <private/qquickitem_p.h>      // трасса: что в сцене сменилось к кадру
@@ -52,6 +56,8 @@
 #include <wayland-server-core.h>
 
 Q_LOGGING_CATEGORY(lcDesktop, "naomi.desktop")
+Q_LOGGING_CATEGORY(lcSolarisHost, "naomi.shell.v2.host")
+Q_LOGGING_CATEGORY(lcSolarisFallback, "naomi.shell.v2.fallback")
 
 // Для главного EGL-контекста композитора naomi-shell (QSGRenderThread на eglfs_naomi) запрашиваем
 // EGL_CONTEXT_PRIORITY_HIGH_IMG, чтобы Adreno GMU вытеснял тяжёлые шейдеры браузера/игр в пользу оболочки.
@@ -313,25 +319,9 @@ private:
 
 } // namespace
 
-namespace {
-// четверть суперэллипса |x|^5 + |y|^5 = 1 (bcdesk, corner_path): 17 точек, (cos t)^0,4 и (sin t)^0,4
-const std::array<QPointF, 17> &unitCorner()
-{
-    static const std::array<QPointF, 17> u = [] {
-        std::array<QPointF, 17> a;
-        for (int j = 0; j <= 16; ++j) {
-            const double t = j / 16.0 * M_PI / 2;
-            a[size_t(j)] = QPointF(std::pow(std::max(std::cos(t), 0.0), 0.4), std::pow(std::max(std::sin(t), 0.0), 0.4));
-        }
-        return a;
-    }();
-    return u;
-}
-} // namespace
-
 QPolygonF DesktopScreen::outline(qreal x, qreal y, qreal w, qreal h, qreal e) const
 {
-    const auto &u = unitCorner();
+    static const std::vector<QPointF> u = naomi::compositor::buildG2SuperellipseCorner(17);
     struct C { qreal cx, cy; int sx, sy; bool down; };
     const C corners[] = {{x + w - e, y + e, 1, -1, true}, {x + w - e, y + h - e, 1, 1, false},
                          {x + e, y + h - e, -1, 1, true}, {x + e, y + e, -1, -1, false}};
@@ -349,7 +339,7 @@ QPolygonF DesktopScreen::outline(qreal x, qreal y, qreal w, qreal h, qreal e) co
 
 QPolygonF DesktopScreen::outlineTop(qreal x, qreal y, qreal w, qreal h, qreal e) const
 {
-    const auto &u = unitCorner();
+    static const std::vector<QPointF> u = naomi::compositor::buildG2SuperellipseCorner(17);
     QPolygonF pts;
     pts.reserve(38);
     auto arc = [&](qreal cx, int sx, bool down) {
@@ -390,6 +380,8 @@ DesktopScreen::DesktopScreen(QQmlEngine *engine, const QString &qml, QSize logic
     , m_native(nativeWindow != nullptr)
     , m_sceneRotation(sceneRotation)
 {
+    m_hudTimingTimer.setInterval(1000);
+    connect(&m_hudTimingTimer, &QTimer::timeout, this, &DesktopScreen::phaseTimingsChanged);
     if (m_native) {
         m_window = nativeWindow;
         m_window->resize(logical);
@@ -419,11 +411,15 @@ DesktopScreen::DesktopScreen(QQmlEngine *engine, const QString &qml, QSize logic
 
 DesktopScreen::~DesktopScreen()
 {
+    if (m_window && m_native)
+        m_window->removeEventFilter(this);
+    m_hudTimingTimer.stop();
     if (m_ownClock)
         setClock(false);
     if (m_incubator && m_engine->incubationController() == m_incubator)
         m_engine->setIncubationController(nullptr);   // движок переживёт стол
-    delete m_root;
+    QQuickItem *root = std::exchange(m_root, nullptr);
+    delete root;
     if (!m_native)
         delete m_window;
     delete m_control;
@@ -437,6 +433,22 @@ DesktopScreen::~DesktopScreen()
 void DesktopScreen::setCompositor(QWaylandCompositor *compositor, QWaylandQuickOutput *nativeOutput)
 {
     m_compositor = compositor;
+    if (m_compositor) {
+        connect(m_compositor, &QWaylandCompositor::surfaceCreated, this, [this](QWaylandSurface *surface) {
+            if (!surface)
+                return;
+            {
+                std::lock_guard<std::mutex> lock(m_surfacesMutex);
+                m_surfaces.append(surface);
+            }
+            connect(surface, &QObject::destroyed, this, [this, surface] {
+                std::lock_guard<std::mutex> lock(m_surfacesMutex);
+                m_surfaces.removeIf([surface](const QPointer<QWaylandSurface> &p) {
+                    return p.isNull() || p.data() == surface;
+                });
+            });
+        });
+    }
     m_output = m_native ? nativeOutput : new QWaylandQuickOutput(compositor, m_window);
     Q_ASSERT(m_output);
     // Шлём wl_surface.frame callback сразу после sync (а не после eglSwapBuffers), чтобы клиенты
@@ -466,6 +478,103 @@ void DesktopScreen::setCompositor(QWaylandCompositor *compositor, QWaylandQuickO
     m_presentation->initialize();
 }
 
+void DesktopScreen::setFallbackChain(QList<ShellEntry> chain)
+{
+    m_fallbackChain = std::move(chain);
+    if (!m_fallbackChain.isEmpty() && m_activeShellMode.isEmpty()) {
+        m_activeShellMode = m_fallbackChain.constFirst().modeName;
+        emit activeShellModeChanged();
+    }
+}
+
+void DesktopScreen::setExternalFallbackReason(const QString &reason)
+{
+    m_externalFallbackReason = reason;
+    if (m_fallbackReason.isEmpty())
+        m_fallbackReason = reason;
+}
+
+DesktopScreen::PhaseTimingSnapshot DesktopScreen::phaseTimings() const
+{
+    const qint64 now = steadyUs();
+    const qint64 cutoff = now - 5'000'000LL;
+    const qint64 lastInput = m_lastInputUs.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(m_timingMutex);
+    PhaseTimingSnapshot snap = m_timingSnapshot;
+    int idleCount = 0;
+    for (qint64 ts : m_idleFrameTimesUs) {
+        if (ts >= cutoff && ts > lastInput)
+            ++idleCount;
+    }
+    snap.framesInIdle = idleCount;
+    return snap;
+}
+
+void DesktopScreen::setHudTimingUpdates(bool enabled)
+{
+    if (enabled) {
+        if (!m_hudTimingTimer.isActive())
+            m_hudTimingTimer.start();
+    } else {
+        m_hudTimingTimer.stop();
+    }
+}
+
+void DesktopScreen::notifyInputActivity()
+{
+    m_lastInputUs.store(steadyUs(), std::memory_order_relaxed);
+}
+
+bool DesktopScreen::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == m_window && event) {
+        switch (event->type()) {
+        case QEvent::TouchBegin:
+        case QEvent::TouchUpdate:
+        case QEvent::TouchEnd:
+        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonRelease:
+        case QEvent::MouseMove:
+        case QEvent::Wheel:
+        case QEvent::KeyPress:
+        case QEvent::KeyRelease:
+            notifyInputActivity();
+            break;
+        default:
+            break;
+        }
+    }
+    return QObject::eventFilter(watched, event);
+}
+
+void DesktopScreen::forEachVisibleSurface(const std::function<void(QWaylandSurface *)> &fn)
+{
+    if (!m_output)
+        return;
+    std::lock_guard<std::mutex> lock(m_surfacesMutex);
+    for (const QPointer<QWaylandSurface> &sp : std::as_const(m_surfaces)) {
+        QWaylandSurface *s = sp.data();
+        if (!s)
+            continue;
+        const auto views = s->views();
+        bool visibleOnOutput = false;
+        for (QWaylandView *v : views) {
+            if (!v || v->output() != m_output)
+                continue;
+            if (auto *item = qobject_cast<QQuickItem *>(v->renderObject())) {
+                if (!item->isVisible())
+                    continue;
+                if (auto *wi = qobject_cast<QWaylandQuickItem *>(item); wi && !wi->isPaintEnabled())
+                    continue;
+            }
+            visibleOnOutput = true;
+            break;
+        }
+        if (visibleOnOutput)
+            fn(s);
+    }
+}
+
 bool DesktopScreen::showNative()
 {
     if (!m_native || !loadScene())
@@ -488,6 +597,7 @@ bool DesktopScreen::showNative()
         qCInfo(lcDesktop, "кэш шейдеров RHI: %s", qPrintable(cacheFile));
     }
     resizeNative();
+    m_window->installEventFilter(this);
     connect(m_window, &QWindow::widthChanged, this, &DesktopScreen::resizeNative);
     connect(m_window, &QWindow::heightChanged, this, &DesktopScreen::resizeNative);
     // В потоке отрисовки (пока GUI-поток заблокирован в sync):
@@ -497,6 +607,7 @@ bool DesktopScreen::showNative()
     //    чтобы Stream Tube, Telegram и браузер начинали следующий кадр параллельно с HWC2 present,
     //    но полностью замирали при выключенном экране.
     connect(m_window, &QQuickWindow::beforeSynchronizing, this, [this] {
+        m_syncStartUs = steadyUs();
         static std::once_flag prioOnce;
         std::call_once(prioOnce, [] {
             int rc = ::setpriority(PRIO_PROCESS, 0, -8);
@@ -533,16 +644,34 @@ bool DesktopScreen::showNative()
                 }
             }
         });
-        if (m_output)
-            m_output->frameStarted();
+        forEachVisibleSurface([](QWaylandSurface *s) { s->frameStarted(); });
     }, Qt::DirectConnection);
     connect(m_window, &QQuickWindow::afterSynchronizing, this, [this] {
+        const qint64 now = steadyUs();
+        {
+            std::lock_guard<std::mutex> lock(m_timingMutex);
+            m_timingSnapshot.guiPolishSyncMs = (m_syncStartUs > 0) ? double(now - m_syncStartUs) / 1000.0 : 0.0;
+        }
         if (!m_displayActive.load(std::memory_order_acquire))
             return;
-        if (m_output)
-            m_output->sendFrameCallbacks();
+        forEachVisibleSurface([](QWaylandSurface *s) { s->sendFrameCallbacks(); });
         if (m_compositor && m_compositor->display())
             wl_display_flush_clients(m_compositor->display());
+    }, Qt::DirectConnection);
+    connect(m_window, &QQuickWindow::beforeRendering, this, [this] {
+        m_renderStartUs = steadyUs();
+    }, Qt::DirectConnection);
+    connect(m_window, &QQuickWindow::afterRendering, this, [this] {
+        const qint64 now = steadyUs();
+        const double renderMs = (m_renderStartUs > 0) ? double(now - m_renderStartUs) / 1000.0 : 0.0;
+        const qint64 lastInput = m_lastInputUs.load(std::memory_order_relaxed);
+        const qint64 cutoff = now - 5'000'000LL;
+        std::lock_guard<std::mutex> lock(m_timingMutex);
+        m_timingSnapshot.renderThreadMs = renderMs;
+        while (!m_idleFrameTimesUs.empty() && m_idleFrameTimesUs.front() < cutoff)
+            m_idleFrameTimesUs.pop_front();
+        if (now > lastInput)
+            m_idleFrameTimesUs.push_back(now);
     }, Qt::DirectConnection);
     const auto lastVsyncFn = reinterpret_cast<NaomiLastVsyncNsFn>(
         QGuiApplication::platformFunction(kNaomiLastVsyncNs));
@@ -573,9 +702,8 @@ void DesktopScreen::setDisplayActive(bool on)
     const bool prev = m_displayActive.exchange(on, std::memory_order_acq_rel);
     if (!m_native || !on || prev)
         return;
-    // Дисплей проснулся: немедленно раздаём отложенные Wayland frame callbacks и просим свежий кадр.
-    if (m_output)
-        m_output->sendFrameCallbacks();
+    // Дисплей проснулся: немедленно раздаём отложенные Wayland frame callbacks только видимым окнам и просим свежий кадр.
+    forEachVisibleSurface([](QWaylandSurface *s) { s->sendFrameCallbacks(); });
     if (m_compositor && m_compositor->display())
         wl_display_flush_clients(m_compositor->display());
     if (m_window)
@@ -772,26 +900,71 @@ bool DesktopScreen::init()
 
 bool DesktopScreen::loadScene()
 {
-    auto tryLoad = [this](const QString &path) -> QQuickItem * {
-        QQmlComponent component(m_engine, QUrl::fromLocalFile(path));
+    auto tryLoad = [this](const ShellEntry &entry, QString &errOut) -> QQuickItem * {
+        QQmlComponent component(m_engine, QUrl::fromLocalFile(entry.qmlPath));
         QQuickItem *item = qobject_cast<QQuickItem *>(component.create(m_engine->rootContext()));
-        if (!item)
-            qCWarning(lcDesktop) << "стол (" << path << "):" << component.errors();
+        if (!item) {
+            QStringList msgs;
+            for (const QQmlError &e : component.errors())
+                msgs.append(e.toString());
+            errOut = msgs.isEmpty() ? QStringLiteral("root item creation failed") : msgs.join(QStringLiteral("; "));
+            const QString fullErr = QStringLiteral("scene load failed [%1] (%2): %3")
+                .arg(entry.modeName, entry.qmlPath, errOut);
+            qCWarning(lcSolarisFallback, "%s", qPrintable(fullErr));
+            if (m_errorCallback)
+                m_errorCallback(fullErr);
+        }
         return item;
     };
+
+    QList<ShellEntry> chain = m_fallbackChain;
+    if (chain.isEmpty())
+        chain.append(ShellEntry{m_activeShellMode.isEmpty() ? QStringLiteral("legacy") : m_activeShellMode, m_qml});
+
     m_usedFallback = false;
-    m_root = tryLoad(m_qml);
-    if (!m_root && !m_fallbackQml.isEmpty() && m_fallbackQml != m_qml) {
-        qCWarning(lcDesktop, "переключаюсь на резервную сцену %s", qPrintable(m_fallbackQml));
-        m_root = tryLoad(m_fallbackQml);
-        m_usedFallback = (m_root != nullptr);
+    m_root = nullptr;
+    QString firstError;
+    QString loadedMode;
+    QString loadedPath;
+
+    for (int i = 0; i < chain.size(); ++i) {
+        const ShellEntry &entry = chain[i];
+        if (i > 0)
+            qCWarning(lcSolarisFallback, "переключаюсь на резервную сцену [%s]: %s",
+                      qPrintable(entry.modeName), qPrintable(entry.qmlPath));
+        QString err;
+        m_root = tryLoad(entry, err);
+        if (m_root) {
+            m_usedFallback = (i > 0);
+            loadedMode = entry.modeName;
+            loadedPath = entry.qmlPath;
+            break;
+        }
+        if (firstError.isEmpty())
+            firstError = QStringLiteral("%1: %2").arg(entry.modeName, err);
     }
+
     if (!m_root)
         return false;
+
+    if (m_usedFallback) {
+        m_fallbackReason = m_externalFallbackReason.isEmpty()
+            ? firstError
+            : (m_externalFallbackReason + QStringLiteral("; ") + firstError);
+    } else {
+        m_fallbackReason = m_externalFallbackReason;
+    }
+
+    if (loadedMode != m_activeShellMode) {
+        m_activeShellMode = loadedMode;
+        emit activeShellModeChanged();
+    }
+
     m_root->setParentItem(m_window->contentItem());
     m_root->setSize(m_logical);
-    qCInfo(lcDesktop, "стол %dx%d точек, кадр %dx%d (%s)", m_logical.width(), m_logical.height(), m_pixels.width(),
-           m_pixels.height(), m_usedFallback ? "fallback legacy" : qPrintable(m_qml));
+    qCInfo(lcSolarisHost, "стол %dx%d точек, кадр %dx%d (mode=%s, fallback=%s, path=%s)",
+           m_logical.width(), m_logical.height(), m_pixels.width(), m_pixels.height(),
+           qPrintable(m_activeShellMode), m_usedFallback ? "yes" : "no", qPrintable(loadedPath));
     return true;
 }
 
@@ -1058,10 +1231,9 @@ void DesktopScreen::render()
     const qint64 b = steadyUs();
     m_control->beginFrame();
     m_control->sync();
-    // «рисуй дальше» программам стола — сразу после sync (их буферы уже взяты в сцену), а не после отрисовки: так
-    // браузер получал его на ~5 мс позже и, рисуя свой кадр 7–8 мс, не успевал к следующему такту
-    if (m_output)
-        m_output->sendFrameCallbacks();
+    // «рисуй дальше» программам стола — сразу после sync (их буферы уже взяты в сцену), но только видимым окнам:
+    // скрытые в фоне программы (keepAwake) не тратят CPU на невидимые кадры.
+    forEachVisibleSurface([](QWaylandSurface *s) { s->sendFrameCallbacks(); });
     const qint64 c = steadyUs();
     if (!echo)
         m_control->render();

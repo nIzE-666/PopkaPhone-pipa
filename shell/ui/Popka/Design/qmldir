@@ -1,0 +1,6 @@
+module Popka.Design
+singleton Tokens 1.0 Tokens.qml
+AppIcon 1.0 AppIcon.qml
+MonolithButton 1.0 MonolithButton.qml
+MonolithSlider 1.0 MonolithSlider.qml
+MonolithSwitch 1.0 MonolithSwitch.qml

@@ -35,6 +35,7 @@ class AndroidSound : public QObject
     Q_OBJECT
 public:
     explicit AndroidSound(QObject *parent = nullptr);
+    ~AndroidSound() override;
     void start();   // Android включается: «приёмная» есть и на паузе, слежка за потоками
     void stop();    // Android выключился: слежка — прочь, «приёмную» — выгрузить
 
@@ -60,6 +61,8 @@ private:
 
     bool m_on = false;
     bool m_loading = false;     // «приёмная» создаётся
+    bool m_wantSubscribe = false; // перезапустить m_events сразу после завершения kill()
+    quint64 m_gen = 0;          // поколение start/stop для отсечения устаревших async pactl-колбэков
     QProcess m_events;          // pactl subscribe
     QTimer m_check;             // проход — пачкой событий
     QTimer m_retry;             // PulseAudio пропал — снова через 2 с

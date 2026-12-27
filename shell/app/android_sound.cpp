@@ -42,15 +42,21 @@ AndroidSound::AndroidSound(QObject *parent)
 
     m_events.setProcessChannelMode(QProcess::MergedChannels);
     connect(&m_events, &QProcess::readyRead, this, [this] {
-        // «Event 'new' on sink-input #576»; выходы — тоже: «приёмную» могли выгрузить (PulseAudio перезапустился)
-        static const QRegularExpression re("^Event '(new|change)' on (sink-input|sink) #");
+        // «Event 'new' on sink-input #576»; ловим также remove — если «приёмную» выгрузили
+        static const QRegularExpression re("^Event '(new|change|remove)' on (sink-input|sink) #");
         while (m_events.canReadLine())
             if (re.match(QString::fromUtf8(m_events.readLine())).hasMatch())
                 m_check.start();
     });
     connect(&m_events, &QProcess::finished, this, [this] {
-        if (m_on)
+        if (!m_on)
+            return;
+        if (m_wantSubscribe) {
+            m_wantSubscribe = false;
+            subscribe();
+        } else {
             m_retry.start();
+        }
     });
 
     m_timeout.setSingleShot(true);
@@ -75,11 +81,33 @@ AndroidSound::AndroidSound(QObject *parent)
     });
 }
 
+AndroidSound::~AndroidSound()
+{
+    m_on = false;
+    ++m_gen;
+    m_retry.stop();
+    m_check.stop();
+    m_timeout.stop();
+    m_events.disconnect(this);
+    m_sh.disconnect(this);
+    if (m_events.state() != QProcess::NotRunning) {
+        m_events.kill();
+        m_events.waitForFinished(500);
+    }
+    if (m_sh.state() != QProcess::NotRunning) {
+        m_sh.kill();
+        m_sh.waitForFinished(500);
+    }
+}
+
 void AndroidSound::start()
 {
     if (m_on)
         return;
     m_on = true;
+    ++m_gen;
+    m_loading = false;
+    m_retry.stop();
     subscribe();
 }
 
@@ -88,12 +116,17 @@ void AndroidSound::stop()
     if (!m_on)
         return;
     m_on = false;
+    const quint64 gen = ++m_gen;
     m_loading = false;
+    m_wantSubscribe = false;
     m_retry.stop();
     m_check.stop();
-    m_events.kill();
+    if (m_events.state() != QProcess::NotRunning)
+        m_events.kill();
     m_corked.clear();
-    pactl({"-f", "json", "list", "sinks"}, [this](const QByteArray &list) {
+    pactl({"-f", "json", "list", "sinks"}, [this, gen](const QByteArray &list) {
+        if (m_on || m_gen != gen)
+            return;
         for (const QJsonValue &v : QJsonDocument::fromJson(list).array())
             if (v.toObject().value("name").toString() == QLatin1String(kRoom))
                 pactl({"unload-module", QString::number(v.toObject().value("owner_module").toInt())});
@@ -104,6 +137,12 @@ void AndroidSound::subscribe()
 {
     if (!m_on)
         return;
+    if (m_events.state() != QProcess::NotRunning) {
+        m_wantSubscribe = true;
+        check();
+        return;
+    }
+    m_wantSubscribe = false;
     m_events.start("pactl", {"subscribe"});
     check();
 }
@@ -160,7 +199,10 @@ void AndroidSound::check()
 {
     if (!m_on)
         return;
-    pactl({"-f", "json", "list", "sinks"}, [this](const QByteArray &sinks) {
+    const quint64 gen = m_gen;
+    pactl({"-f", "json", "list", "sinks"}, [this, gen](const QByteArray &sinks) {
+        if (!m_on || m_gen != gen)
+            return;
         int room = -1;
         for (const QJsonValue &v : QJsonDocument::fromJson(sinks).array())
             if (v.toObject().value("name").toString() == QLatin1String(kRoom))
@@ -170,10 +212,16 @@ void AndroidSound::check()
                 m_loading = true;
                 pactl({"load-module", "module-null-sink", QStringLiteral("sink_name=%1").arg(kRoom), "rate=48000",
                        "channels=2", "format=s16le", "sink_properties=device.description=Android"},
-                      [this](const QByteArray &) {
-                          // на паузе (пользователем — сама с неё не сходит): поток ждёт переезда, не играя
-                          pactl({"suspend-sink", kRoom, "1"}, [this](const QByteArray &) {
+                      [this, gen](const QByteArray &) {
+                          if (!m_on || m_gen != gen) {
                               m_loading = false;
+                              return;
+                          }
+                          // на паузе (пользователем — сама с неё не сходит): поток ждёт переезда, не играя
+                          pactl({"suspend-sink", kRoom, "1"}, [this, gen](const QByteArray &) {
+                              m_loading = false;
+                              if (!m_on || m_gen != gen)
+                                  return;
                               qCInfo(lcAndroidSound, "звук Android: «приёмная» %s создана (на паузе)", kRoom);
                               check();
                           });
@@ -181,7 +229,9 @@ void AndroidSound::check()
             }
             return;
         }
-        pactl({"-f", "json", "list", "sink-inputs"}, [this, room](const QByteArray &inputs) {
+        pactl({"-f", "json", "list", "sink-inputs"}, [this, gen, room](const QByteArray &inputs) {
+            if (!m_on || m_gen != gen)
+                return;
             const qint64 now = QDateTime::currentMSecsSinceEpoch();
             QHash<int, qint64> corked;
             bool recheck = false;
@@ -209,7 +259,10 @@ void AndroidSound::check()
             }
             m_corked = corked;
             if (recheck)
-                QTimer::singleShot(kCorkedMs + 100, this, [this] { check(); });
+                QTimer::singleShot(kCorkedMs + 100, this, [this, gen] {
+                    if (m_on && m_gen == gen)
+                        check();
+                });
         });
     });
 }

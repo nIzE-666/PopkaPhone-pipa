@@ -1,18 +1,51 @@
 #pragma once
 
+#include <QAbstractListModel>
 #include <QObject>
 #include <QString>
 #include <QVariantList>
+#include <QVariantMap>
 
 namespace naomi::compositor {
 
-// Priliv 2.0 Omni-Spotlight search engine (< 5 ms query, zero resident daemons):
+class OmniResultsListModel : public QAbstractListModel {
+    Q_OBJECT
+public:
+    enum Roles {
+        KindRole = Qt::UserRole + 1,
+        TitleRole,
+        SubtitleRole,
+        IconRole,
+        AccentRole,
+        CanSplitRole,
+        PayloadRole,
+        AppTypeRole,
+        AppIdRole,
+        AppRole,
+        PkgRole,
+        GameRole,
+    };
+
+    explicit OmniResultsListModel(QObject *parent = nullptr);
+
+    int rowCount(const QModelIndex &parent = QModelIndex()) const override;
+    QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
+    QHash<int, QByteArray> roleNames() const override;
+
+    void syncItems(const QVariantList &next);
+
+private:
+    QList<QVariantMap> m_items;
+};
+
+// Priliv 2.0 / Solaris Omni-Spotlight search engine (< 5 ms query, zero resident daemons):
 // Unifies instant math calculator, terminal command runner (`> cmd`), open tasks,
 // system settings toggles, apps (builtin/Linux/Android/Games), and async-indexed user files.
 class OmniSearchModel : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString query READ query WRITE setQuery NOTIFY queryChanged)
     Q_PROPERTY(QVariantList results READ results NOTIFY resultsChanged)
+    Q_PROPERTY(QAbstractListModel *resultsModel READ resultsModel CONSTANT)
     Q_PROPERTY(int fileCount READ fileCount NOTIFY indexChanged)
 
 public:
@@ -22,6 +55,7 @@ public:
     void setQuery(const QString &q);
 
     QVariantList results() const { return m_results; }
+    QAbstractListModel *resultsModel() { return &m_resultsModel; }
     int fileCount() const { return m_fileIndex.size(); }
 
     Q_INVOKABLE void setAppsCatalog(const QVariantList &apps);
@@ -53,6 +87,7 @@ private:
     QVariantList m_tasks;
     QList<FileEntry> m_fileIndex;
     QVariantList m_results;
+    OmniResultsListModel m_resultsModel;
     bool m_indexing = false;
 };
 

@@ -9,7 +9,9 @@
 
 #include "stream_screen.h"
 
+#include <QList>
 #include <QObject>
+#include <QPointer>
 #include <QPolygonF>
 #include <QRect>
 #include <QSize>
@@ -17,8 +19,10 @@
 
 #include <atomic>
 #include <cstdio>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 class QAnimationDriver;
@@ -33,6 +37,7 @@ class QWaylandCompositor;
 class QWaylandOutput;
 class QWaylandPresentationTime;
 class QWaylandQuickOutput;
+class QWaylandSurface;
 
 class DesktopScreen : public QObject, public StreamScreen
 {
@@ -45,13 +50,40 @@ class DesktopScreen : public QObject, public StreamScreen
     // на долю пикселя (замер 18 ноября 2026); нижняя доля точки стола (1012 − 1348 / 1,33333) в кадр не попадает
     Q_PROPERTY(double pixelScale READ pixelScale NOTIFY pixelsChanged)
     Q_PROPERTY(QSize logicalSize READ logicalSize NOTIFY pixelsChanged)
+    Q_PROPERTY(QString activeShellMode READ activeShellMode NOTIFY activeShellModeChanged)
+    Q_PROPERTY(double guiPolishSyncMs READ guiPolishSyncMs NOTIFY phaseTimingsChanged)
+    Q_PROPERTY(double renderThreadMs READ renderThreadMs NOTIFY phaseTimingsChanged)
+    Q_PROPERTY(int framesInIdle READ framesInIdle NOTIFY phaseTimingsChanged)
 public:
+    struct ShellEntry {
+        QString modeName;
+        QString qmlPath;
+    };
+
+    struct PhaseTimingSnapshot {
+        double guiPolishSyncMs = 0.0;
+        double renderThreadMs = 0.0;
+        int framesInIdle = 0;
+    };
+
     // logical — размер в точках интерфейса, dpr — пикселей в точке: кадр — logical × dpr
     DesktopScreen(QQmlEngine *engine, const QString &qml, QSize logical, qreal dpr,
                   QQuickWindow *nativeWindow = nullptr, int sceneRotation = 0, QObject *parent = nullptr);
     ~DesktopScreen() override;
-    void setFallbackQml(const QString &qml) { m_fallbackQml = qml; }
+    void setFallbackChain(QList<ShellEntry> chain);
     bool usedFallback() const { return m_usedFallback; }
+    QString activeShellMode() const { return m_activeShellMode; }
+    QString fallbackReason() const { return m_fallbackReason; }
+    void setExternalFallbackReason(const QString &reason);
+    QQuickItem *rootItem() const { return m_root; }
+    void setErrorCallback(std::function<void(const QString &)> cb) { m_errorCallback = std::move(cb); }
+
+    PhaseTimingSnapshot phaseTimings() const;
+    double guiPolishSyncMs() const { return phaseTimings().guiPolishSyncMs; }
+    double renderThreadMs() const { return phaseTimings().renderThreadMs; }
+    int framesInIdle() const { return phaseTimings().framesInIdle; }
+    void setHudTimingUpdates(bool enabled);
+    void notifyInputActivity();
 
     QQuickWindow *window() const override { return m_window; }   // есть сразу; сцена и GL — с первым setActive
     QSize pixelSize() const override { return m_pixels; }
@@ -125,6 +157,11 @@ public:
 signals:
     void scaleChanged();
     void pixelsChanged();
+    void activeShellModeChanged();
+    void phaseTimingsChanged();
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
     bool init();
@@ -133,10 +170,15 @@ private:
     void render();
     void setClock(bool own);   // часы анимаций потока интерфейса: свои (стол смотрят) или Qt (кадрами телефона)
     void stepClock();          // анимации — на сейчас (свои часы)
+    void forEachVisibleSurface(const std::function<void(QWaylandSurface *)> &fn);
 
     QQmlEngine *m_engine;
     QString m_qml;
-    QString m_fallbackQml;
+    QList<ShellEntry> m_fallbackChain;
+    QString m_activeShellMode;
+    QString m_fallbackReason;
+    QString m_externalFallbackReason;
+    std::function<void(const QString &)> m_errorCallback;
     bool m_usedFallback = false;
     QSize m_logical, m_pixels;
     qreal m_dpr;
@@ -149,6 +191,8 @@ private:
     QWaylandCompositor *m_compositor = nullptr;
     QWaylandQuickOutput *m_output = nullptr;
     QWaylandOutput *m_winOutput = nullptr;
+    mutable std::mutex m_surfacesMutex;
+    QList<QPointer<QWaylandSurface>> m_surfaces;
     void setOutputMode();      // вывод стола: размер кадра и частота кадров стола
     bool m_fpsKnown = false;   // частота кадров стола — выводу (зритель назвал или не назвал за 2 с)
     QTimer m_defaultFps;       // зритель частоту пока не назвал — через 2 с выводу частота по умолчанию
@@ -180,6 +224,13 @@ private:
     qint64 m_statGapUs = 0, m_statFrom = 0, m_prevUs = 0;
     bool m_pulseOn = false;
     std::atomic<bool> m_displayActive{true};
+    std::atomic<qint64> m_lastInputUs{0};
+    qint64 m_syncStartUs = 0;
+    qint64 m_renderStartUs = 0;
+    mutable std::mutex m_timingMutex;
+    PhaseTimingSnapshot m_timingSnapshot;
+    std::deque<qint64> m_idleFrameTimesUs;
+    QTimer m_hudTimingTimer;
     quint64 m_pulseFrames = 0, m_pulseDrops = 0;
     std::vector<int> m_pulseWork;
     int m_pulseMissed = 0;

@@ -9,7 +9,7 @@
 
 namespace naomi::compositor {
 
-// System bridge for the Priliv tablet UI:
+// System bridge for the tablet UI:
 // 1. MPRIS media session controller (async D-Bus queries to org.mpris.MediaPlayer2.*).
 // 2. Security mode adapter for `/usr/local/bin/pipa-mode` (home / away / auto).
 // 3. Telegram SOCKS5 proxy adapter for `pipa-tg-proxy.service`.
@@ -23,6 +23,9 @@ class TabletStatusBridge : public QObject {
     Q_PROPERTY(QString mediaTitle READ mediaTitle NOTIFY mediaChanged)
     Q_PROPERTY(QString mediaArtist READ mediaArtist NOTIFY mediaChanged)
     Q_PROPERTY(QString mediaPlayerName READ mediaPlayerName NOTIFY mediaChanged)
+    Q_PROPERTY(QString mediaArtUrl READ mediaArtUrl NOTIFY mediaChanged)
+    Q_PROPERTY(qint64 mediaLengthUs READ mediaLengthUs NOTIFY mediaChanged)
+    Q_PROPERTY(qint64 mediaPositionUs READ mediaPositionUs NOTIFY mediaChanged)
 
     // pipa-mode security mode
     Q_PROPERTY(bool modeAvailable READ modeAvailable NOTIFY modeChanged)
@@ -57,6 +60,9 @@ public:
     QString mediaTitle() const { return m_mediaTitle; }
     QString mediaArtist() const { return m_mediaArtist; }
     QString mediaPlayerName() const { return m_mediaPlayerName; }
+    QString mediaArtUrl() const { return m_mediaArtUrl; }
+    qint64 mediaLengthUs() const noexcept { return m_mediaLengthUs; }
+    qint64 mediaPositionUs() const noexcept { return m_mediaPositionUs; }
 
     Q_INVOKABLE void refreshMedia();
     Q_INVOKABLE void mediaPlayPause();
@@ -93,7 +99,8 @@ public:
     QVariantMap bannerNotification() const { return m_banner; }
 
     Q_INVOKABLE quint32 pushNotification(const QString &appName, const QString &title,
-                                         const QString &body, int urgency = 1, quint32 replacesId = 0);
+                                         const QString &body, int urgency = 1, quint32 replacesId = 0,
+                                         const QString &appIcon = QString());
     Q_INVOKABLE void dismissNotification(quint32 id);
     Q_INVOKABLE void dismissApp(const QString &appName);
     Q_INVOKABLE void clearNotifications();
@@ -102,7 +109,8 @@ public:
 
     // Entry point for org.freedesktop.Notifications D-Bus adaptor.
     quint32 handleDbusNotify(const QString &appName, quint32 replacesId,
-                             const QString &summary, const QString &body, int urgency);
+                             const QString &summary, const QString &body, int urgency,
+                             const QString &appIcon = QString());
     void handleDbusClose(quint32 id);
 
 signals:
@@ -129,6 +137,9 @@ private:
     QString m_mediaTitle;
     QString m_mediaArtist;
     QString m_mediaPlayerName;
+    QString m_mediaArtUrl;
+    qint64 m_mediaLengthUs = 0;
+    qint64 m_mediaPositionUs = 0;
     QTimer m_mediaPoll;
 
     // pipa-mode state

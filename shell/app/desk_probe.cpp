@@ -14,6 +14,7 @@
 #include <QLoggingCategory>
 #include <QMetaEnum>
 #include <QMetaProperty>
+#include <QMutexLocker>
 #include <QPointer>
 #include <QQmlContext>
 #include <QQuickItem>
@@ -26,18 +27,19 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <csignal>
 #include <cstdio>
 #include <ctime>
 #include <cxxabi.h>
 #include <dlfcn.h>
-#include <execinfo.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <map>
 #include <pthread.h>
 #include <sched.h>
 #include <thread>
+#include <ucontext.h>
 #include <unistd.h>
 
 Q_LOGGING_CATEGORY(lcProbe, "naomi.desktop")
@@ -144,24 +146,49 @@ struct Sampler
     ~Sampler() { stop(); }
 } g_sampler;
 
-void onProf(int, siginfo_t *, void *)
+void onProf(int, siginfo_t *, void *uctx)
 {
     const unsigned i = g_written.load(std::memory_order_relaxed);
     StackSample &s = g_ring[i % kRing];
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     s.us = qint64(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
-    // Разбор стека — под охраной (unix_signals.h): сигнал застаёт поток и внутри драйвера видеочипа (библиотеки Android
-    // через libhybris), а там таблицы раскрутки верны не в каждой точке — libgcc читал мусор и ронял оболочку (20 ноября
-    // 2026: два падения за два прогона с выборками при развёрнутой игре). Упал — выборка пустая, оболочка цела
-    sigjmp_buf jump;
-    if (sigsetjmp(jump, 1) == 0) {
-        naomiCrashJump = &jump;
-        s.n = backtrace(s.pc, 48);
-    } else {
-        s.n = 0;
+    // Async-signal-safe lock-free PC + frame-pointer walk via ucontext_t (NEVER call glibc backtrace() /
+    // _Unwind_Backtrace in SIGPROF: siglongjmp out of it leaks GL(dl_load_write_lock) and deadlocks the compositor).
+    int count = 0;
+#if defined(__aarch64__)
+    if (uctx) {
+        const auto *uc = static_cast<const ucontext_t *>(uctx);
+        const uintptr_t pc = uintptr_t(uc->uc_mcontext.pc);
+        const uintptr_t lr = uintptr_t(uc->uc_mcontext.regs[30]);
+        uintptr_t fp = uintptr_t(uc->uc_mcontext.regs[29]);
+        const uintptr_t sp = uintptr_t(uc->uc_mcontext.sp);
+        if (pc)
+            s.pc[count++] = reinterpret_cast<void *>(pc);
+        if (lr && lr != pc && count < 48)
+            s.pc[count++] = reinterpret_cast<void *>(lr);
+        // Zero libc/libgcc locks held here, so siglongjmp on bad fp inside a libhybris blob cannot leak locks.
+        sigjmp_buf jump;
+        if (sigsetjmp(jump, 1) == 0) {
+            naomiCrashJump = &jump;
+            while (count < 48 && fp >= sp && (fp & 0xF) == 0 && (fp - sp) < (8u << 20)) {
+                const auto *frame = reinterpret_cast<const uintptr_t *>(fp);
+                const uintptr_t nextFp = frame[0];
+                const uintptr_t retPc = frame[1];
+                if (!retPc)
+                    break;
+                s.pc[count++] = reinterpret_cast<void *>(retPc);
+                if (nextFp <= fp || (nextFp - fp) > (1u << 20))
+                    break;
+                fp = nextFp;
+            }
+        }
+        naomiCrashJump = nullptr;
     }
-    naomiCrashJump = nullptr;
+#else
+    (void)uctx;
+#endif
+    s.n = count;
     g_written.store(i + 1, std::memory_order_release);
 }
 
@@ -294,8 +321,6 @@ int DeskProbe::Sample(const QString &path)
     if (!path.isEmpty()) {
         if (g_sampler.thread.joinable())
             return -1;
-        void *warm[4];
-        backtrace(warm, 4);   // первый вызов грузит libgcc — не в обработчике сигнала
         struct sigaction sa = {};
         sa.sa_sigaction = onProf;
         sa.sa_flags = SA_SIGINFO | SA_RESTART;
@@ -318,7 +343,7 @@ int DeskProbe::Sample(const QString &path)
         return -1;
     for (const StackSample &s : g_sampler.samples) {
         QByteArray line = QByteArray::number(s.us);
-        for (int k = s.n - 1; k >= 2; --k) {   // снаружи внутрь; 0–1 — сам обработчик и трамплин сигнала
+        for (int k = s.n - 1; k >= 0; --k) {   // снаружи внутрь; ucontext_t walk: 0 — PC, 1 — LR, далее стек
             auto it = names.find(s.pc[k]);
             if (it == names.end())
                 it = names.emplace(s.pc[k], symbolOf(s.pc[k])).first;
@@ -389,6 +414,38 @@ bool DeskProbe::Trace(const QString &path, bool scene)
     const bool ok = DesktopScreen::setTrace(path, scene);
     qCInfo(lcProbe, "трасса кадров стола: %s", path.isEmpty() ? "выключена" : ok ? qPrintable(path) : "не открыть файл");
     return ok;
+}
+
+void DeskProbe::setShellStateProvider(std::function<QJsonObject()> provider)
+{
+    m_shellStateProvider = std::move(provider);
+}
+
+void DeskProbe::recordShellError(const QString &msg)
+{
+    const QString cleaned = msg.trimmed();
+    if (cleaned.isEmpty())
+        return;
+    QMutexLocker lock(&m_errorsMutex);
+    m_lastErrors.append(cleaned);
+    while (m_lastErrors.size() > kMaxShellErrors)
+        m_lastErrors.removeFirst();
+}
+
+QStringList DeskProbe::lastErrors() const
+{
+    QMutexLocker lock(&m_errorsMutex);
+    return m_lastErrors;
+}
+
+QString DeskProbe::ShellState()
+{
+    QJsonObject state = m_shellStateProvider ? m_shellStateProvider() : QJsonObject{};
+    QJsonArray errors;
+    for (const QString &e : lastErrors())
+        errors.append(e);
+    state.insert(QStringLiteral("lastErrors"), errors);
+    return QString::fromUtf8(QJsonDocument(state).toJson(QJsonDocument::Compact));
 }
 
 bool ProbedApp::notify(QObject *receiver, QEvent *event)

@@ -10,6 +10,8 @@ set(CMAKE_AUTOMOC ON)
 set(QT_NO_PRIVATE_MODULE_WARNING ON)
 add_compile_options(-Wno-psabi)
 
+option(NAOMI_BUILD_TESTS "Build Solaris unit and QML tests" OFF)
+
 find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui GuiPrivate Qml Quick QuickPrivate DBus Network Sql WaylandCompositor
                                           WaylandCompositorPrivate
                                           EglFSDeviceIntegrationPrivate ShaderTools)
@@ -37,6 +39,12 @@ add_subdirectory(apps/camera)
 add_subdirectory(term)
 add_subdirectory(naomid)
 
+if(NAOMI_BUILD_TESTS)
+    enable_testing()
+    find_package(Qt6 6.5 REQUIRED COMPONENTS Test QuickTest)
+    add_subdirectory(tests)
+endif()
+
 # общие QML-модули Naomi.Ui и Popka.Ui (тема «Прилив», планшетные компоненты) — для оболочки и программ:
 # <сборка>/qml/Naomi/Ui и <сборка>/qml/Popka/Ui.
 # Копируется при каждой сборке, удалённые файлы тоже уходят. Шейдеры (shaders/*.frag, GLSL 440) qsb переводит
@@ -46,4 +54,6 @@ add_custom_target(naomi-ui-qml ALL
     COMMAND ${CMAKE_COMMAND} -E rm -rf ${CMAKE_BINARY_DIR}/qml
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/ui ${CMAKE_BINARY_DIR}/qml
     COMMAND $<TARGET_FILE:Qt6::qsb> --glsl "100 es,120,150" -o ${CMAKE_BINARY_DIR}/qml/Naomi/Ui/shaders/morph.frag.qsb
-            ${CMAKE_SOURCE_DIR}/ui/Naomi/Ui/shaders/morph.frag)
+            ${CMAKE_SOURCE_DIR}/ui/Naomi/Ui/shaders/morph.frag
+    COMMAND $<TARGET_FILE:Qt6::qsb> --glsl "100 es,120,150" -o ${CMAKE_BINARY_DIR}/qml/Popka/Design/shaders/monolith_bg.frag.qsb
+            ${CMAKE_SOURCE_DIR}/ui/Popka/Design/shaders/monolith_bg.frag)

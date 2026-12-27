@@ -109,6 +109,7 @@ private:
     bool m_suppressUntilAllUp = false;
     bool m_sendingCancel = false;
     int64_t m_lastDeliveredNs = 0;
+    int64_t m_lastInjectedNs = 0;
     ulong m_lastInjectedTsMs = 0;
     TouchFrame m_pendingMoveFrame {};
     static constexpr int kEdgeDeferCap = 4;

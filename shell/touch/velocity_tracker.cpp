@@ -163,7 +163,7 @@ float Lsq2VelocityTracker::solveAxisVelocity(const float *t, const float *y, con
     return std::isfinite(c1) ? float(c1) : 0.0f;
 }
 
-Lsq2VelocityTracker::Velocity Lsq2VelocityTracker::computeVelocity(int32_t pointerId, float maxVelocity) const noexcept
+Lsq2VelocityTracker::Velocity Lsq2VelocityTracker::computeVelocity(int32_t pointerId, int64_t nowNs, float maxVelocity) const noexcept
 {
     const PointerTrack *tr = findTrack(pointerId);
     if (!tr || tr->count < 2)
@@ -176,6 +176,11 @@ Lsq2VelocityTracker::Velocity Lsq2VelocityTracker::computeVelocity(int32_t point
 
     const int newestIdx = (tr->index + kHistorySize - 1) % kHistorySize;
     const Sample &newest = tr->samples[size_t(newestIdx)];
+
+    // Enforce pause cutoff against the release/query timestamp: evdev omits frames during
+    // stationary holds, so lifting after pausing >= kAssumeStoppedNs must yield zero velocity.
+    if (nowNs > 0 && (nowNs - newest.timeNs) > kAssumeStoppedNs)
+        return {};
 
     int n = 0;
     int64_t prevTimeNs = newest.timeNs;

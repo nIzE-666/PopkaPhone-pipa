@@ -196,6 +196,7 @@ private:
 struct NaomiHwcIntegration::Listener : HWC2EventListener
 {
     std::atomic<NaomiHwcIntegration *> self{nullptr};
+    std::atomic<int> inFlight{0};
     std::atomic<hwc2_display_t> primaryId{0};
     std::atomic<bool> hasPrimary{false};
 };
@@ -208,14 +209,20 @@ NaomiHwcIntegration::NaomiHwcIntegration()
 NaomiHwcIntegration::~NaomiHwcIntegration()
 {
     s_instance = nullptr;
-    if (m_listener) {
-        // Обезвреживаем коллбеки HWC2 Binder до разрушения объекта; сам m_listener не удаляем
+    Listener *listener = m_listener;
+    if (listener) {
+        // Обезвреживаем коллбеки HWC2 Binder до разрушения объекта; сам listener не удаляем
         // без снятия регистрации в HAL, чтобы асинхронный Binder-поток не словил UAF.
-        m_listener->self.store(nullptr, std::memory_order_release);
+        listener->self.store(nullptr, std::memory_order_seq_cst);
     }
     {
         std::lock_guard<std::mutex> lock(m_hwcMutex);
         setVsyncEnabledLocked(false);
+    }
+    if (listener) {
+        // Дожидаемся выхода уже вошедших HWC2 Binder-коллбеков до разрушения полей объекта (F0319).
+        for (int i = 0; i < 1000 && listener->inFlight.load(std::memory_order_seq_cst) > 0; ++i)
+            QThread::usleep(200);
     }
     m_listener = nullptr;
 }
@@ -237,44 +244,57 @@ void NaomiHwcIntegration::platformInit()
     if (!m_device)
         qFatal("naomi.hwc: нет устройства HWC2 — экраном уже владеет другой композитор?");
 
+    struct ListenerScope {
+        Listener *l;
+        explicit ListenerScope(Listener *listener) : l(listener) {
+            l->inFlight.fetch_add(1, std::memory_order_seq_cst);
+        }
+        ~ListenerScope() {
+            l->inFlight.fetch_sub(1, std::memory_order_release);
+        }
+    };
+
     m_listener = new Listener;
     m_listener->on_vsync_received = [](HWC2EventListener *l, int32_t, hwc2_display_t display, int64_t timestamp) {
         auto *listener = static_cast<Listener *>(l);
-        auto *self = listener->self.load(std::memory_order_acquire);
+        ListenerScope guard(listener);
+        auto *self = listener->self.load(std::memory_order_seq_cst);
         if (!self)
             return;
         if (listener->hasPrimary.load(std::memory_order_acquire)
-            && display != listener->primaryId.load(std::memory_order_relaxed))
+            && display != listener->primaryId.load(std::memory_order_acquire))
             return;
         self->onVsync(timestamp);
     };
     m_listener->on_hotplug_received = [](HWC2EventListener *l, int32_t, hwc2_display_t display,
                                          bool connected, bool primary) {
         auto *listener = static_cast<Listener *>(l);
-        auto *self = listener->self.load(std::memory_order_acquire);
+        ListenerScope guard(listener);
+        auto *self = listener->self.load(std::memory_order_seq_cst);
         if (!self)
             return;
         hwc2_compat_device_on_hotplug(self->m_device, display, connected);
         if (primary && connected) {
-            listener->primaryId.store(display, std::memory_order_relaxed);
+            listener->primaryId.store(display, std::memory_order_release);
             listener->hasPrimary.store(true, std::memory_order_release);
         }
     };
     m_listener->on_refresh_received = [](HWC2EventListener *l, int32_t, hwc2_display_t id) {
         auto *listener = static_cast<Listener *>(l);
-        auto *self = listener->self.load(std::memory_order_acquire);
+        ListenerScope guard(listener);
+        auto *self = listener->self.load(std::memory_order_seq_cst);
         if (!self)
             return;
-        if (DeviceProfile::current().tablet && id == listener->primaryId.load(std::memory_order_relaxed)
+        if (DeviceProfile::current().tablet && id == listener->primaryId.load(std::memory_order_acquire)
             && self->m_modeAtomic.load(std::memory_order_acquire) == NaomiDisplayOn)
             self->requestFullFrame();
     };
     m_renderWhileOff = qEnvironmentVariable("NAOMI_RENDER_WHILE_OFF") == QLatin1String("1");
-    m_listener->self.store(this, std::memory_order_release);
+    m_listener->self.store(this, std::memory_order_seq_cst);
     hwc2_compat_device_register_callback(m_device, m_listener, 0);
 
     for (int i = 0; i < 50 && !m_display; ++i) {
-        const auto id = profile.tablet ? m_listener->primaryId.load(std::memory_order_relaxed) : 0;
+        const auto id = profile.tablet ? m_listener->primaryId.load(std::memory_order_acquire) : 0;
         m_display = hwc2_compat_device_get_display_by_id(m_device, id);
         if (!m_display)
             QThread::msleep(100);

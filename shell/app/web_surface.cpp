@@ -117,18 +117,37 @@ public:
         m_pendingUploads.reserve(size_t(std::max(1, m_dirtyAccum.rectCount())));
         m_pendingBgra = isBgra;
 
+        // Fast path for single-rect wl_shm updates (typical full-frame / scroll commits):
+        // reuse alternating persistent slabs so glibc never runs mmap(20 MB) + 5000 page faults + munmap() per frame.
+        const bool singleRect = (m_dirtyAccum.rectCount() == 1);
         for (const QRect &r : m_dirtyAccum) {
             PendingRect pr;
             pr.rect = r;
             if (isBgra || isRgba) {
                 const int rowBytes = r.width() * 4;
+                const qsizetype totalBytes = qsizetype(rowBytes) * qsizetype(r.height());
                 pr.stride = quint32(rowBytes);
-                pr.pixels.resize(rowBytes * r.height());
-                char *dst = pr.pixels.data();
-                for (int y = 0; y < r.height(); ++y) {
-                    const uchar *src = image.constScanLine(r.y() + y) + r.x() * 4;
-                    std::memcpy(dst + size_t(y) * size_t(rowBytes), src, size_t(rowBytes));
+                char *dst = nullptr;
+                if (singleRect) {
+                    m_slabIdx ^= 1;
+                    QByteArray &slab = m_slabs[m_slabIdx];
+                    if (slab.capacity() < totalBytes || slab.size() != totalBytes)
+                        slab.resize(totalBytes);
+                    dst = slab.data();
+                } else {
+                    pr.pixels.resize(totalBytes);
+                    dst = pr.pixels.data();
                 }
+                if (r.x() == 0 && r.width() == image.width() && image.bytesPerLine() == rowBytes) {
+                    std::memcpy(dst, image.constScanLine(r.y()), size_t(totalBytes));
+                } else {
+                    for (int y = 0; y < r.height(); ++y) {
+                        const uchar *src = image.constScanLine(r.y() + y) + r.x() * 4;
+                        std::memcpy(dst + size_t(y) * size_t(rowBytes), src, size_t(rowBytes));
+                    }
+                }
+                if (singleRect)
+                    pr.pixels = m_slabs[m_slabIdx]; // shallow CoW share with persistent slab
                 pr.isBgra = isBgra;
             } else {
                 const QImage sub = image.copy(r).convertToFormat(QImage::Format_RGBA8888);
@@ -202,6 +221,8 @@ private:
     QRhiTexture::Format m_texFmt = QRhiTexture::UnknownFormat;
     QRegion m_dirtyAccum;
     std::vector<PendingRect> m_pendingUploads;
+    QByteArray m_slabs[2];
+    int m_slabIdx = 0;
     bool m_texBgra = false;
     bool m_pendingBgra = false;
     bool m_forceFull = true;
@@ -221,16 +242,29 @@ WebSurface::WebSurface(QQuickItem *parent)
             this, &WebSurface::hapticRequested);
     syncRouterMode();
 
-    // новый кадр поверхности — текстуру своего узла обновлять по wl_surface.damage (solidNode)
+    // новый кадр поверхности — текстуру своего узла обновлять по wl_surface.damage (solidNode),
+    // но не будить композитор (QQuickItem::update), пока окно скрыто в фоне (hiddenPool / !isVisible / !paintEnabled).
     connect(this, &QWaylandQuickItem::surfaceChanged, this, [this] {
         disconnect(m_redrawConn);
         disconnect(m_damageConn);
         m_fresh = true;
+        m_missed = false;
         m_damage = QRegion();
         m_fullDamage = true;
         resetTouch();
+        const bool activeVis = isVisible() && isPaintEnabled();
+        setBufferLocked(!activeVis);
         if (QWaylandSurface *s = surface()) {
-            m_redrawConn = connect(s, &QWaylandSurface::redraw, this, [this] { m_fresh = true; });
+            disconnect(s, &QWaylandSurface::redraw, this, &QQuickItem::update);
+            m_redrawConn = connect(s, &QWaylandSurface::redraw, this, [this] {
+                m_fresh = true;
+                if (isVisible() && isPaintEnabled()) {
+                    update();
+                } else {
+                    m_missed = true;
+                    m_fullDamage = true;
+                }
+            });
             m_damageConn = connect(s, &QWaylandSurface::damaged, this, [this](const QRegion &rect) {
                 if (!m_fullDamage) {
                     if (m_damage.rectCount() > 8)
@@ -240,6 +274,18 @@ WebSurface::WebSurface(QQuickItem *parent)
                 }
                 m_fresh = true;
             });
+        }
+    });
+    connect(this, &QWaylandQuickItem::paintEnabledChanged, this, [this] {
+        const bool activeVis = isVisible() && isPaintEnabled();
+        setBufferLocked(!activeVis);
+        if (!activeVis) {
+            resetTouch();
+        } else {
+            m_fresh = true;
+            m_fullDamage = true;
+            m_missed = false;
+            update();
         }
     });
     connect(this, &QQuickItem::visibleChanged, this, [this] {
@@ -334,7 +380,17 @@ SolidSubsurface::SolidSubsurface(QWaylandSurface *surface, QQuickItem *parent)
     // место слоя в родителе ведёт сам Qt Wayland (его закрытый слот)
     connect(surface, SIGNAL(subsurfacePositionChanged(QPoint)), this, SLOT(handleSubsurfacePosition(QPoint)));
     connect(surface, &QObject::destroyed, this, &QObject::deleteLater);
-    connect(surface, &QWaylandSurface::redraw, this, [this] { m_fresh = true; });
+    disconnect(surface, &QWaylandSurface::redraw, this, &QQuickItem::update);
+    setBufferLocked(!isVisible());
+    connect(surface, &QWaylandSurface::redraw, this, [this] {
+        m_fresh = true;
+        if (isVisible()) {
+            update();
+        } else {
+            m_missed = true;
+            m_fullDamage = true;
+        }
+    });
     connect(surface, &QWaylandSurface::damaged, this, [this](const QRegion &rect) {
         if (!m_fullDamage) {
             if (m_damage.rectCount() > 8)
@@ -366,6 +422,20 @@ void SolidSubsurface::mousePressEvent(QMouseEvent *event)
 {
     movePointerToPress(this, event);
     QWaylandQuickItem::mousePressEvent(event);
+}
+
+void SolidSubsurface::itemChange(ItemChange change, const ItemChangeData &data)
+{
+    QWaylandQuickItem::itemChange(change, data);
+    if (change != ItemVisibleHasChanged)
+        return;
+    setBufferLocked(!data.boolValue);
+    if (data.boolValue && m_missed) {
+        m_fresh = true;
+        m_fullDamage = true;
+        m_missed = false;
+        update();
+    }
 }
 
 QSGNode *SolidSubsurface::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data)
@@ -562,6 +632,23 @@ void WebSurface::setOpaque(bool opaque)
     setSubsurfaceHandler(opaque ? new SolidSubsurfaces(this) : nullptr);
     update();
     emit outlineChanged();
+}
+
+void WebSurface::itemChange(ItemChange change, const ItemChangeData &data)
+{
+    QWaylandQuickShellSurfaceItem::itemChange(change, data);
+    if (change != ItemVisibleHasChanged)
+        return;
+    const bool activeVis = data.boolValue && isPaintEnabled();
+    setBufferLocked(!activeVis);
+    if (!activeVis) {
+        resetTouch();
+    } else {
+        m_fresh = true;
+        m_fullDamage = true;
+        m_missed = false;
+        update();
+    }
 }
 
 QSGNode *WebSurface::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data)

@@ -205,8 +205,95 @@ const SystemActionDef kSystemActions[] = {
 
 } // namespace
 
+OmniResultsListModel::OmniResultsListModel(QObject *parent)
+    : QAbstractListModel(parent)
+{
+}
+
+int OmniResultsListModel::rowCount(const QModelIndex &parent) const
+{
+    return parent.isValid() ? 0 : int(m_items.size());
+}
+
+QVariant OmniResultsListModel::data(const QModelIndex &index, int role) const
+{
+    if (!index.isValid() || index.row() < 0 || index.row() >= m_items.size())
+        return {};
+    const QVariantMap &item = m_items[index.row()];
+    switch (role) {
+    case KindRole: return item.value(QStringLiteral("kind"));
+    case TitleRole: return item.value(QStringLiteral("title"));
+    case SubtitleRole: return item.value(QStringLiteral("subtitle"));
+    case IconRole: return item.value(QStringLiteral("icon"));
+    case AccentRole: return item.value(QStringLiteral("accent"));
+    case CanSplitRole: return item.value(QStringLiteral("canSplit"));
+    case PayloadRole: return item.value(QStringLiteral("payload"));
+    case AppTypeRole: return item.value(QStringLiteral("appType"));
+    case AppIdRole: return item.value(QStringLiteral("appId"));
+    case AppRole: return item.value(QStringLiteral("app"));
+    case PkgRole: return item.value(QStringLiteral("pkg"));
+    case GameRole: return item.value(QStringLiteral("game"));
+    default: return {};
+    }
+}
+
+QHash<int, QByteArray> OmniResultsListModel::roleNames() const
+{
+    return {
+        {KindRole, "kind"},
+        {TitleRole, "title"},
+        {SubtitleRole, "subtitle"},
+        {IconRole, "icon"},
+        {AccentRole, "accent"},
+        {CanSplitRole, "canSplit"},
+        {PayloadRole, "payload"},
+        {AppTypeRole, "appType"},
+        {AppIdRole, "appId"},
+        {AppRole, "app"},
+        {PkgRole, "pkg"},
+        {GameRole, "game"},
+    };
+}
+
+void OmniResultsListModel::syncItems(const QVariantList &next)
+{
+    QList<QVariantMap> nextMaps;
+    nextMaps.reserve(next.size());
+    for (const QVariant &v : next)
+        nextMaps.append(v.toMap());
+
+    const int oldCount = int(m_items.size());
+    const int newCount = int(nextMaps.size());
+    const int common = std::min(oldCount, newCount);
+
+    int firstChanged = -1;
+    int lastChanged = -1;
+    for (int i = 0; i < common; ++i) {
+        if (m_items[i] != nextMaps[i]) {
+            m_items[i] = nextMaps[i];
+            if (firstChanged < 0)
+                firstChanged = i;
+            lastChanged = i;
+        }
+    }
+    if (firstChanged >= 0)
+        emit dataChanged(index(firstChanged), index(lastChanged));
+
+    if (newCount > oldCount) {
+        beginInsertRows(QModelIndex(), oldCount, newCount - 1);
+        for (int i = oldCount; i < newCount; ++i)
+            m_items.append(nextMaps[i]);
+        endInsertRows();
+    } else if (newCount < oldCount) {
+        beginRemoveRows(QModelIndex(), newCount, oldCount - 1);
+        m_items.resize(newCount);
+        endRemoveRows();
+    }
+}
+
 OmniSearchModel::OmniSearchModel(QObject *parent)
     : QObject(parent)
+    , m_resultsModel(this)
 {
 }
 
@@ -441,6 +528,7 @@ void OmniSearchModel::rebuildResults()
         out.append(list[i].item);
 
     m_results = std::move(out);
+    m_resultsModel.syncItems(m_results);
     emit resultsChanged();
 }
 

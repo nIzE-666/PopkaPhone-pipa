@@ -18,6 +18,7 @@ Item {
     id: panel
     property real accessoryHeight: 0
     property bool tablet: false
+    property alias styleOverride: kb.styleOverride
     readonly property bool floatingMode: tablet && kb.floatingMode
     property real floatX: -1
     property real floatY: -1
@@ -76,9 +77,17 @@ Item {
         anim.duration = (v > shown ? kb.openMs : kb.closeMs) * Math.max(0.3, d)
         anim.start()
     }
-    // уход пальцем сам прячет модуль ввода — пружину, что уже ведёт клавиатуру туда же, не перебивать
-    onOpenChanged: if (!dragging && !(settle.running && settle.target === (open ? 1 : 0)))
-                       animateTo(open ? 1 : 0)
+    // уход пальцем сам прячет модуль ввода — пружину, что уже ведёт клавиатуру туда же, не перебивать.
+    // F0622: при !open сбрасываем dragging и доводим shown к 0, если пружина закрытия уже не запущена.
+    onOpenChanged: {
+        if (!open) {
+            dragging = false
+            if (!(settle.running && settle.target === 0))
+                animateTo(0)
+        } else if (!dragging && !(settle.running && settle.target === 1)) {
+            animateTo(1)
+        }
+    }
     Component.onCompleted: if (open) { if (tablet) animateTo(1); else shown = 1 }
 
     function dragTo(px) {

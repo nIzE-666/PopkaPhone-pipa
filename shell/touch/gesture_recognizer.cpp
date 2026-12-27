@@ -107,6 +107,46 @@ void SystemGestureRecognizer::setRecentsOpen(bool on)
     emit contextChanged();
 }
 
+void SystemGestureRecognizer::setBottomCornersEnabled(bool on)
+{
+    if (m_bottomCornersEnabled == on)
+        return;
+    m_bottomCornersEnabled = on;
+    emit contextChanged();
+}
+
+void SystemGestureRecognizer::setSuppressThreeFinger(bool on)
+{
+    if (m_suppressThreeFinger == on)
+        return;
+    m_suppressThreeFinger = on;
+    emit contextChanged();
+}
+
+void SystemGestureRecognizer::setLockScreenActive(bool on)
+{
+    if (m_lockScreenActive == on)
+        return;
+    m_lockScreenActive = on;
+    if (on && m_state != State::Idle)
+        reset(true);
+    emit contextChanged();
+}
+
+void SystemGestureRecognizer::setEdgeExclusionBand(int side, float yMinDp, float yMaxDp)
+{
+    if (side == 0) {
+        m_leftExclusion = {};
+        m_rightExclusion = {};
+        return;
+    }
+    const EdgeExclusionBand band = (yMinDp < yMaxDp) ? EdgeExclusionBand{true, yMinDp, yMaxDp} : EdgeExclusionBand{};
+    if (side < 0)
+        m_leftExclusion = band;
+    else
+        m_rightExclusion = band;
+}
+
 void SystemGestureRecognizer::notifySettling(bool settling)
 {
     if (settling) {
@@ -117,18 +157,28 @@ void SystemGestureRecognizer::notifySettling(bool settling)
     }
 }
 
-void SystemGestureRecognizer::reset()
+void SystemGestureRecognizer::reset(bool emitCancel)
 {
-    const bool wasBack = (m_state == State::BackDrag);
+    const State prevState = m_state;
     m_primaryId = -1;
     m_pendingZone = EdgeZone::None;
+    m_shadeOrigin = ShadeOrigin::Top;
     m_recentsLowSpeedSinceNs = 0;
     m_threeFingerTracking = false;
     m_velocity.clear();
     clearBackVisual();
     setState(State::Idle);
-    if (wasBack)
+    if (!emitCancel)
+        return;
+    if (prevState == State::BackDrag)
         emit backDragCanceled();
+    else if (prevState == State::HomeDrag || prevState == State::RecentsHold)
+        emit homeGestureFinished(false, false, 0.0, 0.0);
+    else if (prevState == State::QuickSwitchArc)
+        emit quickSwitchFinished(0, 0.0);
+    else if (prevState == State::ShadeLeft || prevState == State::ControlCenterRight)
+        emit shadeFinished(prevState == State::ControlCenterRight ? QStringLiteral("right") : QStringLiteral("left"),
+                           false, 0.0);
 }
 
 void SystemGestureRecognizer::setState(State next)
@@ -156,24 +206,47 @@ void SystemGestureRecognizer::clearBackVisual()
 
 SystemGestureRecognizer::EdgeZone SystemGestureRecognizer::classifyEdge(float x, float y) const noexcept
 {
-    // Bottom Home/Quick-Switch strip: active ONLY when an app, overlay, or recents is open
-    // so the Home screen FloatingDock and swipe-up drawer gesture never get intercepted.
-    if ((m_hasActiveWindow || m_overlayOpen || m_recentsOpen) && y >= (m_heightDp - kBottomZoneAppDp))
-        return EdgeZone::Bottom;
+    if (m_lockScreenActive)
+        return EdgeZone::None;
 
-    // Narrow top bezel strip (20 dp): downward drag opens Notifications (left) / Control Center (right),
-    // while quick taps on the 56 dp StatusBar buttons pass straight through with zero lag.
-    if (y <= kTopShadeZoneDp && !m_overlayOpen) {
-        return (x > m_widthDp * 0.5f) ? EdgeZone::TopRight : EdgeZone::TopLeft;
+    const bool bottomCornersActive = m_bottomCornersEnabled && !m_keyboardVisible && !m_overlayOpen;
+    if (bottomCornersActive && y >= (m_heightDp - kBottomCornerOuterDp)) {
+        const bool inBottomStrip = y >= (m_heightDp - kBottomCornerBezelDp);
+        if (x <= kBottomCornerOuterDp && (x <= kBottomCornerBezelDp || inBottomStrip))
+            return EdgeZone::BottomLeft;
+        if (x >= (m_widthDp - kBottomCornerOuterDp)
+            && (x >= (m_widthDp - kBottomCornerBezelDp) || inBottomStrip)) {
+            return EdgeZone::BottomRight;
+        }
     }
 
-    // Left / right edge back zone (18 dp), active when there is something to dismiss or navigate back from.
+    // Bottom Home/Quick-Switch strip: active ONLY when an app, overlay, or recents is open
+    // so the Home screen FloatingDock / BottomGestureBar never get intercepted.
+    if ((m_hasActiveWindow || m_overlayOpen || m_recentsOpen) && y >= (m_heightDp - kBottomZoneAppDp)) {
+        if (!bottomCornersActive || (x > kBottomCornerOuterDp && x < (m_widthDp - kBottomCornerOuterDp)))
+            return EdgeZone::Bottom;
+    }
+
+    // Narrow top corner strips (20 dp tall, 32% each side): frees central 36% of the top edge
+    // (browser tabs / status strip) from EdgePending interception.
+    if (y <= kTopShadeZoneDp && !m_overlayOpen) {
+        if (x <= m_widthDp * kTopCornerFraction)
+            return EdgeZone::TopLeft;
+        if (x >= m_widthDp * (1.0f - kTopCornerFraction))
+            return EdgeZone::TopRight;
+    }
+
+    // Left / right edge back zone (18 dp), excluding any docked floating spine band.
     const bool canBack = m_hasActiveWindow || m_overlayOpen || m_keyboardVisible || m_recentsOpen;
     if (canBack && y > 64.0f && y < (m_heightDp - 56.0f)) {
-        if (x <= kEdgeBackZoneDp)
+        if (x <= kEdgeBackZoneDp
+            && !(m_leftExclusion.active && y >= m_leftExclusion.yMin && y <= m_leftExclusion.yMax)) {
             return EdgeZone::Left;
-        if (x >= (m_widthDp - kEdgeBackZoneDp))
+        }
+        if (x >= (m_widthDp - kEdgeBackZoneDp)
+            && !(m_rightExclusion.active && y >= m_rightExclusion.yMin && y <= m_rightExclusion.yMax)) {
             return EdgeZone::Right;
+        }
     }
 
     return EdgeZone::None;
@@ -199,6 +272,8 @@ bool SystemGestureRecognizer::checkImmersiveGuard(EdgeZone zone, int64_t nowNs)
     m_immersiveHintVisible = true;
     switch (zone) {
     case EdgeZone::Bottom: m_immersiveHintEdge = QStringLiteral("bottom"); break;
+    case EdgeZone::BottomLeft: m_immersiveHintEdge = QStringLiteral("bottom-left"); break;
+    case EdgeZone::BottomRight: m_immersiveHintEdge = QStringLiteral("bottom-right"); break;
     case EdgeZone::Left: m_immersiveHintEdge = QStringLiteral("left"); break;
     case EdgeZone::Right: m_immersiveHintEdge = QStringLiteral("right"); break;
     case EdgeZone::TopLeft:
@@ -284,14 +359,16 @@ SystemGestureRecognizer::Decision SystemGestureRecognizer::processFrame(const To
             const float dx = cx - m_threeFingerStartX;
             const float absDx = std::fabs(dx);
             const float absDy = std::fabs(dy);
-            if (!m_immersiveMode && dy > kThreeFingerSwipeDp && dy > absDx * 1.3f) {
+            if (!m_immersiveMode && !m_suppressThreeFinger && !m_lockScreenActive
+                && dy > kThreeFingerSwipeDp && dy > absDx * 1.3f) {
                 m_threeFingerTracking = false;
                 setState(State::ThreeFingerShot);
                 emit hapticRequested(18);
                 emit threeFingerScreenshot();
                 return Decision::Consumed;
             }
-            if (!m_immersiveMode && absDx > kThreeFingerHorizDp && absDx > absDy * 1.35f) {
+            if (!m_immersiveMode && !m_suppressThreeFinger && !m_lockScreenActive
+                && absDx > kThreeFingerHorizDp && absDx > absDy * 1.35f) {
                 m_threeFingerTracking = false;
                 setState(State::ThreeFingerShot); // consume remainder until release
                 emit hapticRequested(12);
@@ -460,10 +537,34 @@ SystemGestureRecognizer::Decision SystemGestureRecognizer::processFrame(const To
                     setState(State::ThreeFingerShot);
                     return Decision::Consumed;
                 }
+                m_shadeOrigin = ShadeOrigin::Top;
                 const bool rightSide = (m_pendingZone == EdgeZone::TopRight);
                 setState(rightSide ? State::ControlCenterRight : State::ShadeLeft);
                 emit shadeStarted(rightSide ? QStringLiteral("right") : QStringLiteral("left"));
             } else if (absDx > kSlopDp * 1.25f || dy < -kSlopDp
+                       || (frame.timestampNs - m_downTimeNs) > kEdgePendingTimeoutNs) {
+                m_pendingZone = EdgeZone::None;
+                setState(State::PassToClient);
+                return Decision::PassToClient;
+            } else {
+                return Decision::DeferPending;
+            }
+        } else if (m_pendingZone == EdgeZone::BottomLeft || m_pendingZone == EdgeZone::BottomRight) {
+            const float inward = (m_pendingZone == EdgeZone::BottomLeft) ? dx : -dx;
+            const float up = -dy;
+            const float dist = std::hypot(dx, dy);
+            const bool insideCone = (inward > 0.0f && up > 0.0f
+                                     && (inward / up) >= 0.45f && (inward / up) <= 2.2f);
+            if (inward > kSlopDp && up > kSlopDp && insideCone) {
+                if (!checkImmersiveGuard(m_pendingZone, frame.timestampNs)) {
+                    setState(State::ThreeFingerShot);
+                    return Decision::Consumed;
+                }
+                m_shadeOrigin = ShadeOrigin::Bottom;
+                const bool rightSide = (m_pendingZone == EdgeZone::BottomRight);
+                setState(rightSide ? State::ControlCenterRight : State::ShadeLeft);
+                emit shadeStarted(rightSide ? QStringLiteral("right") : QStringLiteral("left"));
+            } else if ((dist > kSlopDp && !insideCone)
                        || (frame.timestampNs - m_downTimeNs) > kEdgePendingTimeoutNs) {
                 m_pendingZone = EdgeZone::None;
                 setState(State::PassToClient);
@@ -483,7 +584,7 @@ SystemGestureRecognizer::Decision SystemGestureRecognizer::processFrame(const To
         const float scale = 1.0f - 0.42f * progress;
         const float corner = 28.0f * std::min(1.0f, progress * 2.5f);
 
-        const auto vel = m_velocity.computeVelocity(m_primaryId);
+        const auto vel = m_velocity.computeVelocity(m_primaryId, frame.timestampNs);
         const float speed = std::hypot(vel.vx, vel.vy);
 
         if (m_state == State::HomeDrag) {
@@ -529,10 +630,16 @@ SystemGestureRecognizer::Decision SystemGestureRecognizer::processFrame(const To
 
     case State::ShadeLeft:
     case State::ControlCenterRight: {
-        const float pull = std::max(0.0f, dy);
+        const bool rightSide = (m_state == State::ControlCenterRight);
+        const QString side = rightSide ? QStringLiteral("right") : QStringLiteral("left");
+        float pull = 0.0f;
+        if (m_shadeOrigin == ShadeOrigin::Bottom) {
+            const float inward = rightSide ? -dx : dx;
+            pull = std::hypot(std::max(0.0f, inward), std::max(0.0f, -dy));
+        } else {
+            pull = std::max(0.0f, dy);
+        }
         const float progress = std::clamp(pull / 260.0f, 0.0f, 1.0f);
-        const QString side = (m_state == State::ControlCenterRight) ? QStringLiteral("right")
-                                                                    : QStringLiteral("left");
         emit shadeUpdated(side, qreal(progress), qreal(pull));
         return Decision::Consumed;
     }
@@ -570,8 +677,7 @@ SystemGestureRecognizer::Decision SystemGestureRecognizer::tick(int64_t nowNs)
 
 void SystemGestureRecognizer::finishActiveGesture(const TouchSlot &primary, int64_t nowNs)
 {
-    (void)nowNs;
-    const auto vel = m_velocity.computeVelocity(primary.trackingId);
+    const auto vel = m_velocity.computeVelocity(primary.trackingId, nowNs);
     const float dx = primary.x - m_startX;
     const float dy = primary.y - m_startY;
 
@@ -619,12 +725,24 @@ void SystemGestureRecognizer::finishActiveGesture(const TouchSlot &primary, int6
 
     case State::ShadeLeft:
     case State::ControlCenterRight: {
-        const QString side = (m_state == State::ControlCenterRight) ? QStringLiteral("right")
-                                                                    : QStringLiteral("left");
-        const float pull = std::max(0.0f, dy);
-        const bool open = (vel.vy > 420.0f) || (vel.vy > -300.0f && pull >= 90.0f);
+        const bool rightSide = (m_state == State::ControlCenterRight);
+        const QString side = rightSide ? QStringLiteral("right") : QStringLiteral("left");
+        bool open = false;
+        float finishVel = vel.vy;
+        if (m_shadeOrigin == ShadeOrigin::Bottom) {
+            const float inward = rightSide ? -dx : dx;
+            const float inwardVel = rightSide ? -vel.vx : vel.vx;
+            const float pull = std::hypot(std::max(0.0f, inward), std::max(0.0f, -dy));
+            const float diagVel = (inwardVel - vel.vy) * 0.7071f;
+            open = (diagVel > 420.0f) || (diagVel > -300.0f && pull >= 90.0f);
+            finishVel = diagVel;
+        } else {
+            const float pull = std::max(0.0f, dy);
+            open = (vel.vy > 420.0f) || (vel.vy > -300.0f && pull >= 90.0f);
+        }
+        m_shadeOrigin = ShadeOrigin::Top;
         setState(State::SpringSettle);
-        emit shadeFinished(side, open, qreal(vel.vy));
+        emit shadeFinished(side, open, qreal(finishVel));
         break;
     }
 

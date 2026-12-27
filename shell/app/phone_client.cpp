@@ -140,7 +140,8 @@ void BusMirror::apply(const QVariantMap &values)
 
 PhoneClient::PhoneClient()
     : m_battery(new BusMirror("Battery", {{"percent", 0}, {"state", "unknown"}, {"charging", false}}, {}, this))
-    , m_charge(new BusMirror("Charge", {{"mode", "daily"}, {"upper", 70}, {"lower", 60}, {"heat", true},
+    , m_charge(new BusMirror("Charge", {{"mode", "daily"}, {"upper", 70}, {"lower", 60}, {"minUpper", 50},
+                                        {"backend", QStringLiteral("none")}, {"heat", true},
                                         {"defender", true}, {"calibrate", true}, {"lowOff", true}, {"fullOnce", false},
                                         {"state", "battery"}, {"warm", false}, {"stop", 100}, {"start", 0},
                                         {"lastFull", 0LL}, {"nextCalibration", 0LL}}, {}, this))
@@ -158,22 +159,69 @@ PhoneClient::PhoneClient()
                                     {"deepSuspend", false}, {"thermalLevel", 0}, {"skinTempC", 0.0}}, {}, this))
     , m_system(new BusMirror("System", {}, {}, this))
 {
+    connect(m_bluetooth, &BusMirror::busSignal, this, [this](const QString &name, const QVariantList &args) {
+        if (name != QLatin1String("Pairing"))
+            return;
+        const QString address = args.value(0).toString();
+        const QString device = args.value(1).toString();
+        const QString pin = args.value(2).toString();
+        const QString mode = args.value(3).toString().trimmed().toLower();
+        if (mode.isEmpty() || mode == QLatin1String("cancel")) {
+            if (address.isEmpty() || address == m_btPairingAddress)
+                clearBtPairing();
+            return;
+        }
+        if (mode == QLatin1String("confirm") || mode == QLatin1String("display")) {
+            m_btPairingActive = true;
+            m_btPairingAddress = address;
+            m_btPairingDevice = device;
+            m_btPairingPin = pin;
+            m_btPairingMode = mode;
+            emit btPairingChanged();
+        }
+    });
+
     auto *watcher = new QDBusServiceWatcher(SERVICE, bus(), QDBusServiceWatcher::WatchForOwnerChange, this);
     connect(watcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
             [this](const QString &, const QString &, const QString &owner) {
                 m_available = !owner.isEmpty();
                 emit availableChanged();
-                if (m_available)
+                if (m_available) {
                     for (BusMirror *m : mirrors())
                         if (m->listening())
                             m->refresh();
+                } else {
+                    clearBtPairing();
+                }
             });
-    m_available = bus().interface()->isServiceRegistered(SERVICE);
+    if (auto *iface = bus().interface())
+        m_available = iface->isServiceRegistered(SERVICE);
     for (BusMirror *m : mirrors()) {
         m->setListening(true);
         if (m_available)
             m->refresh();
     }
+}
+
+void PhoneClient::clearBtPairing()
+{
+    if (!m_btPairingActive && m_btPairingAddress.isEmpty() && m_btPairingDevice.isEmpty()
+        && m_btPairingPin.isEmpty() && m_btPairingMode.isEmpty()) {
+        return;
+    }
+    m_btPairingActive = false;
+    m_btPairingAddress.clear();
+    m_btPairingDevice.clear();
+    m_btPairingPin.clear();
+    m_btPairingMode.clear();
+    emit btPairingChanged();
+}
+
+void PhoneClient::confirmBtPairing(bool accept)
+{
+    if (m_bluetooth)
+        m_bluetooth->call(QStringLiteral("ConfirmPairing"), {accept});
+    clearBtPairing();
 }
 
 void PhoneClient::setEngine(QQmlEngine *engine)

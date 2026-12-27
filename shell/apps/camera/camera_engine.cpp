@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -228,6 +229,10 @@ public:
         }
 
         close(pipefd[0]);
+        // Non-blocking write end prevents writerLoop() from deadlocking stop()->join() if ffmpeg stalls (F0276).
+        const int fdFlags = fcntl(pipefd[1], F_GETFL, 0);
+        if (fdFlags >= 0)
+            fcntl(pipefd[1], F_SETFL, fdFlags | O_NONBLOCK);
         m_writeFd = pipefd[1];
         m_pid = pid;
         m_outPath = outPath;
@@ -237,6 +242,7 @@ public:
             m_stopRequested = false;
             m_queue.clear();
         }
+        m_stopFlag.store(false, std::memory_order_release);
         m_active.store(true, std::memory_order_release);
         m_writerThread = std::thread(&VideoRecorder::writerLoop, this);
         return true;
@@ -271,6 +277,7 @@ public:
         if (!m_active.exchange(false, std::memory_order_acq_rel) && m_pid <= 0 && !m_writerThread.joinable())
             return {};
 
+        m_stopFlag.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_stopRequested = true;
@@ -341,12 +348,47 @@ private:
 
             const uint8_t *ptr = frame.data();
             size_t left = frame.size();
+            int stalledMs = 0;
             while (left > 0 && m_writeFd >= 0) {
                 ssize_t n = write(m_writeFd, ptr, left);
-                if (n <= 0) {
-                    if (n < 0 && errno == EINTR)
+                if (n > 0) {
+                    ptr += n;
+                    left -= static_cast<size_t>(n);
+                    stalledMs = 0;
+                    continue;
+                }
+                if (n < 0 && errno == EINTR)
+                    continue;
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    struct pollfd pfd{};
+                    pfd.fd = m_writeFd;
+                    pfd.events = POLLOUT;
+                    const int prc = poll(&pfd, 1, 50);
+                    if (prc < 0 && errno == EINTR)
                         continue;
-                    m_active.store(false, std::memory_order_release);
+                    if (prc == 0) {
+                        stalledMs += 50;
+                        // Abort promptly during stop() so stop()->join() never deadlocks on a hung ffmpeg.
+                        if (m_stopFlag.load(std::memory_order_acquire) && stalledMs >= 300)
+                            return;
+                        if (stalledMs >= 5000) {
+                            m_active.store(false, std::memory_order_release);
+                            std::function<void()> cb;
+                            {
+                                std::lock_guard<std::mutex> lock(m_mutex);
+                                cb = m_onError;
+                            }
+                            if (cb)
+                                cb();
+                            return;
+                        }
+                        continue;
+                    }
+                    if (!(pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+                        continue;
+                }
+                m_active.store(false, std::memory_order_release);
+                if (!m_stopFlag.load(std::memory_order_acquire)) {
                     std::function<void()> cb;
                     {
                         std::lock_guard<std::mutex> lock(m_mutex);
@@ -354,10 +396,8 @@ private:
                     }
                     if (cb)
                         cb();
-                    return;
                 }
-                ptr += n;
-                left -= static_cast<size_t>(n);
+                return;
             }
         }
     }
@@ -371,6 +411,7 @@ private:
     std::function<void()> m_onError;
     std::thread m_writerThread;
     std::atomic<bool> m_active{false};
+    std::atomic<bool> m_stopFlag{false};
     bool m_stopRequested = false;
     int m_writeFd = -1;
     pid_t m_pid = -1;
@@ -481,6 +522,8 @@ void CameraEngine::stop()
     m_cmdCv.notify_all();
     if (m_worker.joinable())
         m_worker.join();
+    m_recorder->stop();
+    m_videoStopping.store(false, std::memory_order_release);
 }
 
 void CameraEngine::postCommand(std::function<void()> fn)
@@ -672,14 +715,19 @@ void CameraEngine::toggleVideo()
         stopVideoInternal();
         return;
     }
+    if (m_videoStopping.load(std::memory_order_acquire)) {
+        emit toastMessage(QStringLiteral("Сохранение предыдущего видео…"));
+        return;
+    }
     if (!m_ready.load() || m_busy.load())
         return;
 
     const QString outPath = uniqueMediaPath(videosDir(), QStringLiteral("VID"), QStringLiteral("mp4"));
+    const uint64_t gen = m_recGen.fetch_add(1, std::memory_order_acq_rel) + 1;
     QString err;
-    m_recorder->setErrorCallback([this] {
-        QMetaObject::invokeMethod(this, [this] {
-            if (m_recording.load()) {
+    m_recorder->setErrorCallback([this, gen] {
+        QMetaObject::invokeMethod(this, [this, gen] {
+            if (m_recGen.load(std::memory_order_acquire) == gen && m_recording.load()) {
                 stopVideoInternal(false);
                 emit toastMessage(QStringLiteral("Запись видео прервана (ошибка ffmpeg)"));
             }
@@ -703,13 +751,19 @@ void CameraEngine::stopVideoInternal(bool sync)
     if (!m_recording.exchange(false))
         return;
 
+    m_videoStopping.store(true, std::memory_order_release);
+    const uint64_t gen = m_recGen.load(std::memory_order_acquire);
+
     QMetaObject::invokeMethod(this, [this] {
         m_recTimer.stop();
         emit recordingChanged();
     }, Qt::QueuedConnection);
 
-    auto finishStop = [this] {
-        const QString saved = m_recorder->stop();
+    auto finishStop = [this, gen] {
+        const QString saved = (m_recGen.load(std::memory_order_acquire) == gen)
+                                  ? m_recorder->stop()
+                                  : QString();
+        m_videoStopping.store(false, std::memory_order_release);
         if (!saved.isEmpty() && QFileInfo::exists(saved)) {
             const QString name = QFileInfo(saved).fileName();
             QMetaObject::invokeMethod(this, [this, saved, name] {

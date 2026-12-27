@@ -120,7 +120,7 @@ public:
     // он ответит; иначе — клавиатуре телефона, сразу
     Q_INVOKABLE void setLayout(const QString &layout);
     // ввод с экранной клавиатуры стола (планшет) — окну клиента Wayland (браузер, Waydroid) и элементам без IM
-    void injectKey(bool down, int qtKey, int modifiers, const QString &text);
+    Q_INVOKABLE void injectKey(bool down, int qtKey, int modifiers, const QString &text);
     // общая мышь и прокрутка из PopkaLink (Windows -> нативный PopkaPhone OS при переходе за край экрана)
     void injectPointer(int buttons, double x, double y);
     void injectScroll(double x, double y, double dx, double dy);

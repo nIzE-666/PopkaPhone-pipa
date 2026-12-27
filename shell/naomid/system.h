@@ -14,6 +14,7 @@ class System : public BusObject
 
 public:
     explicit System(QObject *parent = nullptr);
+    ~System() override;
 
 public slots:
     Q_SCRIPTABLE void Reboot();
@@ -23,7 +24,7 @@ public slots:
 private:
     void replyToOneUi(const QString &error);
 
-    QProcess m_oneUi;
     QTimer m_oneUiTimeout;
     QDBusMessage m_oneUiRequest;
+    QProcess m_oneUi;
 };

@@ -12,6 +12,7 @@ Item {
     property Item dragReferenceItem: null
     property alias langs: conf.langs    // ru-en | ru | en
     property alias style: conf.style    // priliv | amber | cyber | oled
+    property string styleOverride: ""   // non-persistent theme override (e.g. "solaris-light")
     property alias floatingMode: conf.floatingMode
     readonly property bool bothLangs: langs !== "ru" && langs !== "en"
     property string lang: "ru"          // ru | en
@@ -179,9 +180,44 @@ Item {
             fg: "#f4f4f5",
             fgSub: "#8e8e98",
             hint: "#6a6a75"
+        },
+        "solaris-light": {
+            name: "Solaris Day",
+            dot: "#E54826",
+            deckTop: "#EFEAE2",
+            deckBot: "#E5DFD5",
+            deckLine: "#D2CBC0",
+            keyTop: "#FCFBF8",
+            keyBot: "#F5F1EA",
+            keyLip: "#D8D2C8",
+            keyBevel: "#FFFFFFFF",
+            fnTop: "#E8E2D8",
+            fnBot: "#DED7CC",
+            fnLip: "#C8C0B4",
+            downBg: "#F7D9D0",
+            downBorder: "#E54826",
+            enterBg: "#E54826",
+            enterDown: "#CC3B1C",
+            enterFg: "#FFFFFF",
+            accent: "#E54826",
+            accentSoft: "#22E54826",
+            accentBorder: "#78E54826",
+            pillBg: "#FCFBF8",
+            pillDown: "#E8E2D8",
+            pillBorder: "#D2CBC0",
+            voiceActive: "#D93025",
+            voiceDown: "#B8251C",
+            voiceFg: "#FFFFFF",
+            voiceSoft: "#22D93025",
+            voiceBorder: "#88D93025",
+            voiceProc: "#1E8E3E",
+            voiceProcSoft: "#221E8E3E",
+            fg: "#15181E",
+            fgSub: "#4E5663",
+            hint: "#7A828F"
         }
     })
-    readonly property var pal: palettes[style] ?? (tablet ? palettes.priliv : palettes.amber)
+    readonly property var pal: palettes[styleOverride !== "" ? styleOverride : style] ?? (tablet ? palettes.priliv : palettes.amber)
     function cycleStyle() {
         const idx = styleOrder.indexOf(style)
         style = styleOrder[(idx + 1) % styleOrder.length]
@@ -517,7 +553,7 @@ Item {
         property int pointId: -1
         onTriggered: {
             const h = root.held[pointId]
-            if (h && !h.used && root.keys[h.key].kind === "space")
+            if (h && !h.used && h.key >= 0 && h.key < root.keys.length && root.keys[h.key].kind === "space")
                 root.startPad(pointId)
         }
     }
@@ -535,7 +571,9 @@ Item {
         const kind = keys[i].kind
         if (kind === "mode" || kind === "more") {   // страница — сразу по касанию (как в iOS), не по отпусканию
             activate(keys[i], x, y)
-            held[id] = { key: keys.findIndex(k => k.kind === kind), used: true, x: x, y: y }
+            const mappedKey = keys.findIndex(k => k.kind === kind)
+            if (mappedKey >= 0)
+                held[id] = { key: mappedKey, used: true, x: x, y: y }
             updateDown()
             return
         }
@@ -559,7 +597,7 @@ Item {
         }
         if (!h || h.used)
             return
-        if (keys[h.key].kind === "space" && Math.abs(x - h.x0) > 14) {   // повёл по пробелу вбок — тачпад сразу
+        if (h.key >= 0 && h.key < keys.length && keys[h.key].kind === "space" && Math.abs(x - h.x0) > 14) {   // повёл по пробелу вбок — тачпад сразу
             startPad(id)
             if (padActive) {
                 naomiKeyboard.trackMove(x - h.x, y - h.y)
@@ -590,11 +628,13 @@ Item {
             padId = -1
             naomiKeyboard.trackEnd()
         }
-        if (commit && !h.used)
+        if (commit && !h.used && h.key >= 0 && h.key < keys.length)
             activate(keys[h.key], h.x, h.y)
         updateDown()
     }
     function startHold(id, i) {
+        if (i < 0 || i >= keys.length)
+            return
         const k = keys[i]
         hold.stop()
         hold.pointId = id
@@ -672,7 +712,7 @@ Item {
         repeat: true
         onTriggered: {
             const h = root.held[pointId]
-            if (!h) {
+            if (!h || h.key < 0 || h.key >= root.keys.length) {
                 stop()
                 return
             }

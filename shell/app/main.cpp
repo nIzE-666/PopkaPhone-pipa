@@ -5,8 +5,7 @@
 // батарея, Wi-Fi, сотовая сеть, звук, Bluetooth), naomiSystem (память, процессор, адреса, трафик — «Настройки»),
 // naomiApps (запуск программ), naomiAndroid (Android-приложения — android_apps.h), naomiGames (игры стола — game_library.h), naomiPadKeys
 // (кнопки геймпада клавишами — pad_keys.h), naomiKeyboard (ввод текста),
-// naomiProject (проект студии NaomiPhone: экраны блокировки и главный — project_file.h),
-// naomiStream (трансляция экрана на Mac: зритель, к/с — stream_service.h), naomiFiles и тип Naomi.Files/FilesModel
+// naomiStream (трансляция экрана на ПК: зритель, к/с — stream_service.h), naomiFiles и тип Naomi.Files/FilesModel
 // («Файлы» рабочего стола — shell/files),
 // naomiDensity (плотность экрана), naomiTrace (при NAOMI_TRACE, иначе null); столу — naomiDesk (масштаб, покой),
 // naomiShot (скриншоты стола — desk_shot.h), naomiPreview с типами Naomi.Preview («Просмотр» — shell/preview) и
@@ -37,7 +36,6 @@
 #include "preview_video.h"
 #include "power.h"
 #include "haptics.h"
-#include "project_file.h"
 #include "spell.h"
 #include "stream_service.h"
 #include "display_rx_service.h"
@@ -50,30 +48,46 @@
 #include "shell_compositor.h"
 #include "xdg_activation.h"
 #include "web_link.h"
+#include "app_catalog_controller.h"
 #include "app_scene_profile.h"
 #include "drop_shelf_model.h"
+#include "monolith_surface.h"
 #include "omni_search_model.h"
 #include "rotation_animator.h"
+#include "scene_rotation.h"
+#include "solaris_settings.h"
 #include "spring_engine.h"
 #include "tablet_status_bridge.h"
 #include "tablet_window_manager.h"
 #include "touch_pipeline.h"
+#include "widget_layout_controller.h"
 
 #include <QClipboard>
+#include <QDateTime>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusPendingCall>
 #include <QDBusServiceWatcher>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFont>
 #include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMetaObject>
 #include <QPointer>
-#include <QScreen>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQmlError>
 #include <QQuickImageProvider>
+#include <QQuickItem>
 #include <QQuickWindow>
+#include <QSaveFile>
+#include <QScreen>
 #include <QThreadPool>
+#include <QTimer>
 #include <QWaylandCompositor>
 #include <QWaylandQuickOutput>
 #include <QWaylandViewporter>
@@ -108,11 +122,100 @@ int main(int argc, char **argv)
 
     const QString waylandSocket = "wayland-naomi";
     const auto &profile = DeviceProfile::current();
-    // Режим оболочки на планшете: NAOMI_SHELL_MODE=tablet|legacy (по умолчанию tablet на pipa;
-    // legacy мгновенно возвращает прежний Desktop.qml без захвата evdev и без регрессий).
-    const QString envShellMode = qEnvironmentVariable("NAOMI_SHELL_MODE").trimmed().toLower();
-    const bool tabletShellMode = profile.tablet && envShellMode != QLatin1String("legacy");
-    const QString shellMode = tabletShellMode ? QStringLiteral("tablet") : QStringLiteral("legacy");
+    // Режим оболочки на планшете: NAOMI_SHELL_MODE=solaris|tablet|legacy (дефолт на pipa — solaris).
+    QString requestedShellMode = QStringLiteral("legacy");
+    if (profile.tablet) {
+        const QString envShellMode = qEnvironmentVariable("NAOMI_SHELL_MODE").trimmed().toLower();
+        if (envShellMode.isEmpty() || envShellMode == QLatin1String("solaris")) {
+            requestedShellMode = QStringLiteral("solaris");
+        } else if (envShellMode == QLatin1String("tablet") || envShellMode == QLatin1String("legacy")) {
+            requestedShellMode = envShellMode;
+        } else {
+            qWarning("Unknown NAOMI_SHELL_MODE='%s', falling back to 'solaris'", qPrintable(envShellMode));
+            requestedShellMode = QStringLiteral("solaris");
+        }
+    }
+
+    // Rolling 60 s Boot-Crash Sentinel (strictly before engine.load(Main.qml)):
+    // 2 unclean exits in 60 s -> downgrade solaris to tablet (keeping crash history);
+    // >= 3 unclean exits in 60 s -> downgrade solaris to legacy.
+    struct BootSentinel {
+        bool active = false;
+        QString path;
+        qint64 startMs = 0;
+        QList<qint64> crashes;
+        bool cleanWritten = false;
+
+        void write(bool cleanExit) const
+        {
+            if (!active || path.isEmpty())
+                return;
+            QJsonArray arr;
+            for (qint64 ts : crashes)
+                arr.append(double(ts));
+            const QJsonObject obj{
+                {QStringLiteral("cleanExit"), cleanExit},
+                {QStringLiteral("startMs"), double(startMs)},
+                {QStringLiteral("crashes"), arr},
+            };
+            QSaveFile f(path);
+            if (f.open(QIODevice::WriteOnly)) {
+                f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+                f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+                if (f.commit())
+                    QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+            }
+        }
+    };
+    auto sentinel = std::make_shared<BootSentinel>();
+    QString targetMode = requestedShellMode;
+    QString sentinelFallbackReason;
+    if (profile.tablet && requestedShellMode == QLatin1String("solaris")) {
+        sentinel->active = true;
+        sentinel->path = qEnvironmentVariable("XDG_RUNTIME_DIR", QStringLiteral("/tmp"))
+            + QStringLiteral("/naomi-solaris-boot.state");
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        sentinel->startMs = nowMs;
+
+        QFile prev(sentinel->path);
+        if (prev.open(QIODevice::ReadOnly)) {
+            const QJsonDocument doc = QJsonDocument::fromJson(prev.readAll());
+            if (doc.isObject()) {
+                const QJsonObject obj = doc.object();
+                const bool prevClean = obj.value(QStringLiteral("cleanExit")).toBool(true);
+                const qint64 prevStart = qint64(obj.value(QStringLiteral("startMs")).toDouble(0));
+                for (const QJsonValue &v : obj.value(QStringLiteral("crashes")).toArray()) {
+                    const qint64 ts = qint64(v.toDouble(0));
+                    if (ts > 0 && (nowMs - ts) <= 60000 && ts <= (nowMs + 5000))
+                        sentinel->crashes.append(ts);
+                }
+                if (!prevClean) {
+                    const qint64 crashTs = (prevStart > 0 && (nowMs - prevStart) <= 60000) ? prevStart : nowMs;
+                    sentinel->crashes.append(crashTs);
+                }
+            }
+        }
+        if (sentinel->crashes.size() >= 3) {
+            targetMode = QStringLiteral("legacy");
+            sentinelFallbackReason = QStringLiteral("Boot-Crash Sentinel: %1 crashes in 60s -> legacy")
+                                         .arg(sentinel->crashes.size());
+            qWarning("%s", qPrintable(sentinelFallbackReason));
+        } else if (sentinel->crashes.size() == 2) {
+            targetMode = QStringLiteral("tablet");
+            sentinelFallbackReason = QStringLiteral("Boot-Crash Sentinel: 2 crashes in 60s -> tablet");
+            qWarning("%s", qPrintable(sentinelFallbackReason));
+        }
+        sentinel->write(false);
+    }
+    auto markSentinelClean = [sentinel] {
+        if (sentinel->active && !sentinel->cleanWritten) {
+            sentinel->cleanWritten = true;
+            sentinel->write(true);
+        }
+    };
+    QObject::connect(&app, &QGuiApplication::aboutToQuit, &app, markSentinelClean);
+
+    const bool touchShellRequested = profile.tablet && targetMode != QLatin1String("legacy");
     // плотность — от драйвера экрана (2,75 на полной ширине, меньше — в той же доле): у программ та же
     const double density = app.primaryScreen()->devicePixelRatio();
 
@@ -123,6 +226,7 @@ int main(int argc, char **argv)
     SystemTools systemTools(profile.tablet);
     Power power;
     Haptics haptics;   // вибромотор: отклик клавиатуры и жестов (haptics.h)
+    AppLauncher apps(waylandSocket, density);   // объявлен ДО windowManager, чтобы ~TabletWindowManager() не бил по разрушенному apps
     naomi::touch::TouchPipeline touchPipeline;
     naomi::compositor::SpringEngine springEngine;
     naomi::compositor::RotationAnimator rotationAnimator;
@@ -134,7 +238,7 @@ int main(int argc, char **argv)
     rotationAnimator.snapToRotation(stats.sceneRotation());
     auto *keyboard = KeyboardContext::instance();
     if (profile.tablet && keyboard) {
-        if (tabletShellMode) {
+        if (touchShellRequested) {
             keyboard->initAutoShow(false);
             keyboard->setSuppressAutoShow(systemTools.hardwareKeyboard());
             QObject::connect(&systemTools, &SystemTools::hardwareChanged, keyboard, [&systemTools, keyboard] {
@@ -153,11 +257,9 @@ int main(int argc, char **argv)
         });
     }
     systemTools.setRefreshHandler([&stats](int hz) { stats.setRefresh(hz); });
-    AppLauncher apps(waylandSocket, density);
     AndroidApps android(waylandSocket);   // Android-приложения (Waydroid, docs/ANDROID.md)
     GameLibrary games;                    // игры стола (docs/GAMES.md)
     PadKeys padKeys(&games);              // кнопки геймпада клавишами (docs/GAMES.md, «Кнопки геймпада»)
-    ProjectFile project;
     StreamService streamService;   // трансляция экрана на Mac (docs/STREAM.md)
     popkalink::DisplayRxService displayRx; // приёмник 2-го монитора Windows / PopkaLink (USB adb + Wi-Fi UDP)
     if (profile.tablet && keyboard) {
@@ -185,6 +287,28 @@ int main(int argc, char **argv)
     WebLink web;                   // связь стола с «Браузером» (docs/WEB.md)
     TermLink term;                 // «Терминал» стола: вкладки и служба naomi-term (docs/TERMINAL.md)
     ForceQuit force(&apps, &term); // «закрыть принудительно» меню N стола (docs/DESKTOP.md)
+    // Solaris controllers declared strictly AFTER existing services and BEFORE QQmlApplicationEngine (F0188/F0189).
+    naomi::compositor::WidgetLayoutController widgetLayout;
+    naomi::compositor::AppCatalogController appCatalog(&omniSearch, &windowManager);
+    naomi::compositor::SolarisSettings solarisSettings;
+    solarisSettings.setActiveShellMode(targetMode);
+
+    appCatalog.setLinuxApps(systemTools.linuxApps());
+    appCatalog.setAndroidApps(android.installed(), android.apps());
+    appCatalog.setGames(games.games());
+    omniSearch.setOpenTasks(windowManager.tasks());
+    QObject::connect(&systemTools, &SystemTools::linuxAppsChanged, &appCatalog, [&systemTools, &appCatalog] {
+        appCatalog.setLinuxApps(systemTools.linuxApps());
+    });
+    QObject::connect(&android, &AndroidApps::appsChanged, &appCatalog, [&android, &appCatalog] {
+        appCatalog.setAndroidApps(android.installed(), android.apps());
+    });
+    QObject::connect(&games, &GameLibrary::gamesChanged, &appCatalog, [&games, &appCatalog] {
+        appCatalog.setGames(games.games());
+    });
+    QObject::connect(&windowManager, &naomi::compositor::TabletWindowManager::tasksChanged, &omniSearch,
+                     [&windowManager, &omniSearch] { omniSearch.setOpenTasks(windowManager.tasks()); });
+
     qmlRegisterType<FilesModel>("Naomi.Files", 1, 0, "FilesModel");
     qmlRegisterType<SoundEqualizer>("Naomi.Desk", 1, 0, "SoundEqualizer");   // эквалайзер окна звука стола
     qmlRegisterType<MonitorGraph>("Naomi.Desk", 1, 0, "MonitorGraph");       // график монитора системы
@@ -194,6 +318,7 @@ int main(int argc, char **argv)
     qmlRegisterType<TermView>("Naomi.Desk", 1, 0, "TermView");               // текст вкладки «Терминала»
     qmlRegisterType<ShellCompositor>("Naomi.Shell", 1, 0, "ShellCompositor");   // корень Main.qml: общий буфер обмена
     qmlRegisterType<naomi::compositor::SpringValue>("Naomi.Tablet", 1, 0, "SpringValue");
+    qmlRegisterType<naomi::compositor::MonolithSurface>("Popka.Design", 1, 0, "MonolithSurface");
     qmlRegisterType<VideoPlane>("Naomi.Preview", 1, 0, "VideoPlane");        // кадр видео «Просмотра» — текстурами
     qmlRegisterUncreatableType<PreviewVideo>("Naomi.Preview", 1, 0, "PreviewVideo", QStringLiteral("naomiPreview.video"));
     qmlRegisterType<popkalink::DisplayVideoPlane>("Naomi.DisplayRx", 1, 0, "DisplayVideoPlane");
@@ -239,7 +364,6 @@ int main(int argc, char **argv)
     ctx->setContextProperty("naomiAndroid", &android);
     ctx->setContextProperty("naomiGames", &games);
     ctx->setContextProperty("naomiPadKeys", &padKeys);
-    ctx->setContextProperty("naomiProject", &project);
     ctx->setContextProperty("naomiKeyboard", keyboard);
     ctx->setContextProperty("naomiSpell", &spell);
     ctx->setContextProperty("naomiStream", &streamService);
@@ -251,7 +375,10 @@ int main(int argc, char **argv)
     ctx->setContextProperty("naomiForce", &force);
     ctx->setContextProperty("naomiDensity", density);
     ctx->setContextProperty("naomiTablet", profile.tablet);
-    ctx->setContextProperty("naomiShellMode", shellMode);
+    ctx->setContextProperty("naomiShellMode", targetMode);
+    ctx->setContextProperty("naomiWidgets", &widgetLayout);
+    ctx->setContextProperty("naomiAppCatalog", &appCatalog);
+    ctx->setContextProperty("naomiSolaris", &solarisSettings);
     ctx->setContextProperty("naomiTouch", &touchPipeline);
     ctx->setContextProperty("naomiGesture", touchPipeline.gestureRecognizer());
     ctx->setContextProperty("naomiSprings", &springEngine);
@@ -333,14 +460,41 @@ int main(int argc, char **argv)
     power.attach(window);
     // На планшете стол занимает панель; у телефона размер второго вывода задаёт зритель.
     SystemMonitor monitor;   // монитор системы — окно под индикатором подключения; живёт дольше сцены стола
-    const QString legacyDesktopQml = app.applicationDirPath() + "/qml/desktop/Desktop.qml";
+    const QString solarisShellQml = app.applicationDirPath() + "/qml/shell_v2/SolarisShell.qml";
     const QString tabletShellQml = app.applicationDirPath() + "/qml/tablet/TabletShell.qml";
-    DesktopScreen desktop(&engine, tabletShellMode ? tabletShellQml : legacyDesktopQml,
+    const QString legacyDesktopQml = app.applicationDirPath() + "/qml/desktop/Desktop.qml";
+    QList<DesktopScreen::ShellEntry> fallbackChain;
+    if (profile.tablet) {
+        if (targetMode == QLatin1String("solaris")) {
+            fallbackChain = {
+                {QStringLiteral("solaris"), solarisShellQml},
+                {QStringLiteral("tablet"), tabletShellQml},
+                {QStringLiteral("legacy"), legacyDesktopQml},
+            };
+        } else if (targetMode == QLatin1String("tablet")) {
+            fallbackChain = {
+                {QStringLiteral("tablet"), tabletShellQml},
+                {QStringLiteral("legacy"), legacyDesktopQml},
+            };
+        } else {
+            fallbackChain = {{QStringLiteral("legacy"), legacyDesktopQml}};
+        }
+    } else {
+        fallbackChain = {{QStringLiteral("legacy"), legacyDesktopQml}};
+    }
+    DesktopScreen desktop(&engine, fallbackChain.constFirst().qmlPath,
                           profile.tablet ? window->screen()->size() : QSize(1280, 720), profile.tablet ? density : 1.5,
                           profile.tablet ? window : nullptr, stats.sceneRotation());
-    if (tabletShellMode)
-        desktop.setFallbackQml(legacyDesktopQml);
-    ctx->setContextProperty("naomiDesk", &desktop);   // масштаб стола — программам стола (Desktop.qml / TabletShell.qml)
+    desktop.setFallbackChain(fallbackChain);
+    if (!sentinelFallbackReason.isEmpty())
+        desktop.setExternalFallbackReason(sentinelFallbackReason);
+    QObject::connect(&desktop, &DesktopScreen::activeShellModeChanged, &solarisSettings,
+                     [&desktop, &solarisSettings] { solarisSettings.setActiveShellMode(desktop.activeShellMode()); });
+    desktop.setHudTimingUpdates(solarisSettings.diagnosticHud());
+    QObject::connect(&solarisSettings, &naomi::compositor::SolarisSettings::diagnosticHudChanged, &desktop,
+                     [&desktop, &solarisSettings] { desktop.setHudTimingUpdates(solarisSettings.diagnosticHud()); });
+
+    ctx->setContextProperty("naomiDesk", &desktop);   // масштаб стола — программам стола (Desktop.qml / TabletShell.qml / SolarisShell.qml)
     monitor.setDesk(&desktop);
     ctx->setContextProperty("naomiMonitor", &monitor);
     // скриншоты стола (Shift+Alt+3 и 4, docs/DESKTOP.md, «Скриншоты»): миниатюра — image://deskshot/N
@@ -348,7 +502,180 @@ int main(int argc, char **argv)
     engine.addImageProvider(QStringLiteral("deskshot"), shot->imageProvider());
     ctx->setContextProperty("naomiShot", shot);
     desktop.setPhoneWindow(window);
-    new DeskProbe(&desktop, &web, &app);   // зонд стола для замеров по SSH (desk_probe.h, tools/deskbench)
+
+    // Wire external app launches from AppCatalogController (flagships, Linux, Android, Games, CLI -> Terminal)
+    QObject::connect(&appCatalog, &naomi::compositor::AppCatalogController::externalLaunchRequested, &desktop,
+                     [&](const QVariantMap &entry, const QString &targetSlot) {
+                         const QString type = entry.value(QStringLiteral("type")).toString();
+                         const QString appId = entry.value(QStringLiteral("appId")).toString();
+                         const double sc = desktop.scale();
+                         if (type == QLatin1String("builtin")) {
+                             if (appId == QLatin1String("web") || appId == QLatin1String("camera")) {
+                                 apps.launch(appId, sc);
+                             } else if (appId == QLatin1String("telegram")) {
+                                 if (apps.run(QStringLiteral("telegram"),
+                                              QStringLiteral("/usr/local/lib/naomi/naomi-telegram"), sc, {}, false) < 0) {
+                                     tabletBridge.pushNotification(QStringLiteral("Telegram"),
+                                                                   QStringLiteral("Не удалось запустить"),
+                                                                   QStringLiteral("Проверьте установку Telegram Desktop"),
+                                                                   2, 0);
+                                 }
+                             } else if (appId == QLatin1String("deepseek")) {
+                                 if (apps.run(QStringLiteral("deepseek"),
+                                              QStringLiteral("/usr/local/lib/naomi/naomi-deepseek"), sc, {}, false) < 0) {
+                                     tabletBridge.pushNotification(QStringLiteral("DeepSeek"),
+                                                                   QStringLiteral("Не удалось запустить"),
+                                                                   QStringLiteral("Проверьте обёртку naomi-deepseek"),
+                                                                   2, 0);
+                                 }
+                             } else if (appId == QLatin1String("claude")) {
+                                 const QString prog = QDir::homePath() + QStringLiteral("/naomi/opt/claude-desktop/naomi-claude");
+                                 apps.run(QStringLiteral("claude"), prog, sc, {}, false);
+                             } else if (appId == QLatin1String("streamtube")) {
+                                 QString prog = systemTools.resolveStreamTubeBin();
+                                 QStringList args;
+                                 if (prog.isEmpty()) {
+                                     for (const QVariant &v : systemTools.linuxApps()) {
+                                         const QVariantMap m = v.toMap();
+                                         const QString n = m.value(QStringLiteral("name")).toString();
+                                         const QString i = m.value(QStringLiteral("id")).toString();
+                                         if (n.contains(QLatin1String("stream"), Qt::CaseInsensitive)
+                                             && n.contains(QLatin1String("tube"), Qt::CaseInsensitive)) {
+                                             prog = m.value(QStringLiteral("program")).toString();
+                                             args = m.value(QStringLiteral("args")).toStringList();
+                                             break;
+                                         }
+                                         if (i.contains(QLatin1String("streamtube"), Qt::CaseInsensitive)) {
+                                             prog = m.value(QStringLiteral("program")).toString();
+                                             args = m.value(QStringLiteral("args")).toStringList();
+                                             break;
+                                         }
+                                     }
+                                 }
+                                 if (prog.isEmpty())
+                                     prog = QDir::homePath() + QStringLiteral("/.local/bin/streamtube");
+                                 if (apps.run(QStringLiteral("streamtube"), prog, sc, args, false) < 0) {
+                                     tabletBridge.pushNotification(QStringLiteral("Stream Tube"),
+                                                                   QStringLiteral("Не удалось запустить"),
+                                                                   QStringLiteral("Не найден исполняемый файл ~/.local/bin/streamtube"),
+                                                                   2, 0);
+                                 }
+                             }
+                         } else if (type == QLatin1String("linux")) {
+                             const QVariantMap a = entry.value(QStringLiteral("app")).toMap();
+                             const QString prog = a.value(QStringLiteral("program")).toString();
+                             const QStringList args = a.value(QStringLiteral("args")).toStringList();
+                             if (prog.isEmpty())
+                                 return;
+                             if (a.value(QStringLiteral("terminal")).toBool()) {
+                                 term.start();
+                                 const int tabId = term.newTab(-1, QStringLiteral("~"));
+                                 QStringList cmdParts{prog};
+                                 cmdParts.append(args);
+                                 const QByteArray payload = (cmdParts.join(QLatin1Char(' ')) + QLatin1Char('\n')).toUtf8();
+                                 QTimer::singleShot(350, &desktop, [&term, tabId, payload] {
+                                     if (auto *sess = qobject_cast<TermSession *>(term.activeSession())) {
+                                         if (tabId < 0 || sess->tabId() == tabId)
+                                             sess->input(payload);
+                                     }
+                                 });
+                                 emit appCatalog.builtinLaunchRequested(QStringLiteral("term"), targetSlot);
+                             } else {
+                                 const QString tag = QStringLiteral("linux-") + a.value(QStringLiteral("id"), QStringLiteral("app")).toString();
+                                 apps.run(tag, prog, sc, args, false);
+                             }
+                         } else if (type == QLatin1String("android")) {
+                             const QString pkg = entry.value(QStringLiteral("pkg")).toString();
+                             if (!pkg.isEmpty())
+                                 android.launch(pkg);
+                         } else if (type == QLatin1String("game")) {
+                             const QVariantMap g = entry.value(QStringLiteral("game")).toMap();
+                             const QString path = g.value(QStringLiteral("path")).toString();
+                             const QStringList cmd = games.command(path);
+                             if (cmd.isEmpty())
+                                 return;
+                             if (g.value(QStringLiteral("system")).toString() == QLatin1String("win"))
+                                 apps.run(QStringLiteral("win"), QStringLiteral("/bin/sh"), sc, {cmd.value(1)});
+                             else
+                                 apps.launch(QStringLiteral("game"), sc, cmd);
+                         }
+                     });
+
+    auto *probe = new DeskProbe(&desktop, &web, &desktop);   // зонд стола живёт ровно столько же, сколько desktop (и меньше web)
+    QObject::connect(&engine, &QQmlEngine::warnings, probe, [probe](const QList<QQmlError> &warnings) {
+        for (const QQmlError &w : warnings)
+            probe->recordShellError(w.toString());
+    });
+    desktop.setErrorCallback([probe](const QString &msg) { probe->recordShellError(msg); });
+    probe->setShellStateProvider([&]() -> QJsonObject {
+        auto *gesture = touchPipeline.gestureRecognizer();
+        const auto timings = desktop.phaseTimings();
+        QJsonArray frozenPids;
+        for (qint64 pid : windowManager.frozenPids())
+            frozenPids.append(double(pid));
+
+        QJsonArray hosts;
+        int activeAnimations = 0;
+        if (QQuickItem *root = desktop.rootItem()) {
+            if (root->metaObject()->indexOfMethod("hostSnapshots()") >= 0) {
+                QVariant res;
+                if (QMetaObject::invokeMethod(root, "hostSnapshots", Q_RETURN_ARG(QVariant, res)))
+                    hosts = QJsonArray::fromVariantList(res.toList());
+            }
+            const QVariant animProp = root->property("activeAnimations");
+            if (animProp.isValid())
+                activeAnimations = animProp.toInt();
+        }
+
+        return QJsonObject{
+            {QStringLiteral("shellMode"), desktop.activeShellMode()},
+            {QStringLiteral("fallbackReason"), desktop.fallbackReason()},
+            {QStringLiteral("themePolarity"), solarisSettings.themePolarity()},
+            {QStringLiteral("orientation"),
+             SceneRotation::isLandscape(stats.sceneRotation()) ? QStringLiteral("landscape") : QStringLiteral("portrait")},
+            {QStringLiteral("gesture"), QJsonObject{
+                {QStringLiteral("state"), gesture ? gesture->stateName() : QStringLiteral("idle")},
+                {QStringLiteral("immersiveMode"), gesture ? gesture->immersiveMode() : false},
+                {QStringLiteral("bottomCornersEnabled"), gesture ? gesture->bottomCornersEnabled() : false},
+                {QStringLiteral("lockScreenActive"), gesture ? gesture->lockScreenActive() : false},
+            }},
+            {QStringLiteral("wm"), QJsonObject{
+                {QStringLiteral("stageMode"), windowManager.stageMode()},
+                {QStringLiteral("workspace"), windowManager.activeWorkspace()},
+                {QStringLiteral("primary"), windowManager.primaryTaskId()},
+                {QStringLiteral("secondary"), windowManager.secondaryTaskId()},
+                {QStringLiteral("floating"), windowManager.floatingTaskId()},
+                {QStringLiteral("floatingMode"), windowManager.floatingMode()},
+                {QStringLiteral("floatingDockedEdge"), windowManager.floatingDockedEdge()},
+                {QStringLiteral("frozenPids"), frozenPids},
+                {QStringLiteral("waylandConfigureCount"), double(windowManager.waylandConfigureCount())},
+            }},
+            {QStringLiteral("hosts"), hosts},
+            {QStringLiteral("android"), QJsonObject{
+                {QStringLiteral("state"), android.state()},
+                {QStringLiteral("seen"), android.seen()},
+                {QStringLiteral("asleep"), android.asleep()},
+                {QStringLiteral("frozen"), android.frozen()},
+                {QStringLiteral("launchingCount"), android.launchingCount()},
+            }},
+            {QStringLiteral("display"), QJsonObject{
+                {QStringLiteral("refreshHz"), stats.refreshHz()},
+                {QStringLiteral("baseRefreshHz"), stats.baseRefreshHz()},
+                {QStringLiteral("appOverrideHz"), stats.appOverrideHz()},
+                {QStringLiteral("fps"), stats.fps()},
+                {QStringLiteral("p95Ms"), stats.p95Ms()},
+                {QStringLiteral("drops"), double(stats.drops())},
+                {QStringLiteral("guiPolishSyncMs"), timings.guiPolishSyncMs},
+                {QStringLiteral("renderThreadMs"), timings.renderThreadMs},
+                {QStringLiteral("framesInIdle"), timings.framesInIdle},
+                {QStringLiteral("activeAnimations"), activeAnimations},
+            }},
+            {QStringLiteral("widgets"), QJsonObject{
+                {QStringLiteral("count"), widgetLayout.count()},
+                {QStringLiteral("suspended"), widgetLayout.suspended()},
+            }},
+        };
+    });
     if (compositor)
         desktop.setCompositor(compositor, output);
     if (profile.tablet) {
@@ -369,8 +696,9 @@ int main(int argc, char **argv)
             auto syncCursorRect = [keyboard, &desktop, &windowManager] {
                 windowManager.setCursorRect(desktop.mapRectFromWindow(keyboard->cursorRect()));
             };
-            QObject::connect(keyboard, &KeyboardContext::cursorRectChanged, &windowManager, syncCursorRect);
-            QObject::connect(&stats, &DisplayStats::sceneRotationChanged, &windowManager, syncCursorRect);
+            // Получатель = &desktop: при разрушении DesktopScreen оба соединения автоматически рвутся до ~QQmlApplicationEngine.
+            QObject::connect(keyboard, &KeyboardContext::cursorRectChanged, &desktop, syncCursorRect);
+            QObject::connect(&stats, &DisplayStats::sceneRotationChanged, &desktop, syncCursorRect);
             syncCursorRect();
         }
         // Импульс производительности при касании/прокрутке/инерции (naomid Perf::BoostInteraction):
@@ -390,9 +718,15 @@ int main(int argc, char **argv)
             QDBusConnection::systemBus().asyncCall(m);
         };
         QObject::connect(&touchPipeline, &naomi::touch::TouchPipeline::touchActivity, &app, boostInteraction);
+        QObject::connect(&touchPipeline, &naomi::touch::TouchPipeline::touchActivity, &desktop,
+                         &DesktopScreen::notifyInputActivity);
         QObject::connect(&touchPipeline, &naomi::touch::TouchPipeline::interactionActivity, &app, boostInteraction);
         QObject::connect(&streamService, &StreamService::activity, &app, boostInteraction);
-        if (tabletShellMode && !desktop.usedFallback()) {
+
+        solarisSettings.setActiveShellMode(desktop.activeShellMode());
+        ctx->setContextProperty("naomiShellMode", desktop.activeShellMode());
+
+        if (desktop.activeShellMode() != QLatin1String("legacy")) {
             const QSize panelPx = stats.panelSize().isValid() && !stats.panelSize().isEmpty()
                                       ? stats.panelSize()
                                       : QSize(int(std::lround(window->screen()->size().width() * density)),
@@ -421,10 +755,96 @@ int main(int argc, char **argv)
                                  if (apps.groupOf(pid).isEmpty())
                                      windowManager.onProcessExited(pid);
                              });
-        } else if (desktop.usedFallback() && keyboard) {
-            // Откат на legacy Desktop.qml при ошибке загрузки TabletShell.qml
+        } else if (keyboard) {
+            // Откат на legacy Desktop.qml
             keyboard->setManualOnly(true);
-            ctx->setContextProperty("naomiShellMode", QStringLiteral("legacy"));
+        }
+
+        // Solaris-only C++ hardware wiring (strictly inactive in tablet/legacy to avoid races with TabletShell/Desktop).
+        if (desktop.activeShellMode() == QLatin1String("solaris")) {
+            // 1. Daylight warmth clamp synced with SolarisSettings polarity
+            stats.setDaylightClamp(solarisSettings.isDay());
+            QObject::connect(&solarisSettings, &naomi::compositor::SolarisSettings::isDayChanged, &desktop,
+                             [&stats, &solarisSettings] { stats.setDaylightClamp(solarisSettings.isDay()); });
+
+            // 2. Dynamic sensors.Watch + ambientLux + autoRotate (420 ms debounce) / contextual rotate hint
+            auto syncSolarisSensors = [&phone, &power] {
+                if (!phone.available() || !phone.sensorsMirror())
+                    return;
+                QStringList watch;
+                if (power.displayOn())
+                    watch.append(QStringLiteral("orientation"));
+                if (power.displayOn() && power.autoBrightness())
+                    watch.append(QStringLiteral("light"));
+                phone.sensorsMirror()->call(QStringLiteral("Watch"), QVariantList{QVariant(watch)});
+            };
+            QObject::connect(&phone, &PhoneClient::availableChanged, &desktop, syncSolarisSensors);
+            QObject::connect(&power, &Power::displayOnChanged, &desktop, syncSolarisSensors);
+            QObject::connect(&power, &Power::autoBrightnessChanged, &desktop, syncSolarisSensors);
+            syncSolarisSensors();
+
+            auto *rotateDebounce = new QTimer(&desktop);
+            rotateDebounce->setSingleShot(true);
+            rotateDebounce->setInterval(420);
+            auto pendingRot = std::make_shared<int>(-1);
+            QObject::connect(rotateDebounce, &QTimer::timeout, &desktop, [&stats, pendingRot] {
+                if (stats.autoRotate() && *pendingRot >= 0)
+                    stats.setSceneRotation(*pendingRot);
+            });
+            if (auto *sensors = phone.sensorsMirror()) {
+                QObject::connect(sensors, &QQmlPropertyMap::valueChanged, &desktop,
+                                 [&power, &stats, &rotationAnimator, rotateDebounce, pendingRot](
+                                     const QString &key, const QVariant &val) {
+                                     if (key == QLatin1String("light")) {
+                                         if (power.displayOn() && power.autoBrightness())
+                                             power.setAmbientLux(val.toInt());
+                                     } else if (key == QLatin1String("orientation") && power.displayOn()) {
+                                         const QString ori = val.toString();
+                                         int deg = -1;
+                                         if (ori == QLatin1String("top-up"))
+                                             deg = 0;
+                                         else if (ori == QLatin1String("right-up"))
+                                             deg = 90;
+                                         else if (ori == QLatin1String("bottom-up"))
+                                             deg = 180;
+                                         else if (ori == QLatin1String("left-up"))
+                                             deg = 270;
+                                         if (deg < 0 || deg == stats.sceneRotation()) {
+                                             *pendingRot = -1;
+                                             rotateDebounce->stop();
+                                             rotationAnimator.dismissSuggestion();
+                                         } else if (stats.autoRotate()) {
+                                             *pendingRot = deg;
+                                             rotateDebounce->start();
+                                         } else {
+                                             rotationAnimator.suggestOrientation(deg);
+                                         }
+                                     }
+                                 });
+            }
+
+            // 3. Thermal VRR cap arbitration (thermalLevel >= 3 -> 60 Hz, >= 2 -> 90 Hz)
+            auto applyThermalCap = [&stats](int level) {
+                stats.setThermalCapHz(level >= 3 ? 60 : (level >= 2 ? 90 : 0));
+            };
+            if (auto *perf = phone.perfMirror()) {
+                applyThermalCap(perf->value(QStringLiteral("thermalLevel")).toInt());
+                QObject::connect(perf, &QQmlPropertyMap::valueChanged, &desktop,
+                                 [applyThermalCap](const QString &key, const QVariant &val) {
+                                     if (key == QLatin1String("thermalLevel"))
+                                         applyThermalCap(val.toInt());
+                                 });
+            }
+        }
+
+        if (!sentinelFallbackReason.isEmpty() || desktop.usedFallback()) {
+            const QString reason = desktop.fallbackReason().isEmpty()
+                ? QStringLiteral("Ошибка загрузки основной сцены")
+                : desktop.fallbackReason();
+            tabletBridge.pushNotification(
+                QStringLiteral("Оболочка"),
+                QStringLiteral("Включён резервный режим: %1").arg(desktop.activeShellMode()),
+                reason, 2, 0);
         }
     }
     android.setDeskOutput(desktop.output());   // Android видит из выводов только стол (android_apps.h)
@@ -549,7 +969,8 @@ int main(int argc, char **argv)
     if (trace)
         trace->attach(window);
     auto *unixSignals = new UnixSignals(&app);
-    // SIGTERM: сначала разморозить все задачи, затем программы (им для выхода нужен композитор), потом оболочка
+    // SIGTERM: сначала отметить штатный выход sentinel, разморозить все задачи, затем программы, потом оболочка
+    QObject::connect(unixSignals, &UnixSignals::terminate, &app, markSentinelClean);
     QObject::connect(unixSignals, &UnixSignals::terminate, &windowManager, &naomi::compositor::TabletWindowManager::unfreezeAll);
     QObject::connect(unixSignals, &UnixSignals::terminate, &android, &AndroidApps::shutdown);
     QObject::connect(unixSignals, &UnixSignals::terminate, &apps, &AppLauncher::closeAll);
@@ -562,10 +983,17 @@ int main(int argc, char **argv)
     // RestartForceExitStatus=75)
     bool restart = false;
     QObject::connect(&stats, &DisplayStats::restartRequested, &apps, [&] {
+        markSentinelClean();
         restart = true;
         apps.closeAll();
     });
     const int code = app.exec();
+    // Явно отцепляем перекрёстные ссылки до раскрутки стека main() (desktop/monitor разрушаются раньше engine/displayRx).
+    touchPipeline.detach();
+    displayRx.stop();
+    monitor.setDesk(nullptr);
+    windowManager.unfreezeAll();
+    windowManager.setLifecycleHooks({});
     // Дожидаемся завершения фоновых задач QThreadPool до разрушения стековых моделей main()
     QThreadPool::globalInstance()->waitForDone(2000);
     return restart ? kRestartExitCode : code;

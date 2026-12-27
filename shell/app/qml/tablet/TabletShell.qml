@@ -736,6 +736,8 @@ Item {
 
     readonly property string claudeProgram: String(StandardPaths.writableLocation(StandardPaths.HomeLocation))
                                             .replace("file://", "") + "/naomi/opt/claude-desktop/naomi-claude"
+    readonly property string streamTubeProgram: String(StandardPaths.writableLocation(StandardPaths.HomeLocation))
+                                                .replace("file://", "") + "/.local/bin/streamtube"
 
     function setWindowEntry(id, item) {
         const next = Object.assign({}, shell.windowMap)
@@ -1315,13 +1317,28 @@ Item {
     function activateStreamTube() {
         const existing = findTaskByAppId("streamtube")
         if (existing) { activateOrSplitTask(existing); return }
-        const apps = naomiSystemTools.linuxApps || []
-        const match = apps.find(a => /stream.?tube/i.test(String(a.name || "")) || /stream.?tube/i.test(String(a.id || "")))
-        if (match && match.program) {
-            streamTubePid = naomiApps.run("streamtube", match.program, naomiDesk.scale, match.args || [], false)
-        } else if (naomiTabletBridge) {
-            naomiTabletBridge.pushNotification("Stream Tube", "Приложение не найдено",
-                "Не найден ярлык Stream Tube (.desktop). Откройте каталог Linux или установите пакет.", 1, 0)
+        if (streamTubePid >= 0)
+            return
+        let program = ""
+        let args = []
+        if (typeof naomiSystemTools !== "undefined" && naomiSystemTools
+            && typeof naomiSystemTools.resolveStreamTubeBin === "function") {
+            program = naomiSystemTools.resolveStreamTubeBin()
+        }
+        if (!program) {
+            const apps = naomiSystemTools.linuxApps || []
+            const match = apps.find(a => /stream.?tube/i.test(String(a.name || "")) || /stream.?tube/i.test(String(a.id || "")))
+            if (match && match.program) {
+                program = match.program
+                args = match.args || []
+            } else {
+                program = streamTubeProgram
+            }
+        }
+        streamTubePid = naomiApps.run("streamtube", program, naomiDesk.scale, args, false)
+        if (streamTubePid < 0 && naomiTabletBridge) {
+            naomiTabletBridge.pushNotification("Stream Tube", "Не удалось запустить",
+                "Не найден исполняемый файл ~/.local/bin/streamtube", 2, 0)
         }
     }
 

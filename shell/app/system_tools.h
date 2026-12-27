@@ -3,6 +3,7 @@
 #include <functional>
 #include <QNetworkAccessManager>
 #include <QObject>
+#include <QPointer>
 #include <QProcess>
 #include <QStringList>
 #include <QTimer>
@@ -17,6 +18,7 @@ class SystemTools : public QObject
     Q_PROPERTY(QStringList vpnProfiles READ vpnProfiles NOTIFY changed)
     Q_PROPERTY(QString vpnStatus READ vpnStatus NOTIFY changed)
     Q_PROPERTY(QString vpnActiveProfile READ vpnActiveProfile NOTIFY changed)
+    Q_PROPERTY(bool vpnActive READ vpnActive NOTIFY changed)
     Q_PROPERTY(QString vpnSummary READ vpnSummary NOTIFY changed)
     Q_PROPERTY(QString vpnError READ vpnError NOTIFY changed)
     Q_PROPERTY(QString androidError READ androidError NOTIFY changed)
@@ -47,6 +49,7 @@ public:
     const QStringList &vpnProfiles() const { return m_profiles; }
     const QString &vpnStatus() const { return m_status; }
     const QString &vpnActiveProfile() const { return m_activeProfile; }
+    bool vpnActive() const;
     QString vpnSummary() const;
     const QString &vpnError() const { return m_vpnError; }
     const QString &androidError() const { return m_androidError; }
@@ -73,6 +76,7 @@ public:
     Q_INVOKABLE void setVpn(const QString &profile);
     Q_INVOKABLE void bootAndroid();
     Q_INVOKABLE void refreshLinuxApps(bool force = false);
+    Q_INVOKABLE QString resolveStreamTubeBin() const;
     Q_INVOKABLE void runScreenOcr(const QString &imagePath);
     Q_INVOKABLE void clearOcrResult();
     Q_INVOKABLE void launchLocalSend();
@@ -103,7 +107,8 @@ signals:
 private:
     enum class Operation { Idle, List, Status, VpnChange, Reboot };
     void run(Operation op, const QString &program, const QStringList &arguments);
-    void complete(bool ok);
+    void complete(QProcess *proc, quint64 gen, bool ok);
+    void onVpnTimeout();
     void recordClipboard(const QString &text);
     void loadClipboardHistory();
     void scheduleSaveClipboard();
@@ -116,7 +121,8 @@ private:
     QString m_localSendBin;
     std::function<void(int)> m_refreshHandler;
     Operation m_operation = Operation::Idle;
-    QProcess m_process;
+    QPointer<QProcess> m_activeProcess;
+    quint64 m_opGen = 0;
     QTimer m_timeout;
     QTimer m_hwTimer;
     QTimer m_clipboardSaveTimer;

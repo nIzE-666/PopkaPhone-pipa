@@ -75,11 +75,11 @@ Item {
                 height: tile.implicitHeight
 
                 function reportRect() {
-                    if (!modelData.special && naomiWM && width > 0) {
-                        const pt = tileHost.mapToItem(dock.sceneItem, 0, 0)
-                        const revealOff = (1.0 - Math.max(0, Math.min(1, dock.revealProgress))) * 124.0
-                        naomiWM.registerDockIconRect(modelData.id, Qt.rect(pt.x, pt.y - revealOff, width, height))
-                    }
+                    if (!modelData || modelData.special || typeof naomiWM === "undefined" || !naomiWM || width <= 0 || !dock.sceneItem)
+                        return
+                    const pt = tileHost.mapToItem(dock.sceneItem, 0, 0)
+                    const revealOff = (1.0 - Math.max(0, Math.min(1, dock.revealProgress))) * 124.0
+                    naomiWM.registerDockIconRect(modelData.id, Qt.rect(pt.x, pt.y - revealOff, width, height))
                 }
                 Component.onCompleted: Qt.callLater(reportRect)
                 onXChanged: reportRect()

@@ -69,7 +69,7 @@ bool hasActiveSshSession()
         if (pid.isEmpty() || !pid.at(0).isDigit())
             continue;
         const QByteArray comm = readFile(proc.filePath(pid + QStringLiteral("/comm")));
-        if (comm != "sshd")
+        if (comm != "sshd" && comm != "sshd-session")
             continue;
         const QByteArray cmd = readFile(proc.filePath(pid + QStringLiteral("/cmdline")));
         if (cmd.contains("@pts/"))

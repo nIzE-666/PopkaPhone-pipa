@@ -468,12 +468,12 @@ void Charge::SetMode(const QString &m)
     tick();
 }
 
-void Charge::SetLimits(int up, int lo)
+void Charge::SetLimits(double upRaw, double loRaw)
 {
     if (!limited())
         return;
-    up = std::clamp(up, std::max(50, minUpper()), 100);
-    lo = std::clamp(lo, 20, up - 5);
+    int up = std::clamp(qRound(upRaw), std::max(50, minUpper()), 100);
+    int lo = std::clamp(qRound(loRaw), 20, up - 5);
     set("Upper", up);
     set("Lower", lo);
     set("Mode", "custom");

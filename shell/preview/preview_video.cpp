@@ -196,8 +196,12 @@ PreviewVideo::PreviewVideo(QObject *parent)
 
 PreviewVideo::~PreviewVideo()
 {
-    // выход оболочки: конвейеры — сразу и здесь же, их потоки не должны пережить этот объект
+    // выход оболочки: сначала отпускаем удерживаемый GstSample, затем синхронно гасим конвейеры
     ++m_generation;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        m_frame.reset();
+    }
     for (GstElement *p : {m_play, m_poster})
         if (p) {
             gst_element_set_state(p, GST_STATE_NULL);
@@ -292,17 +296,24 @@ void PreviewVideo::open(const QString &path)
 
 void PreviewVideo::close()
 {
-    if (!m_play && !m_poster && !m_frame)
+    bool hadFrame = false;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        hadFrame = static_cast<bool>(m_frame);
+        if (hadFrame)
+            m_frame.reset();
+    }
+    if (!m_play && !m_poster && !hadFrame)
         return;
     ++m_generation;
     teardown(m_play);
     m_play = nullptr;
     stopPoster();
     m_tick.stop();
-    m_frame.reset();
     m_playing = m_ended = m_started = false;
     m_frameSize = QSize();
     emit frameSizeChanged();
+    emit frameChanged();
     emit stateChanged();
 }
 
@@ -485,7 +496,10 @@ void PreviewVideo::deliver()
     frame->strideY = strideY;
     frame->strideUV = strideUV;
     frame->serial = ++m_serial;
-    m_frame = frame;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        m_frame = frame;
+    }
     ++m_statShown;
     const qint64 ms = (nowUs() - m_openedUs) / 1000;
     if (poster)

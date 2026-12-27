@@ -4,6 +4,7 @@
 #include <QList>
 #include <QObject>
 #include <QRectF>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
@@ -46,6 +47,8 @@ class TabletWindowManager : public QObject {
     Q_PROPERTY(int activeWorkspace READ activeWorkspace NOTIFY workspaceChanged)
     Q_PROPERTY(int workspaceCount READ workspaceCount CONSTANT)
     Q_PROPERTY(QVariantList workspaceSummaries READ workspaceSummaries NOTIFY workspaceChanged)
+    Q_PROPERTY(bool pendingGoHome READ pendingGoHome WRITE setPendingGoHome NOTIFY pendingGoHomeChanged)
+    Q_PROPERTY(quint64 waylandConfigureCount READ waylandConfigureCount NOTIFY waylandConfigureCountChanged)
 
 public:
     static constexpr int kWorkspaceCount = 3;
@@ -89,6 +92,17 @@ public:
     int activeWorkspace() const { return m_activeWorkspace; }
     int workspaceCount() const { return kWorkspaceCount; }
     QVariantList workspaceSummaries() const;
+    bool pendingGoHome() const noexcept { return m_pendingGoHome; }
+    void setPendingGoHome(bool pending);
+    quint64 waylandConfigureCount() const noexcept { return m_waylandConfigureCount; }
+    Q_INVOKABLE void incrementConfigureCount();
+    QList<qint64> frozenPids() const;
+
+    // Atomic task ID allocator & pending launch slot routing (F0594-F0597)
+    Q_INVOKABLE QString allocateTaskId(const QString &kind, const QString &key);
+    Q_INVOKABLE QString registerPendingLaunch(const QString &appId, const QString &targetSlot);
+    Q_INVOKABLE QString consumePendingLaunchSlot(const QString &appId, qint64 pid = -1);
+    void setPendingLaunchTtlMsForTest(qint64 ttlMs) { m_pendingLaunchTtlMs = ttlMs; }
 
     // Task registration & state updates
     Q_INVOKABLE void registerTask(const QString &id, const QString &appId, const QString &title,
@@ -102,6 +116,7 @@ public:
     Q_INVOKABLE void setTaskImmersive(const QString &id, bool immersive);
     Q_INVOKABLE void setTaskKeepAwake(const QString &id, bool keepAwake);
     Q_INVOKABLE void setTaskPinned(const QString &id, bool pinned);
+    Q_INVOKABLE void setTaskUnresponsive(const QString &taskId, bool flag);
     Q_INVOKABLE void setTaskPreferredFloatSize(const QString &id, int width, int height);
     Q_INVOKABLE void unregisterTask(const QString &id);
 
@@ -165,6 +180,8 @@ signals:
     void tasksChanged();
     void appPairsChanged();
     void workspaceChanged();
+    void pendingGoHomeChanged();
+    void waylandConfigureCountChanged();
     void closeTaskRequested(const QString &id, qint64 pid, const QString &kind);
     void psiEvictionNotice(const QString &title);
 
@@ -188,8 +205,11 @@ private:
         bool keepAwake = false;
         bool pinned = false;
         bool immersive = false;
+        bool unresponsive = false;
         bool supportsSplit = true;
         bool supportsPip = false;
+        QString returnTaskId;
+        QString returnSplitSecondaryId;
     };
 
     struct StageWorkspace {
@@ -198,6 +218,15 @@ private:
         QString secondaryTaskId;
         qreal splitRatio = 0.5;
     };
+
+    struct PendingLaunch {
+        QString token;
+        QString appIdLower;
+        QString targetSlot;
+        qint64 createdMs = 0;
+    };
+
+    void pruneExpiredLaunches(qint64 nowMs);
 
     int indexOfTask(const QString &id) const;
     QString slotOfTask(const QString &id) const;
@@ -257,6 +286,13 @@ private:
     QRectF m_cursorRect;
 
     bool m_displayOn = true;
+    bool m_pendingGoHome = false;
+    quint64 m_waylandConfigureCount = 0;
+    quint64 m_taskIdSeq = 0;
+    quint64 m_launchTokenSeq = 0;
+    qint64 m_pendingLaunchTtlMs = 8000;
+    QSet<QString> m_allocatedTaskIds;
+    QList<PendingLaunch> m_pendingLaunches;
     LifecycleHooks m_hooks;
     QTimer m_lifecycleTimer;
 };

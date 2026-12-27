@@ -1183,7 +1183,7 @@ void TermView::touchEvent(QTouchEvent *e)
                 reportMouse(0, false, m_touchStart, Qt::NoModifier);
             }
         } else if (m_touchScrolled && !m_touchLongFired) {
-            const auto vel = m_velocity.computeVelocity(m_touchId);
+            const auto vel = m_velocity.computeVelocity(m_touchId, nowNs);
             if (std::fabs(vel.vy) > 90.0f) {
                 const float clampedVy = std::clamp(vel.vy, -6500.0f, 6500.0f);
                 m_scroller.fling(0.0f, clampedVy, nowNs);

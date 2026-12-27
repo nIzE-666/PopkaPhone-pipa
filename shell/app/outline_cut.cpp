@@ -1,4 +1,5 @@
 #include "outline_cut.h"
+#include "g2_squircle.h"
 
 #include <algorithm>
 #include <array>
@@ -47,7 +48,6 @@ struct OutlineNode : QSGGeometryNode {
         geometry.setDrawingMode(QSGGeometry::DrawTriangles);
         setGeometry(&geometry);
         setMaterial(&material);
-        setOpaqueMaterial(&opaque);
         setFlag(OwnedByParent);   // узел поверхности удаляет Qt — вместе с ним и этот
     }
     QSGGeometry geometry;
@@ -155,21 +155,6 @@ struct FeatherNode : QSGGeometryNode {
     bool hasCache = false;
 };
 
-// Предвычисленные 17 точек четверти суперэллипса (убираем 68 вызовов std::pow() на кадр).
-const std::array<QPointF, 17> &unitSuperellipse()
-{
-    static const std::array<QPointF, 17> pts = [] {
-        std::array<QPointF, 17> a{};
-        for (int j = 0; j <= 16; ++j) {
-            const qreal t = j / 16.0 * M_PI / 2.0;
-            a[size_t(j)] = QPointF(std::pow(std::max(std::cos(t), 0.0), 0.4),
-                                   std::pow(std::max(std::sin(t), 0.0), 0.4));
-        }
-        return a;
-    }();
-    return pts;
-}
-
 // Прямоугольник со скруглёнными углами — как DeskStyle.outline у окон стола («непрерывные» углы, по 16 шагов): углы
 // по часовой (y вниз) от правого верхнего
 QList<QPointF> rounded(const QRectF &r, qreal e)
@@ -177,7 +162,7 @@ QList<QPointF> rounded(const QRectF &r, qreal e)
     struct Corner { qreal cx, cy, sx, sy; bool down; };
     const Corner corners[] = {{r.right() - e, r.top() + e, 1, -1, true}, {r.right() - e, r.bottom() - e, 1, 1, false},
                               {r.left() + e, r.bottom() - e, -1, 1, true}, {r.left() + e, r.top() + e, -1, -1, false}};
-    const auto &unit = unitSuperellipse();
+    static const std::vector<QPointF> unit = naomi::compositor::buildG2SuperellipseCorner(17);
     QList<QPointF> pts;
     pts.reserve(68);
     for (const Corner &c : corners)
@@ -274,8 +259,13 @@ void cutToOutline(QSGSimpleTextureNode *node, const QRectF &o, qreal corner, con
         } else {
             cut->material.setTexture(texture);
             cut->material.setFiltering(node->filtering());
-            cut->opaque.setTexture(texture);
-            cut->opaque.setFiltering(node->filtering());
+            if (texture && !texture->hasAlphaChannel()) {
+                cut->opaque.setTexture(texture);
+                cut->opaque.setFiltering(node->filtering());
+                cut->setOpaqueMaterial(&cut->opaque);
+            } else {
+                cut->setOpaqueMaterial(nullptr);
+            }
         }
         shape->markDirty(QSGNode::DirtyMaterial);
         node->setRect(QRectF());
@@ -373,8 +363,13 @@ void cutToOutline(QSGSimpleTextureNode *node, const QRectF &o, qreal corner, con
     } else {
         cut->material.setTexture(texture);
         cut->material.setFiltering(node->filtering());
-        cut->opaque.setTexture(texture);
-        cut->opaque.setFiltering(node->filtering());
+        if (texture && !texture->hasAlphaChannel()) {
+            cut->opaque.setTexture(texture);
+            cut->opaque.setFiltering(node->filtering());
+            cut->setOpaqueMaterial(&cut->opaque);
+        } else {
+            cut->setOpaqueMaterial(nullptr);
+        }
         cut->cacheKey = key;
         cut->hasCache = true;
     }

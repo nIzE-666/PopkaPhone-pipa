@@ -59,6 +59,8 @@ AndroidApps::AndroidApps(const QString &waylandSocket, QObject *parent)
     , m_appsDir(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/applications")
 {
     connect(&m_scroll, &AndroidScroll::released, this, [this](QWaylandQuickItem *layer) { emit scrollEnded(layer); });
+    m_launchTtlTimer.setInterval(5000);
+    connect(&m_launchTtlTimer, &QTimer::timeout, this, [this] { pruneExpiredLaunches(); });
     if (!m_installed) {
         qCInfo(lcAndroid, "Waydroid не настроен — Android-приложений нет (docs/ANDROID.md)");
         return;
@@ -82,9 +84,12 @@ AndroidApps::AndroidApps(const QString &waylandSocket, QObject *parent)
     connect(&m_bgFreezeTimer, &QTimer::timeout, this, [this] {
         if (m_state == State::On && m_asleep && !m_bgFrozen) {
             m_bgFrozen = true;
+            m_freezeFailures = 0;
             applyFreeze();
         }
     });
+    m_freezeRetry.setSingleShot(true);
+    connect(&m_freezeRetry, &QTimer::timeout, this, &AndroidApps::applyFreeze);
     m_idleStopTimer.setSingleShot(true);
     connect(&m_idleStopTimer, &QTimer::timeout, this, [this] {
         if (m_state == State::On && !m_windows && m_pending.isEmpty()) {
@@ -110,7 +115,7 @@ AndroidApps::AndroidApps(const QString &waylandSocket, QObject *parent)
     connect(m_watch, &QDBusServiceWatcher::serviceRegistered, this, &AndroidApps::sessionAppeared);
     connect(m_watch, &QDBusServiceWatcher::serviceUnregistered, this, &AndroidApps::sessionGone);
     // сессия от прошлой оболочки: её контейнер держит старый сокет Wayland — окна не придут; выключить
-    if (QDBusConnection::sessionBus().interface()->isServiceRegistered(kSessionName)) {
+    if (auto *iface = QDBusConnection::sessionBus().interface(); iface && iface->isServiceRegistered(kSessionName)) {
         qCInfo(lcAndroid, "сессия Android от прошлой оболочки — выключаю");
         setState(State::Stopping);
         stop();
@@ -157,6 +162,9 @@ void AndroidApps::launch(const QString &pkg)
     m_idleStopTimer.stop();
     emit launching(pkg);
     m_launchedAt.insert(pkg, QDateTime::currentMSecsSinceEpoch());
+    if (!m_launchTtlTimer.isActive())
+        m_launchTtlTimer.start();
+    emit launchingChanged();
     switch (m_state) {
     case State::On:
         m_bgFreezeTimer.stop();
@@ -219,8 +227,9 @@ void AndroidApps::startSession()
             startSession();
         else if (m_state == State::Stopping)   // перезапуск (restart): имя уйдёт следом; не было его — ушла и так
             QTimer::singleShot(2000, this, [this] {
+                auto *iface = QDBusConnection::sessionBus().interface();
                 if (m_state == State::Stopping && !m_session
-                    && !QDBusConnection::sessionBus().interface()->isServiceRegistered(kSessionName))
+                    && (!iface || !iface->isServiceRegistered(kSessionName)))
                     sessionGone();
             });
     });
@@ -254,6 +263,9 @@ void AndroidApps::sessionAppeared()
 void AndroidApps::androidReady()
 {
     m_startTimeout.stop();
+    m_freezeRetry.stop();
+    m_freezeFailures = 0;
+    ++m_sessionGen;
     setState(State::On);
     refreshTasks();
     applyFreeze();
@@ -268,8 +280,12 @@ void AndroidApps::sessionGone()
 {
     m_startTimeout.stop();
     m_bgFreezeTimer.stop();
+    m_freezeRetry.stop();
     m_idleStopTimer.stop();
     m_bgFrozen = false;
+    m_freezeInFlight = false;
+    m_freezeFailures = 0;
+    ++m_sessionGen;
     m_clients.clear();   // pid контейнера больше не наши
     if (m_frozen) {
         m_frozen = false;
@@ -282,9 +298,62 @@ void AndroidApps::sessionGone()
         m_asleep = false;
         emit asleepChanged();
     }
+    m_launchTtlTimer.stop();
+    if (!m_launchedAt.isEmpty()) {
+        m_launchedAt.clear();
+        emit launchingChanged();
+    }
     setState(State::Off);
     if (!m_pending.isEmpty())   // пока старая уходила, просили приложение — включить снова
         startSession();
+}
+
+void AndroidApps::markWindowShown(const QString &pkg)
+{
+    if (pkg.isEmpty())
+        return;
+    if (m_launchedAt.remove(pkg) > 0) {
+        if (m_launchedAt.isEmpty())
+            m_launchTtlTimer.stop();
+        emit launchingChanged();
+    }
+}
+
+void AndroidApps::pruneExpiredLaunches(qint64 nowMs)
+{
+    if (m_launchedAt.isEmpty()) {
+        m_launchTtlTimer.stop();
+        return;
+    }
+    const qint64 now = (nowMs > 0) ? nowMs : QDateTime::currentMSecsSinceEpoch();
+    bool removed = false;
+    for (auto it = m_launchedAt.begin(); it != m_launchedAt.end(); ) {
+        if ((now - it.value()) >= kLaunchTtlMs) {
+            it = m_launchedAt.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+    if (m_launchedAt.isEmpty())
+        m_launchTtlTimer.stop();
+    if (removed)
+        emit launchingChanged();
+}
+
+void AndroidApps::simulateLaunchForTest(const QString &pkg, qint64 ageMs)
+{
+    if (pkg.isEmpty())
+        return;
+    m_launchedAt.insert(pkg, QDateTime::currentMSecsSinceEpoch() - ageMs);
+    if (!m_launchTtlTimer.isActive())
+        m_launchTtlTimer.start();
+    emit launchingChanged();
+}
+
+void AndroidApps::simulateSessionGoneForTest()
+{
+    sessionGone();
 }
 
 void AndroidApps::setCompositor(QWaylandCompositor *compositor)
@@ -391,7 +460,11 @@ void AndroidApps::resizeTask(const QString &pkg, QRect from, QRect to)
 
 void AndroidApps::freeze(bool on)
 {
-    m_deskFrozen = on;
+    if (m_deskFrozen != on) {
+        m_deskFrozen = on;
+        m_freezeFailures = 0;
+        m_freezeRetry.stop();
+    }
     applyFreeze();
 }
 
@@ -400,20 +473,33 @@ void AndroidApps::applyFreeze()
     const bool want = m_deskFrozen || m_bgFrozen;
     if (m_state != State::On || m_freezeInFlight || want == m_frozen)
         return;
+    m_freezeRetry.stop();
     m_freezeInFlight = true;
     const bool targetFrozen = want;
+    const quint64 gen = m_sessionGen;
     QDBusMessage m = QDBusMessage::createMethodCall(QStringLiteral("id.waydro.Container"), QStringLiteral("/ContainerManager"),
                                                     QStringLiteral("id.waydro.ContainerManager"),
                                                     targetFrozen ? QStringLiteral("Freeze") : QStringLiteral("Unfreeze"));
     auto *w = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(m, 20000), this);
-    connect(w, &QDBusPendingCallWatcher::finished, this, [this, targetFrozen](QDBusPendingCallWatcher *watcher) {
+    connect(w, &QDBusPendingCallWatcher::finished, this, [this, targetFrozen, gen](QDBusPendingCallWatcher *watcher) {
         watcher->deleteLater();
+        if (gen != m_sessionGen)
+            return;
         m_freezeInFlight = false;
         if (!watcher->isError()) {
+            m_freezeFailures = 0;
             m_frozen = targetFrozen;
             emit frozenChanged();
             qCInfo(lcAndroid, "Android LXC %s (%s)", m_frozen ? "заморожен" : "оттаял",
                    m_deskFrozen ? "экран выкл" : (m_bgFrozen ? "фон >15 с" : "активен"));
+        } else {
+            ++m_freezeFailures;
+            qCWarning(lcAndroid, "Android LXC %s ошибка D-Bus (#%d): %s",
+                      targetFrozen ? "Freeze" : "Unfreeze", m_freezeFailures,
+                      qPrintable(watcher->error().message()));
+            if (m_state == State::On && m_freezeFailures <= 3)
+                m_freezeRetry.start(1000 * (1 << (m_freezeFailures - 1)));
+            return;
         }
         if (!m_frozen) {
             sendSleep();   // что решили про сон, пока он стоял
@@ -429,8 +515,11 @@ void AndroidApps::applyFreeze()
 void AndroidApps::unfreezeSyncForStop()
 {
     m_bgFreezeTimer.stop();
+    m_freezeRetry.stop();
     m_bgFrozen = false;
     m_deskFrozen = false;
+    m_freezeFailures = 0;
+    ++m_sessionGen;
     m_launchAfterUnfreeze.clear();
     if (!m_frozen && !m_freezeInFlight)
         return;
@@ -444,11 +533,14 @@ void AndroidApps::unfreezeSyncForStop()
 
 void AndroidApps::setSeen(bool seen, int grace)
 {
+    m_seen = seen;
     if (seen) {
         m_sleepTimer.stop();
         m_bgFreezeTimer.stop();
         if (m_bgFrozen) {
             m_bgFrozen = false;
+            m_freezeFailures = 0;
+            m_freezeRetry.stop();
             applyFreeze();
         }
         sleep(false);
@@ -550,8 +642,13 @@ void AndroidApps::restart(const char *why, QStringList apps)
     for (const QString &pkg : std::as_const(apps)) {
         if (!m_pending.contains(pkg))
             m_pending << pkg;
+        m_launchedAt.insert(pkg, now);
         emit launching(pkg);   // плашка «ОТКРЫВАЕТСЯ» — заново на 90 с
     }
+    if (!m_launchedAt.isEmpty() && !m_launchTtlTimer.isActive())
+        m_launchTtlTimer.start();
+    if (!apps.isEmpty())
+        emit launchingChanged();
     setState(State::Stopping);
     stop();
 }

@@ -556,7 +556,7 @@ bool ClientTouchRouter::handleTouchEvent(QTouchEvent *event)
             } else {
                 // Launch Android SplineOverScroller inertia from item-local LSQ2 velocity
                 // (rotation-invariant across 0/90/180/270 deg and matching stepLocal coordinates).
-                const auto vel = m_velocity.computeVelocity(m_primaryId);
+                const auto vel = m_velocity.computeVelocity(m_primaryId, sampleNs);
                 const QPointF origin = m_item->mapToScene(QPointF(0.0, 0.0));
                 const QPointF ux = m_item->mapToScene(QPointF(1.0, 0.0)) - origin;
                 const QPointF uy = m_item->mapToScene(QPointF(0.0, 1.0)) - origin;

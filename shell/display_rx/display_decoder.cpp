@@ -180,13 +180,14 @@ void DisplayDecoder::pollBus()
 void DisplayDecoder::stop()
 {
     m_busTimer.stop();
-    m_generation.fetch_add(1, std::memory_order_acq_rel);
-    // Сначала освобождаем последний GstSample из буферного пула декодера ДО GST_STATE_NULL (избегаем дедлока MediaCodec).
+    // Под m_slot->mutex одновременно инкрементируем поколение и освобождаем GstSample ДО GST_STATE_NULL,
+    // чтобы параллельный onSample() не мог повторно записать устаревший кадр (избегаем дедлока MediaCodec).
     {
         std::lock_guard<std::mutex> g(m_slot->mutex);
+        m_generation.fetch_add(1, std::memory_order_acq_rel);
         m_slot->frame.reset();
+        m_hasFrame.store(false, std::memory_order_release);
     }
-    m_hasFrame.store(false, std::memory_order_relaxed);
     m_pendingSeekUs = 0;
 
     if (m_appsrc) {
@@ -220,16 +221,17 @@ bool DisplayDecoder::startStream(bool hevc, bool fullRange)
     m_colorMatrix = computeYuvMatrix(fullRange, 1080);
 
     // Конвейер малой задержки: Annex B -> парсер -> аппаратный декодер (libgsthybris/MediaCodec) -> NV12 appsink
-    // Ограничение очереди appsrc (leaky-type=downstream max-buffers=4) предотвращает рост задержки/OOM при паузе декодера.
+    // Ограничение очереди appsrc (leaky-type=downstream max-buffers=4 max-bytes=16777216):
+    // явный max-bytes=16 МиБ исключает тихий сброс >200 КБ 2880x1800 IDR-кадров дефолтным лимитом 200 КБ.
     const char *desc = hevc
-        ? "appsrc name=src is-live=true format=time block=false do-timestamp=false leaky-type=downstream max-buffers=4 "
+        ? "appsrc name=src is-live=true format=time block=false do-timestamp=false leaky-type=downstream max-buffers=4 max-bytes=16777216 "
           "caps=video/x-h265,stream-format=byte-stream,alignment=au "
           "! h265parse config-interval=-1 "
           "! decodebin name=dec "
           "! videoconvert "
           "! video/x-raw,format=NV12 "
           "! appsink name=sink emit-signals=true sync=false max-buffers=1 drop=true qos=false"
-        : "appsrc name=src is-live=true format=time block=false do-timestamp=false leaky-type=downstream max-buffers=4 "
+        : "appsrc name=src is-live=true format=time block=false do-timestamp=false leaky-type=downstream max-buffers=4 max-bytes=16777216 "
           "caps=video/x-h264,stream-format=byte-stream,alignment=au "
           "! h264parse config-interval=-1 "
           "! decodebin name=dec "
@@ -432,11 +434,17 @@ void DisplayDecoder::onSample(GstSample *sample, int generation)
     f->buffer = buf;
     f->hold = std::move(hold);
 
+    bool accepted = false;
     {
         std::lock_guard<std::mutex> g(m_slot->mutex);
-        m_slot->frame = std::move(f);
+        if (generation == m_generation.load(std::memory_order_acquire)) {
+            m_slot->frame = std::move(f);
+            m_hasFrame.store(true, std::memory_order_release);
+            accepted = true;
+        }
     }
-    m_hasFrame.store(true, std::memory_order_release);
+    if (!accepted)
+        return;
 
     const bool dimChanged = (w != m_width.load(std::memory_order_relaxed)
                              || h != m_height.load(std::memory_order_relaxed));

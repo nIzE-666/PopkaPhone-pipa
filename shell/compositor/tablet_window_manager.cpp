@@ -9,6 +9,7 @@
 #include <QJsonObject>
 #include <QLoggingCategory>
 #include <QSaveFile>
+#include <QSet>
 #include <QStandardPaths>
 
 #include <algorithm>
@@ -53,7 +54,16 @@ TabletWindowManager::TabletWindowManager(QObject *parent)
 
 TabletWindowManager::~TabletWindowManager()
 {
-    unfreezeAll();
+    m_dwellTimer.stop();
+    m_lifecycleTimer.stop();
+    if (m_hooks.freezePid) {
+        for (auto &t : m_tasks) {
+            if (t.pid > 0)
+                m_hooks.freezePid(t.pid, false);
+            t.frozen = false;
+        }
+    }
+    m_hooks = {};
 }
 
 QString TabletWindowManager::appPairsPath()
@@ -273,6 +283,7 @@ QVariantList TabletWindowManager::tasks() const
             {QStringLiteral("pinned"), t.pinned},
             {QStringLiteral("keepAwake"), t.keepAwake},
             {QStringLiteral("immersive"), t.immersive},
+            {QStringLiteral("unresponsive"), t.unresponsive},
             {QStringLiteral("canSplit"), canSplit},
             {QStringLiteral("supportsSplit"), t.supportsSplit},
             {QStringLiteral("supportsPip"), t.supportsPip},
@@ -302,6 +313,7 @@ void TabletWindowManager::updateOomPriorities()
 {
     if (!m_hooks.setOomScoreAdj)
         return;
+    QHash<qint64, int> bestScoreByPid;
     for (const auto &t : std::as_const(m_tasks)) {
         if (t.pid <= 0)
             continue;
@@ -317,8 +329,12 @@ void TabletWindowManager::updateOomPriorities()
             score = 350; // Background audio / whitelisted
         else if (t.frozen)
             score = 700; // Frozen background candidate
-        m_hooks.setOomScoreAdj(t.pid, score);
+        auto it = bestScoreByPid.find(t.pid);
+        if (it == bestScoreByPid.end() || score < it.value())
+            bestScoreByPid.insert(t.pid, score);
     }
+    for (auto it = bestScoreByPid.cbegin(); it != bestScoreByPid.cend(); ++it)
+        m_hooks.setOomScoreAdj(it.key(), it.value());
 }
 
 void TabletWindowManager::registerTask(const QString &id, const QString &appId, const QString &title,
@@ -400,6 +416,122 @@ void TabletWindowManager::setTaskKeepAwake(const QString &id, bool keepAwake)
     emit tasksChanged();
 }
 
+void TabletWindowManager::setPendingGoHome(bool pending)
+{
+    if (m_pendingGoHome == pending)
+        return;
+    m_pendingGoHome = pending;
+    emit pendingGoHomeChanged();
+}
+
+void TabletWindowManager::incrementConfigureCount()
+{
+    ++m_waylandConfigureCount;
+    emit waylandConfigureCountChanged();
+}
+
+QList<qint64> TabletWindowManager::frozenPids() const
+{
+    QList<qint64> pids;
+    for (const auto &t : m_tasks) {
+        if (t.frozen && t.pid > 0 && !pids.contains(t.pid))
+            pids.append(t.pid);
+    }
+    return pids;
+}
+
+QString TabletWindowManager::allocateTaskId(const QString &kind, const QString &key)
+{
+    const QString normKind = kind.trimmed().toLower();
+    const QString prefix = normKind.isEmpty() ? QStringLiteral("xdg") : normKind;
+    const QString cleanKey = key.trimmed().isEmpty() ? QStringLiteral("app") : key.trimmed();
+
+    if (prefix == QLatin1String("android")) {
+        QString id;
+        do {
+            id = QStringLiteral("android:%1#%2").arg(cleanKey).arg(++m_taskIdSeq);
+        } while (hasTask(id) || m_allocatedTaskIds.contains(id));
+        m_allocatedTaskIds.insert(id);
+        return id;
+    }
+
+    QString id = prefix + QLatin1Char(':') + cleanKey;
+    if (hasTask(id) || m_allocatedTaskIds.contains(id)) {
+        do {
+            id = QStringLiteral("%1:%2#%3").arg(prefix, cleanKey).arg(++m_taskIdSeq);
+        } while (hasTask(id) || m_allocatedTaskIds.contains(id));
+    }
+    m_allocatedTaskIds.insert(id);
+    return id;
+}
+
+void TabletWindowManager::pruneExpiredLaunches(qint64 nowMs)
+{
+    for (int i = m_pendingLaunches.size() - 1; i >= 0; --i) {
+        if ((nowMs - m_pendingLaunches[i].createdMs) >= m_pendingLaunchTtlMs)
+            m_pendingLaunches.removeAt(i);
+    }
+}
+
+QString TabletWindowManager::registerPendingLaunch(const QString &appId, const QString &targetSlot)
+{
+    const QString normApp = appId.trimmed().toLower();
+    if (normApp.isEmpty())
+        return {};
+    const qint64 nowMs = monotonicNowMs();
+    pruneExpiredLaunches(nowMs);
+    const QString token = QStringLiteral("launch_%1").arg(++m_launchTokenSeq);
+    const QString normSlot = targetSlot.trimmed().isEmpty() ? QStringLiteral("fullscreen") : targetSlot.trimmed().toLower();
+    m_pendingLaunches.append(PendingLaunch{token, normApp, normSlot, nowMs});
+    return token;
+}
+
+QString TabletWindowManager::consumePendingLaunchSlot(const QString &appId, qint64 pid)
+{
+    Q_UNUSED(pid);
+    const QString normApp = appId.trimmed().toLower();
+    if (normApp.isEmpty())
+        return {};
+    const qint64 nowMs = monotonicNowMs();
+    pruneExpiredLaunches(nowMs);
+
+    auto normalizeAlias = [](const QString &s) -> QString {
+        QString out = s;
+        if (out.startsWith(QLatin1String("linux-")))
+            out = out.mid(6);
+        else if (out.startsWith(QLatin1String("android:")))
+            out = out.mid(8);
+        else if (out.startsWith(QLatin1String("xdg:")))
+            out = out.mid(4);
+        const int hash = out.indexOf(u'#');
+        if (hash >= 0)
+            out = out.left(hash);
+        return out;
+    };
+
+    // 1. Exact appId match (newest non-expired entry wins).
+    for (int i = m_pendingLaunches.size() - 1; i >= 0; --i) {
+        if (m_pendingLaunches[i].appIdLower == normApp) {
+            const QString slot = m_pendingLaunches[i].targetSlot;
+            m_pendingLaunches.removeAt(i);
+            return slot;
+        }
+    }
+
+    // 2. Normalized alias match (e.g. "linux-foo" <-> "foo", "android:com.x#1" <-> "com.x").
+    const QString alias = normalizeAlias(normApp);
+    if (!alias.isEmpty()) {
+        for (int i = m_pendingLaunches.size() - 1; i >= 0; --i) {
+            if (normalizeAlias(m_pendingLaunches[i].appIdLower) == alias) {
+                const QString slot = m_pendingLaunches[i].targetSlot;
+                m_pendingLaunches.removeAt(i);
+                return slot;
+            }
+        }
+    }
+    return {};
+}
+
 void TabletWindowManager::setTaskPinned(const QString &id, bool pinned)
 {
     const int idx = indexOfTask(id);
@@ -409,6 +541,15 @@ void TabletWindowManager::setTaskPinned(const QString &id, bool pinned)
     if (pinned)
         ensureUnfrozen(m_tasks[idx]);
     updateOomPriorities();
+    emit tasksChanged();
+}
+
+void TabletWindowManager::setTaskUnresponsive(const QString &taskId, bool flag)
+{
+    const int idx = indexOfTask(taskId);
+    if (idx < 0 || m_tasks[idx].unresponsive == flag)
+        return;
+    m_tasks[idx].unresponsive = flag;
     emit tasksChanged();
 }
 
@@ -468,12 +609,14 @@ void TabletWindowManager::updateTaskProfile(const QString &id, const QString &ap
 
 void TabletWindowManager::unregisterTask(const QString &id)
 {
+    m_allocatedTaskIds.remove(id);
     const int idx = indexOfTask(id);
     if (idx < 0)
         return;
 
-    // Mandatory unfreeze before cleanup.
+    // Mandatory unfreeze before cleanup; preserve metadata to restore parent/sibling window (e.g. Telegram Media Viewer).
     ensureUnfrozen(m_tasks[idx]);
+    const Task removed = m_tasks[idx];
     m_tasks.removeAt(idx);
     m_ribbonOrder.removeAll(id);
 
@@ -526,25 +669,76 @@ void TabletWindowManager::unregisterTask(const QString &id)
     } else if (m_primaryTaskId == id) {
         m_primaryTaskId.clear();
         int bestIdx = -1;
-        for (int i = 0; i < m_tasks.size(); ++i) {
-            if (!m_tasks[i].minimized && m_tasks[i].id != m_floatingTaskId) {
-                if (bestIdx < 0 || m_tasks[i].mruOrder > m_tasks[bestIdx].mruOrder)
-                    bestIdx = i;
+        bool restoredSplit = false;
+
+        // 1. Возврат к родительскому окну того же приложения (например, закрыли просмотр фото в Telegram
+        //    или диалоговое окно — возвращаем основное окно приложения, а не выкидываем на рабочий стол!).
+        if (!removed.returnTaskId.isEmpty()) {
+            const int retIdx = indexOfTask(removed.returnTaskId);
+            if (retIdx >= 0 && m_tasks[retIdx].id != m_floatingTaskId) {
+                bestIdx = retIdx;
+                if (!removed.returnSplitSecondaryId.isEmpty()
+                    && removed.returnSplitSecondaryId != removed.returnTaskId) {
+                    const int secIdx = indexOfTask(removed.returnSplitSecondaryId);
+                    if (secIdx >= 0 && m_tasks[secIdx].id != m_floatingTaskId
+                        && canFitSplit(m_tasks[retIdx], m_tasks[secIdx])) {
+                        m_tasks[retIdx].minimized = false;
+                        m_tasks[secIdx].minimized = false;
+                        ensureUnfrozen(m_tasks[retIdx]);
+                        ensureUnfrozen(m_tasks[secIdx]);
+                        m_primaryTaskId = m_tasks[retIdx].id;
+                        m_secondaryTaskId = m_tasks[secIdx].id;
+                        if (m_stageMode == QLatin1String("recents"))
+                            m_prevStageMode = QStringLiteral("split");
+                        else
+                            m_stageMode = QStringLiteral("split");
+                        restoredSplit = true;
+                    }
+                }
             }
         }
-        if (bestIdx >= 0) {
-            m_primaryTaskId = m_tasks[bestIdx].id;
-            ensureUnfrozen(m_tasks[bestIdx]);
-            if (m_stageMode == QLatin1String("recents"))
-                m_prevStageMode = QStringLiteral("fullscreen");
-            else
-                m_stageMode = QStringLiteral("fullscreen");
-        } else if (m_stageMode == QLatin1String("recents")) {
-            m_prevStageMode = QStringLiteral("home");
-            if (m_tasks.isEmpty())
+
+        // 2. Если явного returnTaskId нет — ищем любое живое окно того же процесса / appId (даже если оно было свёрнуто
+        //    при открытии дочернего xdg_toplevel).
+        if (!restoredSplit && bestIdx < 0) {
+            for (int i = 0; i < m_tasks.size(); ++i) {
+                if (m_tasks[i].id == m_floatingTaskId)
+                    continue;
+                const bool samePid = (removed.pid > 0 && m_tasks[i].pid == removed.pid);
+                const bool sameApp = (!removed.appId.isEmpty() && m_tasks[i].appId == removed.appId);
+                if (samePid || sameApp) {
+                    if (bestIdx < 0 || m_tasks[i].mruOrder > m_tasks[bestIdx].mruOrder)
+                        bestIdx = i;
+                }
+            }
+        }
+
+        // 3. Обычный фолбэк: другое не свёрнутое окно сцены.
+        if (!restoredSplit && bestIdx < 0) {
+            for (int i = 0; i < m_tasks.size(); ++i) {
+                if (!m_tasks[i].minimized && m_tasks[i].id != m_floatingTaskId) {
+                    if (bestIdx < 0 || m_tasks[i].mruOrder > m_tasks[bestIdx].mruOrder)
+                        bestIdx = i;
+                }
+            }
+        }
+
+        if (!restoredSplit) {
+            if (bestIdx >= 0) {
+                m_tasks[bestIdx].minimized = false;
+                m_primaryTaskId = m_tasks[bestIdx].id;
+                ensureUnfrozen(m_tasks[bestIdx]);
+                if (m_stageMode == QLatin1String("recents"))
+                    m_prevStageMode = QStringLiteral("fullscreen");
+                else
+                    m_stageMode = QStringLiteral("fullscreen");
+            } else if (m_stageMode == QLatin1String("recents")) {
+                m_prevStageMode = QStringLiteral("home");
+                if (m_tasks.isEmpty())
+                    m_stageMode = QStringLiteral("home");
+            } else {
                 m_stageMode = QStringLiteral("home");
-        } else {
-            m_stageMode = QStringLiteral("home");
+            }
         }
     }
 
@@ -562,6 +756,9 @@ void TabletWindowManager::activateTask(const QString &id, bool fromQuickSwitch)
     const int idx = indexOfTask(id);
     if (idx < 0)
         return;
+
+    // F0593: cancel any deferred go-home settle transition when a task is activated.
+    setPendingGoHome(false);
 
     Task &t = m_tasks[idx];
     // Mandatory synchronous unfreeze BEFORE activating/sending events!
@@ -602,12 +799,34 @@ void TabletWindowManager::activateTask(const QString &id, bool fromQuickSwitch)
         return;
     }
 
+    // Если открылось дочернее/второе окно уже видимого приложения (напр., просмотрщик фото в Telegram),
+    // запоминаем родительское окно (и пару Split-Screen), чтобы при закрытии вернуть пользователя назад.
+    auto isSameApp = [&](const QString &otherId) -> bool {
+        if (otherId.isEmpty() || otherId == id)
+            return false;
+        const int oidx = indexOfTask(otherId);
+        if (oidx < 0)
+            return false;
+        const Task &o = m_tasks[oidx];
+        return (t.pid > 0 && o.pid == t.pid) || (!t.appId.isEmpty() && o.appId == t.appId);
+    };
+    if (m_stageMode == QLatin1String("fullscreen") && isSameApp(m_primaryTaskId)) {
+        t.returnTaskId = m_primaryTaskId;
+        t.returnSplitSecondaryId.clear();
+    } else if (m_stageMode == QLatin1String("split")
+               && (isSameApp(m_primaryTaskId) || isSameApp(m_secondaryTaskId))) {
+        t.returnTaskId = m_primaryTaskId;
+        t.returnSplitSecondaryId = m_secondaryTaskId;
+    }
+
     const qint64 nowMs = monotonicNowMs();
     for (auto &other : m_tasks) {
         if (other.id != id && other.id != m_floatingTaskId) {
             if (!other.minimized) {
                 other.minimized = true;
-                other.backgroundSinceMs = nowMs;
+                const bool sibling = (t.pid > 0 && other.pid == t.pid);
+                if (!sibling)
+                    other.backgroundSinceMs = nowMs;
             }
         }
     }
@@ -771,6 +990,10 @@ bool TabletWindowManager::dropAppToZone(const QString &id, const QString &zone)
         openFloating(id, zone == QLatin1String("pip") ? QStringLiteral("pip") : QStringLiteral("freeform"));
         return true;
     }
+    if (m_stageMode == QLatin1String("split") && (id == m_primaryTaskId || id == m_secondaryTaskId)) {
+        exitSplit(id == m_secondaryTaskId ? QStringLiteral("secondary") : QStringLiteral("primary"));
+        return true;
+    }
     activateTask(id);
     return true;
 }
@@ -793,10 +1016,16 @@ void TabletWindowManager::exitSplit(const QString &keepSide)
     const QString keepId = (keepSide == QLatin1String("secondary") && !m_secondaryTaskId.isEmpty())
                                ? m_secondaryTaskId
                                : m_primaryTaskId;
-    if (!keepId.isEmpty())
+    if (!keepId.isEmpty()) {
+        // Clear split state before calling activateTask() so it does not hit the split-mode
+        // early return or misclassify the surviving pane as a child window of the old split.
+        m_primaryTaskId.clear();
+        m_secondaryTaskId.clear();
+        m_stageMode = QStringLiteral("home");
         activateTask(keepId);
-    else
+    } else {
         showHome();
+    }
 }
 
 void TabletWindowManager::setSplitRatio(qreal ratio)
@@ -903,6 +1132,17 @@ void TabletWindowManager::openFloating(const QString &id, const QString &mode, q
         }
     }
 
+    // Resolve Recents back to its underlying stage mode first so floating a primary or
+    // secondary split task updates split slots cleanly without leaving duplicates or dangling IDs.
+    if (m_stageMode == QLatin1String("recents")) {
+        if (m_prevStageMode == QLatin1String("split") && !m_primaryTaskId.isEmpty() && !m_secondaryTaskId.isEmpty())
+            m_stageMode = QStringLiteral("split");
+        else if (m_prevStageMode == QLatin1String("fullscreen") && !m_primaryTaskId.isEmpty())
+            m_stageMode = QStringLiteral("fullscreen");
+        else
+            m_stageMode = QStringLiteral("home");
+    }
+
     if (m_stageMode == QLatin1String("split")) {
         if (m_primaryTaskId == id) {
             m_primaryTaskId = m_secondaryTaskId;
@@ -914,14 +1154,8 @@ void TabletWindowManager::openFloating(const QString &id, const QString &mode, q
         }
     } else if (m_primaryTaskId == id) {
         m_primaryTaskId.clear();
+        m_secondaryTaskId.clear();
         m_stageMode = QStringLiteral("home");
-    } else if (m_stageMode == QLatin1String("recents")) {
-        if (m_prevStageMode == QLatin1String("split") && !m_primaryTaskId.isEmpty() && !m_secondaryTaskId.isEmpty())
-            m_stageMode = QStringLiteral("split");
-        else if (m_prevStageMode == QLatin1String("fullscreen") && !m_primaryTaskId.isEmpty())
-            m_stageMode = QStringLiteral("fullscreen");
-        else
-            m_stageMode = QStringLiteral("home");
     }
 
     if (m_stageMode == QLatin1String("fullscreen") || m_stageMode == QLatin1String("split")) {
@@ -1227,6 +1461,8 @@ void TabletWindowManager::closeAllTasks()
         emit closeTaskRequested(t.id, t.pid, t.kind);
     m_tasks.clear();
     m_ribbonOrder.clear();
+    m_allocatedTaskIds.clear();
+    m_pendingLaunches.clear();
     for (auto &ws : m_workspaces)
         ws = StageWorkspace{};
     m_primaryTaskId.clear();
@@ -1330,19 +1566,18 @@ void TabletWindowManager::recomputeImePan()
         return;
     }
 
-    if (m_imeMode == QLatin1String("pan")) {
-        const qreal visibleBottom = m_stageH - m_imeInsetHeight - 24.0;
-        if (m_cursorRect.isValid() && m_cursorRect.bottom() > visibleBottom)
-            m_imePanOffset = std::min(m_imeInsetHeight, m_cursorRect.bottom() - visibleBottom);
-        else
-            m_imePanOffset = m_imeInsetHeight * 0.45;
-    } else {
-        const qreal visibleBottom = m_stageH - m_imeInsetHeight - 20.0;
-        if (m_cursorRect.isValid() && m_cursorRect.bottom() > visibleBottom)
-            m_imePanOffset = std::min(m_imeInsetHeight * 0.6, m_cursorRect.bottom() - visibleBottom);
-        else
-            m_imePanOffset = 0.0;
+    // F0305: pan ONLY by actual cursor overlap beneath the keyboard top edge (never an unconditional 0.45*inset lift).
+    const qreal keyboardTop = m_stageH - m_imeInsetHeight;
+    if (!m_cursorRect.isValid() || m_cursorRect.bottom() <= keyboardTop) {
+        m_imePanOffset = 0.0;
+        return;
     }
+
+    const qreal overlap = m_cursorRect.bottom() - keyboardTop;
+    if (m_imeMode == QLatin1String("pan"))
+        m_imePanOffset = std::min(m_imeInsetHeight, overlap);
+    else
+        m_imePanOffset = std::min(m_imeInsetHeight * 0.6, overlap);
 }
 
 bool TabletWindowManager::hasTask(const QString &id) const
@@ -1407,6 +1642,21 @@ void TabletWindowManager::evaluateBackgroundFreeze()
     const qint64 nowMs = monotonicNowMs();
     bool anyChanged = false;
 
+    // Нельзя замораживать PID процесса, если хотя бы одно его окно (например, дочерний просмотрщик фото)
+    // сейчас активно или видно на экране!
+    QSet<qint64> visiblePids;
+    for (const auto &t : std::as_const(m_tasks)) {
+        if (t.pid <= 0)
+            continue;
+        const QString slot = slotOfTask(t.id);
+        const bool recentsPinned = (m_stageMode == QLatin1String("recents"))
+                                   && ((m_prevStageMode == QLatin1String("fullscreen") && t.id == m_primaryTaskId)
+                                       || (m_prevStageMode == QLatin1String("split")
+                                           && (t.id == m_primaryTaskId || t.id == m_secondaryTaskId)));
+        if (slot != QLatin1String("none") || recentsPinned || t.keepAwake || t.pinned)
+            visiblePids.insert(t.pid);
+    }
+
     for (auto &t : m_tasks) {
         if (t.pid <= 0 || t.keepAwake || t.pinned)
             continue;
@@ -1416,11 +1666,12 @@ void TabletWindowManager::evaluateBackgroundFreeze()
                                    && ((m_prevStageMode == QLatin1String("fullscreen") && t.id == m_primaryTaskId)
                                        || (m_prevStageMode == QLatin1String("split")
                                            && (t.id == m_primaryTaskId || t.id == m_secondaryTaskId)));
-        if (slot != QLatin1String("none") || recentsPinned) {
+        if (slot != QLatin1String("none") || recentsPinned || visiblePids.contains(t.pid)) {
             if (t.frozen) {
                 ensureUnfrozen(t);
                 anyChanged = true;
             }
+            t.backgroundSinceMs = 0;
             continue;
         }
 

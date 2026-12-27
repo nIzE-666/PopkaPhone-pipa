@@ -184,6 +184,7 @@ void TouchPipeline::detach()
     m_hasPendingMove = false;
     m_suppressUntilAllUp = false;
     m_lastDeliveredNs = 0;
+    m_lastInjectedNs = 0;
     clearEdgeDefer();
     m_qtSlotActive.fill(false);
     m_qtSlotPanelX.fill(0.0f);
@@ -191,7 +192,7 @@ void TouchPipeline::detach()
     m_qtSlotIds.fill(-1);
     m_palm.reset();
     m_resampler.reset();
-    m_gesture.reset();
+    m_gesture.reset(false);
 }
 
 void TouchPipeline::setSceneRotation(int degrees)
@@ -224,11 +225,12 @@ void TouchPipeline::setDisplayOn(bool on)
         m_hasPendingMove = false;
         m_suppressUntilAllUp = false;
         m_lastDeliveredNs = 0;
+        m_lastInjectedNs = 0;
         clearEdgeDefer();
         m_qtSlotIds.fill(-1);
         m_palm.reset();
         m_resampler.reset();
-        m_gesture.reset();
+        m_gesture.reset(true);
     } else if (m_suppressUntilAllUp && !m_reader.hasActiveContacts()) {
         // User lifted finger during synchronous HWC2_POWER_MODE_ON; do not swallow the next gesture.
         m_suppressUntilAllUp = false;
@@ -292,8 +294,49 @@ void TouchPipeline::drainEvdevRing(bool fromVsync)
             continue;
         }
         const bool newlyRejected = m_palm.filter(raw);
-        if (newlyRejected && m_qtTouchesActive)
-            cancelQtTouches();
+        if (newlyRejected) {
+            if (raw.activeCount == 0) {
+                // Entire touch sequence rejected (hardware palm sensor or expanding edge palm):
+                // cancel active Qt touches, drop any deferred edge frames, and cancel any pending/active
+                // system gesture instead of replaying a synthetic click or committing the gesture.
+                cancelQtTouches();
+                clearEdgeDefer();
+                m_hasPendingMove = false;
+                m_gesture.reset(true);
+                m_resampler.addFrame(raw);
+                lastActiveCount = 0;
+                deliveredTransition = true;
+                continue;
+            }
+            // Per-slot rejection while other valid finger(s)/stylus remain active:
+            // never cancel surviving Qt contacts! Strip newly rejected slots from any buffered
+            // edge-defer/pending-move frames; injectFrameToQt(raw) will emit Released only for
+            // the rejected slot(s) while surviving fingers/stylus stay uninterrupted.
+            for (int k = 0; k < m_edgeDeferCount; ++k) {
+                int remActive = 0;
+                for (int s = 0; s < kMaxTouchSlots; ++s) {
+                    if (raw.points[size_t(s)].rejected) {
+                        m_edgeDeferRing[size_t(k)].points[size_t(s)].rejected = true;
+                        m_edgeDeferRing[size_t(k)].points[size_t(s)].active = false;
+                    } else if (m_edgeDeferRing[size_t(k)].points[size_t(s)].active) {
+                        ++remActive;
+                    }
+                }
+                m_edgeDeferRing[size_t(k)].activeCount = remActive;
+            }
+            if (m_hasPendingMove) {
+                int remActive = 0;
+                for (int s = 0; s < kMaxTouchSlots; ++s) {
+                    if (raw.points[size_t(s)].rejected) {
+                        m_pendingMoveFrame.points[size_t(s)].rejected = true;
+                        m_pendingMoveFrame.points[size_t(s)].active = false;
+                    } else if (m_pendingMoveFrame.points[size_t(s)].active) {
+                        ++remActive;
+                    }
+                }
+                m_pendingMoveFrame.activeCount = remActive;
+            }
+        }
 
         const bool stylusNow = raw.stylusHover || raw.stylusDown;
         if (stylusNow != m_stylusActive) {
@@ -511,10 +554,12 @@ void TouchPipeline::injectFrameToQt(const TouchFrame &frame)
     if (pts.isEmpty())
         return;
 
-    const ulong rawMs = ulong(frame.timestampNs / 1'000'000LL);
+    const int64_t tsNs = (frame.timestampNs >= m_lastInjectedNs) ? frame.timestampNs : m_lastInjectedNs;
+    m_lastInjectedNs = tsNs;
+    const ulong rawMs = ulong(tsNs / 1'000'000LL);
     const ulong tsMs = (rawMs >= m_lastInjectedTsMs) ? rawMs : m_lastInjectedTsMs;
     m_lastInjectedTsMs = tsMs;
-    g_lastInjectedNs.store(frame.timestampNs, std::memory_order_release);
+    g_lastInjectedNs.store(tsNs, std::memory_order_release);
 
     QWindowSystemInterface::handleTouchEvent<QWindowSystemInterface::SynchronousDelivery>(
         m_window, tsMs, m_evdevDevice, pts);

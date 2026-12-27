@@ -62,6 +62,11 @@ class PhoneClient : public QObject
     Q_PROPERTY(QObject *perf READ perf CONSTANT)
     Q_PROPERTY(QObject *system READ system CONSTANT)   // телефон целиком: call("Reboot"), call("PowerOff")
     Q_PROPERTY(bool available READ available NOTIFY availableChanged)   // naomid работает
+    Q_PROPERTY(bool btPairingActive READ btPairingActive NOTIFY btPairingChanged)
+    Q_PROPERTY(QString btPairingAddress READ btPairingAddress NOTIFY btPairingChanged)
+    Q_PROPERTY(QString btPairingDevice READ btPairingDevice NOTIFY btPairingChanged)
+    Q_PROPERTY(QString btPairingPin READ btPairingPin NOTIFY btPairingChanged)
+    Q_PROPERTY(QString btPairingMode READ btPairingMode NOTIFY btPairingChanged)
 
 public:
     PhoneClient();
@@ -76,18 +81,34 @@ public:
     QObject *sensors() const { return m_sensors; }
     QObject *perf() const { return m_perf; }
     QObject *system() const { return m_system; }
+    BusMirror *sensorsMirror() const { return m_sensors; }
+    BusMirror *perfMirror() const { return m_perf; }
     bool available() const { return m_available; }
+
+    bool btPairingActive() const noexcept { return m_btPairingActive; }
+    QString btPairingAddress() const { return m_btPairingAddress; }
+    QString btPairingDevice() const { return m_btPairingDevice; }
+    QString btPairingPin() const { return m_btPairingPin; }
+    QString btPairingMode() const { return m_btPairingMode; }
+    Q_INVOKABLE void confirmBtPairing(bool accept);
 
     void setEngine(QQmlEngine *engine);
     void setActive(bool on, bool dozing = false);
 
 signals:
     void availableChanged();
+    void btPairingChanged();
 
 private:
     QList<BusMirror *> mirrors() const { return {m_battery, m_charge, m_wifi, m_cable, m_cell, m_audio, m_bluetooth, m_sensors, m_perf}; }
+    void clearBtPairing();
 
     BusMirror *m_battery, *m_charge, *m_wifi, *m_cable, *m_cell, *m_audio, *m_bluetooth, *m_sensors, *m_perf;
     BusMirror *m_system;   // свойств нет — только вызовы: не слушает
     bool m_available = false;
+    bool m_btPairingActive = false;
+    QString m_btPairingAddress;
+    QString m_btPairingDevice;
+    QString m_btPairingPin;
+    QString m_btPairingMode;
 };

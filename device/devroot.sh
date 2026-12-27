@@ -18,7 +18,7 @@ BINDS="proc sys dev run android home"
 # требуется для libhardware.pc (по зависимостям apt может поставить только -29).
 PACKAGES="build-essential cmake ninja-build pkg-config git
   qt6-base-dev qt6-base-private-dev qt6-declarative-dev qt6-declarative-private-dev
-  qt6-wayland-dev qt6-wayland-private-dev qt6-shadertools-dev qml6-module-qtwayland-compositor qt6-wayland
+  qt6-wayland-dev qt6-wayland-private-dev qt6-shadertools-dev qml6-module-qtwayland-compositor qt6-wayland qml6-module-qttest
   libhybris-dev android-headers-30 libegl-dev libgles-dev libwayland-dev libxkbcommon-dev
   libinput-dev libudev-dev libsystemd-dev libdbus-1-dev libts-dev libgstreamer1.0-dev libpulse-dev"
 # libts-dev — без него CMake не находит Qt6InputSupportPrivate (а за ним EglFSDeviceIntegrationPrivate);

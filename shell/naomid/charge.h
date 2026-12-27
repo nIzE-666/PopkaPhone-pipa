@@ -58,8 +58,8 @@ public:
 
 public slots:
     Q_SCRIPTABLE void SetMode(const QString &mode);
-    // «Своё»: верх 50…100, низ 20…верх − 5 (режим — custom)
-    Q_SCRIPTABLE void SetLimits(int upper, int lower);
+    // «Своё»: верх 50…100, низ 20…верх − 5 (режим — custom); double — как у остальных методов для QML BusMirror
+    Q_SCRIPTABLE void SetLimits(double upper, double lower);
     // heat, defender, calibrate, lowoff
     Q_SCRIPTABLE void SetOption(const QString &name, bool on);
     // «до 100 % один раз»: до отключения кабеля или 3 ч на 100 %; false — отменить

@@ -182,6 +182,8 @@ private:
     std::atomic<bool> m_ready{false};
     std::atomic<bool> m_busy{false};
     std::atomic<bool> m_recording{false};
+    std::atomic<bool> m_videoStopping{false};
+    std::atomic<uint64_t> m_recGen{0};
     std::atomic<int> m_flashMode{0};
     std::atomic<bool> m_flashSupported{true};
     std::atomic<int> m_resolutionPreset{0};

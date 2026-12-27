@@ -682,12 +682,13 @@ void StreamInput::keyToAndroid(QWaylandQuickItem *app, bool down, int qtKey, int
         hold(m, modifiers & m.mod);
     if (!qtKey && text.size() == 1 && text[0].unicode() < 0x80)
         qtKey = text[0].toUpper().unicode();
+    const bool anyMod = modifiers & (Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
     // Программе Linux — клавишей Wayland напрямую: QKeyEvent без кода клавиши Qt Wayland отдаёт полю с включённым
     // text-input-v3 текстом, а не клавишей (QWaylandSeat::sendFullKeyEvent) — Enter в поле Claude терялся
     if (commit) {
         if (const int code = linuxKey(qtKey))
             down ? keyboard->sendKeyPressEvent(code + 8) : keyboard->sendKeyReleaseEvent(code + 8);
-        if (!down && combo) {
+        if (!down && anyMod) {
             for (const auto &m : kMods)
                 if (modifiers & m.mod)
                     hold(m, false);
@@ -696,7 +697,7 @@ void StreamInput::keyToAndroid(QWaylandQuickItem *app, bool down, int qtKey, int
     }
     QKeyEvent e(down ? QEvent::KeyPress : QEvent::KeyRelease, qtKey, Qt::KeyboardModifiers(modifiers), text);
     QCoreApplication::sendEvent(app, &e);
-    if (!down && combo) {
+    if (!down && anyMod) {
         for (const auto &m : kMods)
             if (modifiers & m.mod)
                 hold(m, false);

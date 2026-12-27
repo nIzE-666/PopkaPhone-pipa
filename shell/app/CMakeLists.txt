@@ -3,7 +3,6 @@ add_executable(naomi-shell main.cpp
     display_stats.cpp display_stats.h scene_rotation.h
     power.cpp power.h
     haptics.cpp haptics.h
-    project_file.cpp project_file.h
     system_stats.cpp system_stats.h
     system_tools.cpp system_tools.h
     phone_client.cpp phone_client.h
@@ -60,4 +59,13 @@ add_custom_target(naomi-shell-qml ALL
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/outline.frag
     COMMAND $<TARGET_FILE:Qt6::qsb> --glsl "100 es,120,150" -o $<TARGET_FILE_DIR:naomi-shell>/shaders/solid.frag.qsb
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/solid.frag
+    COMMAND $<TARGET_FILE:Qt6::qsb> --glsl "100 es,120,150"
+            -o $<TARGET_FILE_DIR:naomi-shell>/shaders/nv12_rounded.frag.qsb
+            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/nv12_rounded.frag
+    COMMAND $<TARGET_FILE:Qt6::qsb> --batchable --glsl "100 es,120,150"
+            -o $<TARGET_FILE_DIR:naomi-shell>/shaders/monolith_rim.vert.qsb
+            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/monolith_rim.vert
+    COMMAND $<TARGET_FILE:Qt6::qsb> --glsl "100 es,120,150"
+            -o $<TARGET_FILE_DIR:naomi-shell>/shaders/monolith_rim.frag.qsb
+            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/monolith_rim.frag
     DEPENDS naomi-shell)

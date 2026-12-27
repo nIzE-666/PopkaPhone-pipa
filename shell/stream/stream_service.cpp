@@ -693,8 +693,12 @@ private:
         int lowat = 64 * 1024;       // текущий TCP_NOTSENT_LOWAT сокета
         bool direct = false;         // картинка напрямую (DirectJoin): по нему только кадры и Hello, ввод — нет
         std::array<uint8_t, 16> udpToken{};
+        std::array<uint8_t, 16> udpEncKey{};   // v2 ('N','B'/'N','G') domain-separated AES-128-GCM key
+        std::array<uint8_t, 4> udpIvSalt{};    // v2 derived GCM IV salt
+        std::array<uint8_t, 4> udpWireTag{};   // v2 opaque wire tag (zero key bits exposed)
+        bool udpV2 = false;
         bool udpOffered = false;     // UdpOffer отправлен по этому Wi-Fi пути
-        bool udpActive = false;      // клиент прошёл UDP 'N','H' handshake — видео идёт по UDP + NACK
+        bool udpActive = false;      // клиент прошёл аутентифицированный UDP handshake — видео идёт по UDP + NACK
         sockaddr_in udpPeer{};
         int64_t udpLastRx = 0;
         int64_t lastIn = nowUs();    // когда от него было слово: зритель пингует каждый путь 10 раз в секунду
@@ -759,8 +763,7 @@ private:
     void offerUdp(size_t i);                     // UdpAsk: открыть Wi-Fi UDP сокет и выдать UdpOffer (порт + токен)
     void readUdp();                              // входящие UDP 'N','H' (handshake/keepalive) и 'N','K' (selective NACK)
     void closeUdpSocket();
-    void sendUdpFragment(const sockaddr_in &peer, const std::array<uint8_t, 16> &token, const UdpCachedFrame &f,
-                         uint16_t fragIdx, uint16_t fragCnt);
+    void sendUdpFragment(const Path &p, const UdpCachedFrame &f, uint16_t fragIdx, uint16_t fragCnt);
     void sendUdpVideo(Path &p, const UdpCachedFrame &f);
     void sendAddress(int path);                  // адрес Wi-Fi телефона (Address) — по пути, −1 — по всем
     void sendSettings(int path);                 // настройки стола (Mouse, Screen) — по пути, −1 — по всем
@@ -1619,6 +1622,23 @@ void StreamService::Worker::offerUdp(size_t i)
     }
     if (getrandom(path.udpToken.data(), path.udpToken.size(), 0) != ssize_t(path.udpToken.size()))
         return;
+    // Выводим независимые ключи v2 (encKey / ivSalt / wireTag) через HMAC-SHA256(udpToken, label),
+    // чтобы байты ключа AES-128-GCM никогда не совпадали с открытым тегом пакета.
+    auto deriveSubkey = [&](const char *label, uint8_t *dst, size_t dstLen) -> bool {
+        uint8_t d[32];
+        unsigned int dlen = 0;
+        if (!HMAC(EVP_sha256(), path.udpToken.data(), int(path.udpToken.size()),
+                  reinterpret_cast<const uint8_t *>(label), strlen(label), d, &dlen)
+            || dlen < dstLen)
+            return false;
+        memcpy(dst, d, dstLen);
+        return true;
+    };
+    if (!deriveSubkey("NAOMI-UDP-ENC-V2", path.udpEncKey.data(), path.udpEncKey.size())
+        || !deriveSubkey("NAOMI-UDP-IV-V2", path.udpIvSalt.data(), path.udpIvSalt.size())
+        || !deriveSubkey("NAOMI-UDP-TAG-V2", path.udpWireTag.data(), path.udpWireTag.size()))
+        return;
+    path.udpV2 = false;
     path.udpOffered = true;
     path.udpActive = false;
     path.udpLastRx = 0;
@@ -1633,8 +1653,8 @@ void StreamService::Worker::offerUdp(size_t i)
     qCInfo(lcStream, "Wi-Fi UDP: предложен %s:%u для зрителя %s", text, m_udpPort, v->name.c_str());
 }
 
-void StreamService::Worker::sendUdpFragment(const sockaddr_in &peer, const std::array<uint8_t, 16> &token,
-                                            const UdpCachedFrame &f, uint16_t fragIdx, uint16_t fragCnt)
+void StreamService::Worker::sendUdpFragment(const Path &p, const UdpCachedFrame &f,
+                                            uint16_t fragIdx, uint16_t fragCnt)
 {
     if (m_udpFd < 0)
         return;
@@ -1643,10 +1663,14 @@ void StreamService::Worker::sendUdpFragment(const sockaddr_in &peer, const std::
         return;
     const size_t chunkLen = std::min(stream::kUdpMaxPayload, f.payload.size() - offset);
     uint8_t pkt[stream::kUdpVideoHeader + stream::kUdpMaxPayload + 16];
-    // Шифрованный формат 'N','E' (AES-128-GCM, ключ = token[0..15] из аутентифицированного SSH UdpOffer).
+    // v2 ('N','G'): независимые HMAC-производные wireTag / encKey / ivSalt (0 бит ключа в заголовке).
+    // v1 ('N','E'): совместимость с текущим win-mirror после HMAC-рукопожатия 'N','A'.
+    const uint8_t *wireTag = p.udpV2 ? p.udpWireTag.data() : p.udpToken.data();
+    const uint8_t *encKey = p.udpV2 ? p.udpEncKey.data() : p.udpToken.data();
+    const uint8_t *ivSalt = p.udpV2 ? p.udpIvSalt.data() : (p.udpToken.data() + 4);
     pkt[0] = 'N';
-    pkt[1] = 'E';
-    memcpy(pkt + 2, token.data(), 4);
+    pkt[1] = p.udpV2 ? 'G' : 'E';
+    memcpy(pkt + 2, wireTag, 4);
     pkt[6] = uint8_t(f.frameId);
     pkt[7] = uint8_t(f.frameId >> 8);
     pkt[8] = uint8_t(f.frameId >> 16);
@@ -1661,7 +1685,7 @@ void StreamService::Worker::sendUdpFragment(const sockaddr_in &peer, const std::
         pkt[23 + i] = uint8_t(f.encodedUs >> (8 * i));
     }
     uint8_t nonce[12];
-    memcpy(nonce, token.data() + 4, 4);
+    memcpy(nonce, ivSalt, 4);
     nonce[4] = uint8_t(f.frameId);
     nonce[5] = uint8_t(f.frameId >> 8);
     nonce[6] = uint8_t(f.frameId >> 16);
@@ -1677,7 +1701,7 @@ void StreamService::Worker::sendUdpFragment(const sockaddr_in &peer, const std::
     int outLen = 0, finLen = 0;
     const bool ok = EVP_EncryptInit_ex(ctx, EVP_aes_128_gcm(), nullptr, nullptr, nullptr) == 1
                  && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, sizeof(nonce), nullptr) == 1
-                 && EVP_EncryptInit_ex(ctx, nullptr, nullptr, token.data(), nonce) == 1
+                 && EVP_EncryptInit_ex(ctx, nullptr, nullptr, encKey, nonce) == 1
                  && EVP_EncryptUpdate(ctx, nullptr, &outLen, pkt, int(stream::kUdpVideoHeader)) == 1
                  && EVP_EncryptUpdate(ctx, pkt + stream::kUdpVideoHeader, &outLen,
                                       f.payload.data() + offset, int(chunkLen)) == 1
@@ -1692,7 +1716,7 @@ void StreamService::Worker::sendUdpFragment(const sockaddr_in &peer, const std::
     ssize_t rc;
     do {
         rc = ::sendto(m_udpFd, pkt, totalLen, MSG_DONTWAIT,
-                      reinterpret_cast<const sockaddr *>(&peer), sizeof peer);
+                      reinterpret_cast<const sockaddr *>(&p.udpPeer), sizeof p.udpPeer);
     } while (rc < 0 && errno == EINTR);
 }
 
@@ -1705,7 +1729,7 @@ void StreamService::Worker::sendUdpVideo(Path &p, const UdpCachedFrame &f)
         return;
     const uint16_t fragCnt = uint16_t(fragCntSz);
     for (uint16_t idx = 0; idx < fragCnt; ++idx)
-        sendUdpFragment(p.udpPeer, p.udpToken, f, idx, fragCnt);
+        sendUdpFragment(p, f, idx, fragCnt);
 }
 
 void StreamService::Worker::readUdp()
@@ -1720,37 +1744,38 @@ void StreamService::Worker::readUdp()
                                      reinterpret_cast<sockaddr *>(&peer), &peerLen);
         if (n <= 0)
             break;
-        const bool isAuthHello = (n == 30 && buf[0] == 'N' && buf[1] == 'A');
-        const bool isLegacyHello = (n == 18 && buf[0] == 'N' && buf[1] == 'H');
-        if (isAuthHello || isLegacyHello) {
+        // Открытый legacy-handshake 'N','H' (передача 16-байтного ключа открытым текстом) полностью отключён (F0437).
+        // Принимаются только HMAC-SHA256 аутентифицированные рукопожатия: 'N','B' (v2, KDF) и 'N','A' (v1 win-mirror).
+        const bool isAuthHelloV2 = (n == 30 && buf[0] == 'N' && buf[1] == 'B');
+        const bool isAuthHelloV1 = (n == 30 && buf[0] == 'N' && buf[1] == 'A');
+        if (isAuthHelloV2 || isAuthHelloV1) {
             for (Path &p : m_paths) {
                 if (!p.joined || p.direct || !p.udpOffered)
                     continue;
-                // Запрещаем перехват активной UDP-сессии с другого IP-адреса!
+                // Запрещаем перехват активной UDP-сессии с другого IP-адреса и downgrade v2 -> v1!
                 if (p.udpActive && p.udpPeer.sin_addr.s_addr != peer.sin_addr.s_addr)
                     continue;
+                if (p.udpActive && p.udpV2 && !isAuthHelloV2)
+                    continue;
+                const uint8_t *expectedTag = isAuthHelloV2 ? p.udpWireTag.data() : p.udpToken.data();
+                if (memcmp(buf + 2, expectedTag, 4) != 0)
+                    continue;
+                uint8_t macMsg[10];
+                macMsg[0] = 'N';
+                macMsg[1] = isAuthHelloV2 ? 'B' : 'A';
+                memcpy(macMsg + 2, buf + 6, 8);
+                uint8_t digest[32];
+                unsigned int dlen = 0;
+                if (!HMAC(EVP_sha256(), p.udpToken.data(), int(p.udpToken.size()),
+                          macMsg, sizeof(macMsg), digest, &dlen) || dlen < 16)
+                    continue;
                 uint8_t diff = 0;
-                if (isAuthHello) {
-                    if (memcmp(buf + 2, p.udpToken.data(), 4) != 0)
-                        continue;
-                    uint8_t macMsg[10];
-                    macMsg[0] = 'N';
-                    macMsg[1] = 'A';
-                    memcpy(macMsg + 2, buf + 6, 8);
-                    uint8_t digest[32];
-                    unsigned int dlen = 0;
-                    if (!HMAC(EVP_sha256(), p.udpToken.data(), int(p.udpToken.size()),
-                              macMsg, sizeof(macMsg), digest, &dlen) || dlen < 16)
-                        continue;
-                    for (size_t k = 0; k < 16; ++k)
-                        diff |= buf[14 + k] ^ digest[k];
-                } else {
-                    for (size_t k = 0; k < 16; ++k)
-                        diff |= buf[2 + k] ^ p.udpToken[k];
-                }
+                for (size_t k = 0; k < 16; ++k)
+                    diff |= buf[14 + k] ^ digest[k];
                 if (diff != 0)
                     continue;
                 const bool newlyActive = !p.udpActive;
+                p.udpV2 = isAuthHelloV2;
                 p.udpPeer = peer;
                 p.udpLastRx = nowUs();
                 p.udpActive = true;
@@ -1759,15 +1784,17 @@ void StreamService::Worker::readUdp()
                         it = it->video && it->sent == 0 ? p.out.erase(it) : it + 1;
                     if (wantKey(p))
                         post([svc = m_service] { svc->requestFrame(); });
-                    qCInfo(lcStream, "Wi-Fi UDP медиаканал активен (AES-128-GCM, клиент :%u)", ntohs(peer.sin_port));
+                    qCInfo(lcStream, "Wi-Fi UDP медиаканал активен (AES-128-GCM %s, клиент :%u)",
+                           p.udpV2 ? "v2-KDF" : "v1", ntohs(peer.sin_port));
                 }
                 break;
             }
         } else if (n >= 12 && buf[0] == 'N' && buf[1] == 'K') {
             Path *matched = nullptr;
             for (Path &p : m_paths) {
+                const uint8_t *expectedTag = p.udpV2 ? p.udpWireTag.data() : p.udpToken.data();
                 if (p.joined && p.udpActive && p.udpPeer.sin_addr.s_addr == peer.sin_addr.s_addr
-                    && p.udpPeer.sin_port == peer.sin_port && memcmp(buf + 2, p.udpToken.data(), 4) == 0) {
+                    && p.udpPeer.sin_port == peer.sin_port && memcmp(buf + 2, expectedTag, 4) == 0) {
                     matched = &p;
                     break;
                 }
@@ -1790,7 +1817,7 @@ void StreamService::Worker::readUdp()
                 for (uint16_t k = 0; k < count; ++k) {
                     const uint16_t idx = uint16_t(buf[12 + 2 * k] | (buf[13 + 2 * k] << 8));
                     if (idx < fragCnt)
-                        sendUdpFragment(matched->udpPeer, matched->udpToken, *it, idx, fragCnt);
+                        sendUdpFragment(*matched, *it, idx, fragCnt);
                 }
                 break;
             }

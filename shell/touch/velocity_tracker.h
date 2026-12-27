@@ -26,7 +26,7 @@ public:
     void clear() noexcept;
     void clearPointer(int32_t pointerId) noexcept;
     void addMovement(int32_t pointerId, int64_t timestampNs, float x, float y) noexcept;
-    Velocity computeVelocity(int32_t pointerId, float maxVelocity = kMaxVelocity) const noexcept;
+    Velocity computeVelocity(int32_t pointerId, int64_t nowNs = 0, float maxVelocity = kMaxVelocity) const noexcept;
 
 private:
     struct Sample {

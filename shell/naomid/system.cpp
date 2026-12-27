@@ -43,6 +43,12 @@ System::System(QObject *parent)
     });
 }
 
+System::~System()
+{
+    m_oneUiTimeout.stop();
+    m_oneUi.disconnect(this);
+}
+
 // systemctl — отдельным процессом: ответ на шину уходит сразу, телефон перезагружается следом
 void System::Reboot()
 {
